@@ -48,6 +48,9 @@ adata = pf.io.read_h5ad_rows(
 )
 
 pf.pp.residual_null(adata, model="bernoulli", depth_key="n_unique", depth_bins=256)
+# RNA: pf.pp.residual_null(rna, model="nb", depth_key="total_counts", clip=30)
+#   clip bounds the Pearson residual at +-30, so single counts of rare genes in
+#   shallow cells cannot pull PCs onto themselves; recorded, so tl.pca uses it
 pf.tl.pca(adata, n_comps=100, check_seed=1)        # check_seed: second sketch, agreement recorded
 pf.tl.gica(adata, n_comps=50, contrast="jade")            # or contrast="picard" (CPU, needs .[picard])
 pf.tl.gica_stability(adata, schedules=range(1, 6), bootstraps=10,

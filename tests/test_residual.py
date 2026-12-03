@@ -271,3 +271,185 @@ def test_null_block_width_does_not_change_the_binned_products(model):
                                    getattr(wide, product)(argument), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(narrow.column_sumsq(), wide.column_sumsq(),
                                rtol=1e-5, atol=1e-5)
+
+
+
+# --------------------------------------------------------------------------
+# residual clip
+# --------------------------------------------------------------------------
+
+def _spiky_nb_counts(seed=11, shape=(80, 40)):
+    """Mostly common genes, plus rare genes with a few large counts in shallow cells."""
+    rng = np.random.default_rng(seed)
+    depth = rng.lognormal(0, 0.6, shape[0])
+    rates = np.r_[rng.uniform(0.5, 3, shape[1] - 8), np.full(8, 0.01)]
+    counts = rng.poisson(depth[:, None] * rates[None, :])
+    shallow = np.argsort(depth)[:10]
+    counts[shallow[:8], shape[1] - 8 + np.arange(8)] += rng.integers(3, 8, 8)
+    return sparse.csr_matrix(counts.astype(np.float64))
+
+
+def _clipped_builder(model, depth_bins=8):
+    """``build(clip)`` for a small fixture of either null."""
+    if model == "nb":
+        counts = _spiky_nb_counts()
+        return lambda clip, device="cpu": NBResidualOperator(
+            counts, block_size=7, depth_bins=depth_bins, device=device, clip=clip)
+    counts, depths = _counts_and_depths(seed=2)
+    return lambda clip, device="cpu": BernoulliResidualOperator(
+        counts, depths, block_size=6, depth_bins=depth_bins, device=device, clip=clip)
+
+
+def _clip_between(operator, residual):
+    """A bound above every zero-observation residual but below the largest residuals."""
+    zero_max = operator._max_residual_null()
+    clip = max(1.05 * zero_max, float(np.quantile(residual[residual > 0], 0.99)))
+    assert clip < residual.max(), "fixture has no residual to clip"
+    return clip
+
+
+@pytest.mark.parametrize("model", ["nb", "bernoulli"])
+def test_binned_clip_is_the_clipped_binned_residual(model):
+    build = _clipped_builder(model)
+    plain = build(None)
+    residual, root_weight = plain.dense_binned()
+    clip = _clip_between(plain, residual)
+    clipped = build(clip)
+    expected = np.clip(residual, -clip, clip)
+    got, got_root = clipped.dense_binned()
+    np.testing.assert_allclose(got, expected, rtol=2e-5, atol=2e-5)
+    np.testing.assert_array_equal(got_root, root_weight)
+    assert clipped.n_clipped == int((np.abs(residual) > clip).sum()) > 0
+    assert plain.n_clipped == 0
+
+    rng = np.random.default_rng(4)
+    right = rng.normal(size=(clipped.shape[1], 3))
+    left = rng.normal(size=(clipped.shape[0], 2))
+    np.testing.assert_allclose(clipped.matmat(right), expected @ right, rtol=2e-5, atol=2e-5)
+    np.testing.assert_allclose(clipped.rmatmat(left), expected.T @ left, rtol=2e-5, atol=2e-5)
+    np.testing.assert_allclose(clipped.column_sumsq(), np.square(expected).sum(0),
+                               rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(clipped.column_sumsq(nnz_chunk=5), np.square(expected).sum(0),
+                               rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(clipped.root_weighted_matmat(right),
+                               (root_weight * expected) @ right, rtol=2e-5, atol=2e-5)
+    np.testing.assert_allclose(clipped.root_weighted_rmatmat(left),
+                               (root_weight * expected).T @ left, rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("model", ["nb", "bernoulli"])
+def test_entries_the_clip_leaves_alone_are_bit_identical(model):
+    build = _clipped_builder(model)
+    plain, noop = build(None), build(1e6)
+    assert noop.n_clipped == 0
+    np.testing.assert_array_equal(noop._weighted_counts_host.data,
+                                  plain._weighted_counts_host.data)
+    np.testing.assert_array_equal(noop._root_weighted_counts_host.data,
+                                  plain._root_weighted_counts_host.data)
+
+
+@pytest.mark.parametrize("model", ["nb", "bernoulli"])
+def test_exact_mode_clips_both_signs(model):
+    build = _clipped_builder(model, depth_bins=None)
+    dense = build(None).toarray()
+    clip = 0.8 * min(-dense.min(), dense.max())
+    assert (dense < -clip).any() and (dense > clip).any()
+    clipped = build(clip)
+    assert clipped.n_clipped is None            # not counted in the exact mode
+    expected = np.clip(dense, -clip, clip)
+    np.testing.assert_allclose(clipped.toarray(), expected, rtol=2e-6, atol=2e-6)
+    rng = np.random.default_rng(8)
+    right = rng.normal(size=(dense.shape[1], 3))
+    left = rng.normal(size=(dense.shape[0], 2))
+    np.testing.assert_allclose(clipped.matmat(right), expected @ right, rtol=2e-5, atol=2e-5)
+    np.testing.assert_allclose(clipped.rmatmat(left), expected.T @ left, rtol=2e-5, atol=2e-5)
+    np.testing.assert_allclose(clipped.column_sumsq(), np.square(expected).sum(0),
+                               rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("model", ["nb", "bernoulli"])
+def test_binned_clip_refuses_zero_residuals_above_it_and_names_them(model):
+    build = _clipped_builder(model)
+    plain = build(None)
+    by_feature = plain._residual_null_max_by_feature()
+    worst = int(np.argmax(by_feature))
+    with pytest.raises(ValueError, match=rf"exceed clip .* worst: {worst} \("):
+        build(0.5 * by_feature.max())
+    # a zero residual exactly at the bound is not changed by it
+    at_bound = build(float(by_feature.max()))
+    assert at_bound.n_clipped >= 0
+
+
+def test_clip_check_skips_bins_without_cells():
+    counts = _spiky_nb_counts()
+    parent = NBResidualOperator(counts, block_size=7, depth_bins=8, device="cpu")
+    shallow = np.sort(np.argsort(parent.size_factors)[:20])
+    kwargs = dict(size_factors=parent.size_factors[shallow], block_size=7, depth_bins=8,
+                  device="cpu", baseline=parent.baseline, dispersion=parent.dispersion,
+                  bin_assignment=(parent.bin_index[shallow], parent.bin_size_factors))
+    subset_max = NBResidualOperator(counts[shallow], **kwargs)._max_residual_null()
+    parent_max = parent._max_residual_null()
+    assert subset_max < parent_max
+    clip = 0.5 * (subset_max + parent_max)
+    with pytest.raises(ValueError, match="exceed clip"):
+        NBResidualOperator(counts, block_size=7, depth_bins=8, device="cpu", clip=clip)
+    subset = NBResidualOperator(counts[shallow], clip=clip, **kwargs)
+    np.testing.assert_allclose(subset.dense_binned()[0],
+                               np.clip(parent.dense_binned()[0][shallow], -clip, clip),
+                               rtol=2e-5, atol=2e-5)
+
+
+def test_clip_with_no_features():
+    empty = sparse.csr_matrix((10, 0))
+    nb = NBResidualOperator(empty, size_factors=np.ones(10), depth_bins=4, device="cpu", clip=30)
+    bern = BernoulliResidualOperator(empty, depths=np.full(10, 5.0), depth_bins=4,
+                                     device="cpu", clip=30)
+    assert nb.n_clipped == 0 and bern.n_clipped == 0
+
+
+@pytest.mark.parametrize("clip", [0, -1.0, float("nan"), float("inf"), True, np.bool_(True),
+                                  "30", np.array([30.0])])
+def test_clip_validation_rejects(clip):
+    with pytest.raises(ValueError, match="clip"):
+        NBResidualOperator(_spiky_nb_counts(), depth_bins=8, device="cpu", clip=clip)
+
+
+@pytest.mark.parametrize("clip", [30, 30.0, np.float32(30), np.int64(30)])
+def test_clip_validation_accepts_real_scalars(clip):
+    operator = NBResidualOperator(_spiky_nb_counts(), depth_bins=8, device="cpu", clip=clip)
+    assert operator.clip == 30.0 and type(operator.clip) is float
+
+
+def test_nb_clip_is_validated_before_the_null_fit(monkeypatch):
+    import programfinder._residual as residual_module
+
+    def fail(*args, **kwargs):
+        raise AssertionError("null fitted before clip was validated")
+    monkeypatch.setattr(residual_module, "_null_parameters", fail)
+    with pytest.raises(ValueError, match="clip"):
+        NBResidualOperator(_spiky_nb_counts(), depth_bins=8, device="cpu", clip=-1)
+
+
+@requires_gpu
+@pytest.mark.parametrize("model,depth_bins", [("nb", 8), ("bernoulli", 8), ("nb", None)])
+def test_clipped_gpu_matches_cpu(model, depth_bins):
+    build = _clipped_builder(model, depth_bins=depth_bins)
+    plain = build(None)
+    if depth_bins is None:
+        dense = plain.toarray()
+        clip = 0.8 * min(-dense.min(), dense.max())
+    else:
+        clip = _clip_between(plain, plain.dense_binned()[0])
+    host, device = build(clip), build(clip, device="gpu")
+    assert host.n_clipped == device.n_clipped
+    rng = np.random.default_rng(2)
+    right = rng.normal(size=(host.shape[1], 3)).astype(np.float32)
+    left = rng.normal(size=(host.shape[0], 2)).astype(np.float32)
+    products = [("matmat", right), ("rmatmat", left)]
+    if depth_bins is not None:
+        products += [("root_weighted_matmat", right), ("root_weighted_rmatmat", left)]
+    for name, argument in products:
+        np.testing.assert_allclose(getattr(host, name)(argument),
+                                   getattr(device, name)(argument).get(), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(host.column_sumsq(), device.column_sumsq().get(),
+                               rtol=1e-4, atol=1e-4)
