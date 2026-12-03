@@ -98,6 +98,7 @@ def pca(adata, n_comps=50, *, oversample=20, n_power=7, seed=0, use_key="pf_resi
         "params": {"n_comps": int(result["scores"].shape[1]), "oversample": int(oversample),
                    "sketch_rank": result["sketch_rank"], "n_power": int(n_power),
                    "seed": int(seed), "use_key": use_key, "device": operator.device,
+                   "clip": operator.clip, "n_clipped": operator.n_clipped,
                    "method": "matrix-free randomized PCA, explicit mean-centring"},
         "provenance": provenance,
         "runtime_s": round(time.time() - started, 2),

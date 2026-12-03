@@ -142,3 +142,95 @@ def test_read_h5ad_rows_streams_a_row_and_column_subset(tmp_path):
     assert by_mask.shape == (int(expected_rows.sum()), 40)
     with pytest.raises(ValueError, match="not both"):
         pf.io.read_h5ad_rows(path, obs_mask=expected_rows, obs_query="state == 'a'")
+
+def _clip_for(operator):
+    residual = operator.dense_binned()[0]
+    clip = max(1.05 * operator._max_residual_null(), float(np.quantile(residual, 0.999)))
+    assert clip < residual.max()
+    return residual, clip
+
+
+def test_residual_clip_is_recorded_and_rebuilt(tmp_path):
+    adata, _ = _planted_adata()
+    pf.pp.residual_null(adata, model="nb", depth_bins=8, device="cpu")
+    assert adata.uns["pf_residual"]["clip"] is None
+    assert adata.uns["pf_residual"]["n_clipped"] == 0
+    plain = pf.pp.residual_operator(adata, device="cpu")
+    residual, clip = _clip_for(plain)
+    expected = np.clip(residual, -clip, clip)
+
+    pf.pp.residual_null(adata, model="nb", depth_bins=8, clip=clip, device="cpu")
+    spec = adata.uns["pf_residual"]
+    assert spec["clip"] == clip and spec["n_clipped"] == int((np.abs(residual) > clip).sum()) > 0
+    # the clip changes the residual, not the null
+    np.testing.assert_array_equal(adata.var["pf_residual_dispersion"], plain.dispersion)
+    # before tl.pca: its block_probes provenance (a list of dicts) is not h5ad-writable
+    path = tmp_path / "clipped.h5ad"
+    adata.write_h5ad(path)
+    rebuilt = pf.pp.residual_operator(ad.read_h5ad(path), device="cpu")
+    assert rebuilt.clip == clip and rebuilt.n_clipped == spec["n_clipped"]
+    np.testing.assert_allclose(rebuilt.dense_binned()[0], expected, rtol=2e-5, atol=2e-5)
+
+    pf.tl.pca(adata, n_comps=5, device="cpu")
+    params = adata.uns["pf_pca"]["params"]
+    assert params["clip"] == clip and params["n_clipped"] == spec["n_clipped"]
+    # the PCA really ran on the clipped residual: its centring means are the clipped ones
+    assert np.abs(expected.mean(0) - residual.mean(0)).max() > 1e-3
+    np.testing.assert_allclose(adata.var["pf_pca_mean"], expected.mean(0), rtol=1e-4, atol=1e-5)
+    provenance = adata.uns["pf_pca"]["provenance"]
+    assert provenance["block_probe_worst_relative_error"] < 1e-4
+    # sketch inexactness at n_power=7, the same with and without the clip (~0.008)
+    assert provenance["score_invariant_frobenius_relative_error"] < 0.02
+
+
+
+def test_residual_operator_clip_override():
+    adata, _ = _planted_adata()
+    pf.pp.residual_null(adata, model="nb", depth_bins=8, device="cpu")
+    residual, clip = _clip_for(pf.pp.residual_operator(adata, device="cpu"))
+    pf.pp.residual_null(adata, model="nb", depth_bins=8, clip=clip, device="cpu")
+    unclipped = pf.pp.residual_operator(adata, device="cpu", clip=None)
+    np.testing.assert_array_equal(unclipped.dense_binned()[0], residual)
+    tighter = pf.pp.residual_operator(adata, device="cpu", clip=0.9 * clip)
+    np.testing.assert_allclose(tighter.dense_binned()[0], np.clip(residual, -0.9 * clip, 0.9 * clip),
+                               rtol=2e-5, atol=2e-5)
+    assert adata.uns["pf_residual"]["clip"] == clip        # the record is untouched
+
+
+def test_null_recorded_before_the_clip_rebuilds_unclipped(tmp_path):
+    adata, _ = _planted_adata()
+    pf.pp.residual_null(adata, model="nb", depth_bins=8, device="cpu")
+    expected = pf.pp.residual_operator(adata, device="cpu").dense_binned()[0]
+    for legacy in ("clip", "n_clipped"):
+        del adata.uns["pf_residual"][legacy]
+    path = tmp_path / "legacy.h5ad"
+    adata.write_h5ad(path)
+    rebuilt = pf.pp.residual_operator(ad.read_h5ad(path), device="cpu")
+    assert rebuilt.clip is None
+    np.testing.assert_array_equal(rebuilt.dense_binned()[0], expected)
+
+
+def test_bernoulli_clip_through_the_api(tmp_path):
+    rng = np.random.default_rng(1)
+    frags = rng.integers(500, 5000, 300).astype(float)
+    detected = rng.random((300, 120)) < np.r_[np.full(110, 0.1), np.full(10, 0.005)]
+    adata = ad.AnnData(X=sparse.csr_matrix(detected.astype(np.float32)))
+    adata.obs["frags"] = frags
+    pf.pp.residual_null(adata, model="bernoulli", depth_key="frags", depth_bins=6, device="cpu")
+    residual, clip = _clip_for(pf.pp.residual_operator(adata, device="cpu"))
+    pf.pp.residual_null(adata, model="bernoulli", depth_key="frags", depth_bins=6, clip=clip,
+                        device="cpu")
+    assert adata.uns["pf_residual"]["n_clipped"] == int((np.abs(residual) > clip).sum()) > 0
+    path = tmp_path / "bernoulli.h5ad"
+    adata.write_h5ad(path)
+    rebuilt = pf.pp.residual_operator(ad.read_h5ad(path), device="cpu")
+    np.testing.assert_allclose(rebuilt.dense_binned()[0], np.clip(residual, -clip, clip),
+                               rtol=2e-5, atol=2e-5)
+
+
+def test_exact_mode_records_no_clip_count(tmp_path):
+    adata, _ = _planted_adata(n=300, N=200)
+    pf.pp.residual_null(adata, model="nb", depth_bins=None, clip=2.0, device="cpu")
+    assert adata.uns["pf_residual"]["n_clipped"] is None
+    adata.write_h5ad(tmp_path / "exact.h5ad")
+    assert ad.read_h5ad(tmp_path / "exact.h5ad").uns["pf_residual"]["n_clipped"] is None
