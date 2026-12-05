@@ -37,13 +37,13 @@ def pca(adata, n_comps=50, *, oversample=20, n_power=7, seed=0, use_key="pf_resi
 
     Stores
     ------
-    ``adata.obsm[f"X_{key_added}"]`` : (cells, n_comps) scores
-    ``adata.varm[f"{key_added}_components"]`` : (features, n_comps) loadings
-    ``adata.var[f"{key_added}_mean"]`` : column means of the residual
-    ``adata.uns[key_added]`` : ``variance``, ``variance_ratio``,
-        ``singular_values``, ``params`` and ``provenance`` (centring residual,
-        feature-block probe errors, score invariant, and the agreement between
-        two independent sketches when ``check_seed`` is given)
+    - ``adata.obsm[f"X_{key_added}"]``: ``(cells, n_comps)`` scores
+    - ``adata.varm[f"{key_added}_components"]``: ``(features, n_comps)`` loadings
+    - ``adata.var[f"{key_added}_mean"]``: column means of the residual
+    - ``adata.uns[key_added]``: ``variance``, ``variance_ratio``,
+      ``singular_values``, ``params`` and ``provenance`` (centring residual,
+      feature-block probe errors, score invariant, and the agreement between
+      two independent sketches when ``check_seed`` is given)
 
     ``probe_blocks=0`` skips the feature-block provenance probe (it needs the
     depth-binned null). ``check_seed`` runs a second sketch with another
@@ -126,9 +126,33 @@ def _span(adata, use_key, n_comps):
     return scores[:, :n_comps], components[:n_comps]
 
 
+def _resolve_modality_slices(adata, use_key, modality_weights):
+    if modality_weights is None:
+        return None, None
+    if use_key not in adata.uns or "feature_offsets" not in adata.uns[use_key]:
+        raise KeyError(
+            f"modality_weights requires feature_offsets under adata.uns[{use_key!r}]; "
+            "run tl.joint_pca first"
+        )
+    offsets = adata.uns[use_key]["feature_offsets"]
+    slices = {str(m): slice(int(bounds[0]), int(bounds[1])) for m, bounds in offsets.items()}
+    if modality_weights == "balanced":
+        obj_w = {m: 1.0 / len(slices) for m in slices}
+    elif isinstance(modality_weights, dict):
+        missing = [m for m in slices if m not in modality_weights]
+        if missing:
+            raise ValueError(f"modality_weights missing modalities {missing!r}")
+        obj_w = {m: float(modality_weights[m]) for m in slices}
+    else:
+        raise ValueError(
+            "modality_weights must be None, 'balanced', or a dict of positive weights summing to 1"
+        )
+    return slices, obj_w
+
+
 def gica(adata, n_comps=None, *, contrast="jade", use_key="pf_pca", key_added="pf_gica",
-         device="auto", max_sweeps=600, threshold=None, schedule_seed=None, seed=0,
-         max_iter=1000, tol=1e-7, copy=False):
+         modality_weights=None, device="auto", max_sweeps=600, threshold=None,
+         schedule_seed=None, seed=0, max_iter=1000, tol=1e-7, copy=False):
     """Feature-space ICA of the leading ``n_comps`` residual PCs.
 
     For an exact ordered decomposition the leading prefix of a rank-100 PCA is
@@ -136,22 +160,30 @@ def gica(adata, n_comps=None, *, contrast="jade", use_key="pf_pca", key_added="p
     whole rank sweep. For the randomized path that nesting is a property of the
     sketch; check it with ``check_seed`` in ``tl.pca`` before relying on it.
 
+    On a joint multi-modal PCA (``tl.joint_pca``), pass
+    ``modality_weights="balanced"`` (or ``{"rna": 0.5, "atac": 0.5}``) to run
+    modality-balanced JADE, which normalizes each modality's fourth-order
+    cumulant stack to unit Frobenius norm before joint diagonalisation on the
+    shared whitening ``K``.
+
     Stores
     ------
-    ``adata.obsm[f"X_{key_added}"]`` : (cells, r) activities, unit SD, positive skew
-    ``adata.varm[f"{key_added}_loadings"]`` : (features, r) loadings
-    ``adata.uns[key_added]`` : ``contrast``, ``W``, ``K``, ``K_inv``,
-        ``score_to_activity``, ``feature_to_source``, ``scale``, ``sign``,
-        ``excess_kurtosis``, ``diagnostics``, ``params``
+    - ``adata.obsm[f"X_{key_added}"]``: ``(cells, r)`` activities, unit SD, positive skew
+    - ``adata.varm[f"{key_added}_loadings"]``: ``(features, r)`` loadings
+    - ``adata.uns[key_added]``: ``contrast``, ``W``, ``K``, ``K_inv``,
+      ``score_to_activity``, ``feature_to_source``, ``scale``, ``sign``,
+      ``excess_kurtosis``, ``diagnostics``, ``params``
     """
     if contrast not in CONTRASTS:
         raise ValueError(f"contrast must be one of {CONTRASTS}, got {contrast!r}")
     adata = adata.copy() if copy else adata
     device = resolve_device(device)
     scores, components = _span(adata, use_key, n_comps)
+    mod_slices, obj_weights = _resolve_modality_slices(adata, use_key, modality_weights)
     fit = feature_ica(scores, components, contrast=contrast, use_gpu=(device == "gpu"),
                       max_sweeps=max_sweeps, threshold=threshold,
-                      schedule_seed=schedule_seed, seed=seed, max_iter=max_iter, tol=tol)
+                      schedule_seed=schedule_seed, seed=seed, max_iter=max_iter, tol=tol,
+                      modality_slices=mod_slices, objective_weights=obj_weights)
     adata.obsm[f"X_{key_added}"] = fit["activities"].astype(np.float32)
     adata.varm[f"{key_added}_loadings"] = np.ascontiguousarray(
         fit["loadings"].T.astype(np.float32))
@@ -167,6 +199,7 @@ def gica(adata, n_comps=None, *, contrast="jade", use_key="pf_pca", key_added="p
         "reconstruction_relative_error": fit["reconstruction_relative_error"],
         "diagnostics": fit["diagnostics"],
         "params": {"n_comps": int(components.shape[0]), "use_key": use_key,
+                   "modality_weights": obj_weights,
                    "max_sweeps": int(max_sweeps), "threshold": threshold,
                    "schedule_seed": schedule_seed, "seed": int(seed),
                    "max_iter": int(max_iter), "tol": float(tol),
@@ -192,14 +225,14 @@ def gica_stability(adata, *, key="pf_gica", schedules=(1, 2, 3, 4, 5), bootstrap
     (see ``PLAN.md``). ``effective_support`` is always computed.
     Also written: ``adata.var`` is untouched; per-component arrays live in
     ``uns[key]["stability"]`` and a boolean ``stable`` mask combines the
-    optimiser criterion (worst |r| > ``stable_r``) with ``min_support`` cells.
+    optimiser criterion (worst ``|r|`` > ``stable_r``) with ``min_support`` cells.
 
     Groups (needs ``bootstraps``): whether groups of components come back as a
     span across the feature-bootstrap refits, where their axes need not. Refits
     are matched to the STORED activities. ``groups`` is
 
     ``"partners"``
-        for every supported component whose bootstrap worst |r| is below
+        for every supported component whose bootstrap worst ``|r|`` is below
         ``group_gate``: the component with its top one and top two partners
         from ``tl.gica_dependence`` (one fit). The pair is kept unless the
         triple recovers more than ``second_partner_margin`` better, so the
