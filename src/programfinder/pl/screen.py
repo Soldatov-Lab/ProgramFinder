@@ -25,32 +25,24 @@ def _swarm_offsets(values, *, max_width=0.34, y_tol_frac=0.032, log_y=False):
     yv = np.log10(np.maximum(y[finite], 1e-12)) if log_y else y[finite]
     span = float(yv.max() - yv.min())
     if span <= 1e-12:
-        k = finite.size
-        grid = np.linspace(-max_width, max_width, k) if k > 1 else np.zeros(1)
-        offsets[finite] = grid
+        offsets[finite] = np.linspace(-max_width, max_width, finite.size)
         return offsets
     tol = max(span * y_tol_frac, 1e-9)
     step = max_width / max(4.0, np.sqrt(finite.size))
     order = finite[np.argsort(yv)]
     placed_y = []
     placed_x = []
+    candidates = [0.0, *(s * ring * step for ring in range(1, 40) for s in (1, -1))]
+    min_gap = step * 0.92
     for idx in order:
         yi = np.log10(max(y[idx], 1e-12)) if log_y else y[idx]
         neighbors_x = [
             px for py, px in zip(placed_y, placed_x, strict=True) if abs(py - yi) < tol
         ]
-        chosen = 0.0
-        for ring in range(1, 40):
-            if all(abs(chosen - nx) >= step * 0.92 for nx in neighbors_x):
-                break
-            cand_pos = ring * step
-            cand_neg = -ring * step
-            if all(abs(cand_pos - nx) >= step * 0.92 for nx in neighbors_x):
-                chosen = cand_pos
-                break
-            if all(abs(cand_neg - nx) >= step * 0.92 for nx in neighbors_x):
-                chosen = cand_neg
-                break
+        chosen = next(
+            (c for c in candidates if all(abs(c - nx) >= min_gap for nx in neighbors_x)),
+            0.0,
+        )
         chosen = float(np.clip(chosen, -max_width, max_width))
         offsets[idx] = chosen
         placed_y.append(yi)
@@ -58,82 +50,66 @@ def _swarm_offsets(values, *, max_width=0.34, y_tol_frac=0.032, log_y=False):
     return offsets
 
 
-def _plot_glm_beeswarm(ax, ranks, per_rank, *, min_hits, split, highlight_new, title):
-    positions = np.arange(len(ranks), dtype=np.float64)
-    for pos, r in zip(positions, ranks, strict=True):
-        scr = per_rank[str(int(r))]
-        vals = np.asarray(scr["glm_n_hits"], dtype=np.float64)
-        is_new = np.asarray(scr.get("is_new", np.ones(vals.size, dtype=bool)), dtype=bool)
-        vals_plot = np.maximum(vals, 0.5)
-        dx = _swarm_offsets(vals_plot, max_width=0.34, log_y=True)
-        if highlight_new and (~is_new).any():
-            ax.scatter(
-                pos + dx[~is_new], vals_plot[~is_new], s=18, color=SLATE, alpha=0.55,
-                edgecolors="none", zorder=2, label="carried-over" if pos == 1 else None,
-            )
-        m_hi = is_new if highlight_new else np.ones_like(is_new)
-        if m_hi.any():
-            ax.scatter(
-                pos + dx[m_hi], vals_plot[m_hi], s=24, color=AMBER, alpha=0.92,
-                edgecolors="white", linewidths=0.4, zorder=3,
-                label="new IC" if pos == 0 else None,
-            )
-        med = float(np.median(vals_plot))
-        ax.plot([pos - 0.25, pos + 0.25], [med, med], color=INK, lw=1.2, alpha=0.6, zorder=4)
-
-    ax.set_yscale("log")
-    ax.axhline(min_hits, color=MUTED, ls=":", lw=1.0, zorder=1)
+def _style_axis(ax, title, ylabel):
     ax.set_title(title, loc="left", fontsize=10)
     ax.set_xlabel("ICA rank", fontsize=9)
-    ax.set_ylabel("significant features (log, 0 -> 0.5)", fontsize=9)
-    ax.set_xticks(positions)
-    ax.set_xticklabels([str(int(r)) for r in ranks])
+    ax.set_ylabel(ylabel, fontsize=9)
     for sp in ("top", "right"):
         ax.spines[sp].set_visible(False)
-    if highlight_new:
-        handles, labels = ax.get_legend_handles_labels()
-        if handles:
-            ax.legend(handles, labels, fontsize=8, frameon=False, loc="lower left")
 
 
-def _plot_cross_split_beeswarm(ax, ranks, per_rank, *, min_r, title):
+def _plot_beeswarm(
+    ax,
+    ranks,
+    per_rank,
+    *,
+    extract,
+    threshold,
+    hi_color,
+    hi_label,
+    lo_label,
+    lo_alpha,
+    title,
+    ylabel,
+    log_y=False,
+    ylim=None,
+    show_legend=True,
+):
     positions = np.arange(len(ranks), dtype=np.float64)
-    labeled_pass = False
-    labeled_fail = False
+    labeled_hi = False
+    labeled_lo = False
     for pos, r in zip(positions, ranks, strict=True):
-        scr = per_rank[str(int(r))]
-        vals = np.asarray(scr["cross_split_mean_r_sym"], dtype=np.float64)
-        passed = np.asarray(scr["cross_split_pass"], dtype=bool)
-        dx = _swarm_offsets(vals, max_width=0.34, log_y=False)
-        if (~passed).any():
+        vals, hi_mask = extract(per_rank[str(int(r))])
+        dx = _swarm_offsets(vals, max_width=0.34, log_y=log_y)
+        lo_mask = ~hi_mask
+        if lo_mask.any():
             ax.scatter(
-                pos + dx[~passed], vals[~passed], s=18, color=SLATE, alpha=0.65,
-                edgecolors="none", zorder=2,
-                label="below min_r" if not labeled_fail else None,
+                pos + dx[lo_mask], vals[lo_mask], s=18, color=SLATE, alpha=lo_alpha,
+                edgecolors="none", zorder=2, label=lo_label if not labeled_lo else None,
             )
-            labeled_fail = True
-        if passed.any():
+            labeled_lo = True
+        if hi_mask.any():
             ax.scatter(
-                pos + dx[passed], vals[passed], s=24, color=GREEN, alpha=0.92,
+                pos + dx[hi_mask], vals[hi_mask], s=24, color=hi_color, alpha=0.92,
                 edgecolors="white", linewidths=0.4, zorder=3,
-                label=f"r_sym >= {min_r:g}" if not labeled_pass else None,
+                label=hi_label if not labeled_hi else None,
             )
-            labeled_pass = True
+            labeled_hi = True
         med = float(np.median(vals))
         ax.plot([pos - 0.25, pos + 0.25], [med, med], color=INK, lw=1.2, alpha=0.6, zorder=4)
 
-    ax.axhline(min_r, color=MUTED, ls=":", lw=1.0, zorder=1)
-    ax.set_ylim(-0.02, 1.04)
-    ax.set_title(title, loc="left", fontsize=10)
-    ax.set_xlabel("ICA rank", fontsize=9)
-    ax.set_ylabel("cross-split |r_sym| (mean across splits)", fontsize=9)
+    if log_y:
+        ax.set_yscale("log")
+    if ylim is not None:
+        ax.set_ylim(*ylim)
+    ax.axhline(threshold, color=MUTED, ls=":", lw=1.0, zorder=1)
+    _style_axis(ax, title, ylabel)
     ax.set_xticks(positions)
     ax.set_xticklabels([str(int(r)) for r in ranks])
-    for sp in ("top", "right"):
-        ax.spines[sp].set_visible(False)
-    handles, labels = ax.get_legend_handles_labels()
-    if handles:
-        ax.legend(handles, labels, fontsize=8, frameon=False, loc="lower left")
+    if show_legend:
+        handles, labels = ax.get_legend_handles_labels()
+        if handles:
+            ax.legend(handles, labels, fontsize=8, frameon=False, loc="lower left")
 
 
 def rank_screen(
@@ -182,7 +158,7 @@ def rank_screen(
         n_pass = np.asarray(s["n_glm_pass"], dtype=np.int64)
         lbl = f"count-split ({split:.0%})" if split is not None else "in-sample"
         ax1.plot(ranks, n_pass, "o-", color=TEAL, lw=2.0, ms=5.5, label=f"GLM ({lbl})")
-        plateau = int(n_pass.max()) if n_pass.size else 0
+        plateau = int(n_pass.max())
         if plateau > 0:
             first_idx = int(np.argmax(n_pass == plateau))
             ax1.axhline(plateau, color=TEAL, ls=":", lw=1.0, alpha=0.8)
@@ -215,7 +191,7 @@ def rank_screen(
                 alpha=0.18,
                 linewidth=0,
             )
-        cs_plateau = float(cs_pass.max()) if cs_pass.size else 0.0
+        cs_plateau = float(cs_pass.max())
         if cs_plateau > 0:
             first_cs = int(np.argmax(cs_pass == cs_plateau))
             ax1.axhline(cs_plateau, color=GREEN, ls=":", lw=1.0, alpha=0.8)
@@ -231,51 +207,60 @@ def rank_screen(
                 )
 
     if has_glm and has_cs:
-        ax1.set_title("1. Passing ICs vs rank (GLM + cross-split)", loc="left", fontsize=10)
-        ax1.set_ylabel("# passing ICs", fontsize=9)
+        p1_title, p1_ylabel = "1. Passing ICs vs rank (GLM + cross-split)", "# passing ICs"
     elif has_glm:
-        ax1.set_title("1. Passing ICs vs rank (GLM plateau)", loc="left", fontsize=10)
-        ax1.set_ylabel(f"# ICs with >= {int(params.get('min_hits', 5))} GLM hits", fontsize=9)
+        p1_title = "1. Passing ICs vs rank (GLM plateau)"
+        p1_ylabel = f"# ICs with >= {int(params.get('min_hits', 5))} GLM hits"
     else:
-        ax1.set_title("1. Reproducible ICs vs rank (cross-split)", loc="left", fontsize=10)
-        ax1.set_ylabel(f"# ICs with r_sym >= {float(params.get('min_r', 0.30)):g}", fontsize=9)
-    ax1.set_xlabel("ICA rank", fontsize=9)
+        p1_title = "1. Reproducible ICs vs rank (cross-split)"
+        p1_ylabel = f"# ICs with r_sym >= {float(params.get('min_r', 0.30)):g}"
+    _style_axis(ax1, p1_title, p1_ylabel)
     ax1.set_xticks(ranks)
     ax1.legend(fontsize=8, frameon=False, loc="upper left")
-    for sp in ("top", "right"):
-        ax1.spines[sp].set_visible(False)
 
-    # Panel 2 (and 3 when both)
-    if has_glm and has_cs:
+    next_ax = 1
+    if has_glm:
         split = params.get("count_split")
-        title_glm = "2. Held-out GLM hits per IC" if split is not None else "2. GLM hits per IC"
-        _plot_glm_beeswarm(
-            axes[1], ranks, per_rank,
-            min_hits=float(params.get("min_hits", 5)),
-            split=split,
-            highlight_new=highlight_new,
-            title=title_glm,
+        _plot_beeswarm(
+            axes[next_ax],
+            ranks,
+            per_rank,
+            extract=lambda scr: (
+                np.maximum(np.asarray(scr["glm_n_hits"], dtype=np.float64), 0.5),
+                np.asarray(scr.get("is_new", np.ones(len(scr["glm_n_hits"]), bool)), dtype=bool)
+                if highlight_new
+                else np.ones(len(scr["glm_n_hits"]), dtype=bool),
+            ),
+            threshold=float(params.get("min_hits", 5)),
+            hi_color=AMBER,
+            hi_label="new IC",
+            lo_label="carried-over",
+            lo_alpha=0.55,
+            title="2. Held-out GLM hits per IC" if split is not None else "2. GLM hits per IC",
+            ylabel="significant features (log, 0 -> 0.5)",
+            log_y=True,
+            show_legend=highlight_new,
         )
-        _plot_cross_split_beeswarm(
-            axes[2], ranks, per_rank,
-            min_r=float(params.get("min_r", 0.30)),
-            title="3. Cross-split reproducibility per IC",
-        )
-    elif has_glm:
-        split = params.get("count_split")
-        title_glm = "2. Held-out GLM hits per IC" if split is not None else "2. GLM hits per IC"
-        _plot_glm_beeswarm(
-            axes[1], ranks, per_rank,
-            min_hits=float(params.get("min_hits", 5)),
-            split=split,
-            highlight_new=highlight_new,
-            title=title_glm,
-        )
-    else:
-        _plot_cross_split_beeswarm(
-            axes[1], ranks, per_rank,
-            min_r=float(params.get("min_r", 0.30)),
-            title="2. Cross-split reproducibility per IC",
+        next_ax += 1
+    if has_cs:
+        min_r = float(params.get("min_r", 0.30))
+        _plot_beeswarm(
+            axes[next_ax],
+            ranks,
+            per_rank,
+            extract=lambda scr: (
+                np.asarray(scr["cross_split_mean_r_sym"], dtype=np.float64),
+                np.asarray(scr["cross_split_pass"], dtype=bool),
+            ),
+            threshold=min_r,
+            hi_color=GREEN,
+            hi_label=f"r_sym >= {min_r:g}",
+            lo_label="below min_r",
+            lo_alpha=0.65,
+            title=f"{next_ax + 1}. Cross-split reproducibility per IC",
+            ylabel="cross-split |r_sym| (mean across splits)",
+            ylim=(-0.02, 1.04),
+            show_legend=True,
         )
 
     fig.tight_layout()

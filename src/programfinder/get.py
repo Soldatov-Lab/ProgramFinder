@@ -92,6 +92,10 @@ def copy_number_table(adata, key="pf_gica"):
     return table
 
 
+def _fmt_partner(indices):
+    return [f"c{p}" if p >= 0 else "" for p in np.asarray(indices, dtype=np.int64)]
+
+
 def screen_table(adata, key="pf_gica", *, rank=None):
     """One row per IC with all four rank-screening metrics.
 
@@ -118,47 +122,37 @@ def screen_table(adata, key="pf_gica", *, rank=None):
         scr = spec["screen"]
 
     if "glm_n_hits" in scr:
-        r = len(scr["glm_n_hits"])
-        table = pd.DataFrame(index=[f"c{k}" for k in range(r)])
-        table["glm_n_hits"] = np.asarray(scr["glm_n_hits"], dtype=np.int64)
-        table["glm_pass"] = np.asarray(scr["glm_pass"], dtype=bool)
+        cols = {
+            "glm_n_hits": np.asarray(scr["glm_n_hits"], dtype=np.int64),
+            "glm_pass": np.asarray(scr["glm_pass"], dtype=bool),
+        }
         if "merge_effective_rank" in scr:
-            partner = np.asarray(scr["split_partner"], dtype=np.int64)
-            table["merge_effective_rank"] = np.asarray(
-                scr["merge_effective_rank"], dtype=np.float64
-            )
-            table["merge_mean_abs_corr"] = np.asarray(scr["merge_mean_abs_corr"], dtype=np.float64)
-            table["loading_coherence"] = np.asarray(scr["loading_coherence"], dtype=np.float64)
-            table["loading_coherence_z"] = np.asarray(scr["loading_coherence_z"], dtype=np.float64)
-            table["split_partner"] = [f"c{p}" if p >= 0 else "" for p in partner]
+            for c in ("merge_effective_rank", "merge_mean_abs_corr", "loading_coherence",
+                      "loading_coherence_z"):
+                cols[c] = np.asarray(scr[c], dtype=np.float64)
+            cols["split_partner"] = _fmt_partner(scr["split_partner"])
             if "split_partner_r" in scr:
-                table["split_partner_r"] = np.asarray(scr["split_partner_r"], dtype=np.float64)
-            table["split_max_abs_r"] = np.asarray(scr["split_max_abs_r"], dtype=np.float64)
-            table["split_mask"] = np.asarray(scr["split_mask"], dtype=bool)
-            table["knn_coherence"] = np.asarray(scr["knn_coherence"], dtype=np.float64)
-            table["salt_and_pepper"] = np.asarray(scr["salt_and_pepper"], dtype=bool)
+                cols["split_partner_r"] = np.asarray(scr["split_partner_r"], dtype=np.float64)
+            cols["split_max_abs_r"] = np.asarray(scr["split_max_abs_r"], dtype=np.float64)
+            cols["split_mask"] = np.asarray(scr["split_mask"], dtype=bool)
+            cols["knn_coherence"] = np.asarray(scr["knn_coherence"], dtype=np.float64)
+            cols["salt_and_pepper"] = np.asarray(scr["salt_and_pepper"], dtype=bool)
         if "is_new" in scr:
-            table["is_new"] = np.asarray(scr["is_new"], dtype=bool)
-            pm = np.asarray(scr["prev_match"], dtype=np.int64)
-            table["prev_match"] = [f"c{p}" if p >= 0 else "" for p in pm]
-            table["prev_match_r"] = np.asarray(scr["prev_match_r"], dtype=np.float64)
-            table["prev_max_abs_r"] = np.asarray(scr["prev_max_abs_r"], dtype=np.float64)
+            cols["is_new"] = np.asarray(scr["is_new"], dtype=bool)
+            cols["prev_match"] = _fmt_partner(scr["prev_match"])
+            cols["prev_match_r"] = np.asarray(scr["prev_match_r"], dtype=np.float64)
+            cols["prev_max_abs_r"] = np.asarray(scr["prev_max_abs_r"], dtype=np.float64)
+        n = len(scr["glm_n_hits"])
     elif "cross_split_mean_r_sym" in scr:
-        r = len(scr["cross_split_mean_r_sym"])
-        table = pd.DataFrame(index=[f"c{k}" for k in range(r)])
-        table["cross_split_mean_r_sym"] = np.asarray(
-            scr["cross_split_mean_r_sym"], dtype=np.float64
-        )
-        table["cross_split_std_r_sym"] = np.asarray(
-            scr["cross_split_std_r_sym"], dtype=np.float64
-        )
-        table["cross_split_mean_r_min"] = np.asarray(
-            scr["cross_split_mean_r_min"], dtype=np.float64
-        )
-        table["cross_split_pass"] = np.asarray(scr["cross_split_pass"], dtype=bool)
+        cols = {
+            c: np.asarray(scr[c], dtype=np.float64)
+            for c in ("cross_split_mean_r_sym", "cross_split_std_r_sym", "cross_split_mean_r_min")
+        }
+        cols["cross_split_pass"] = np.asarray(scr["cross_split_pass"], dtype=bool)
+        n = len(scr["cross_split_mean_r_sym"])
     else:
         raise KeyError(f"unrecognized screen payload under {key!r}")
-    return table
+    return pd.DataFrame(cols, index=[f"c{k}" for k in range(n)])
 
 
 _RANK_SCREEN_ALL_COLUMNS = (
@@ -226,15 +220,14 @@ def rank_screen_table(adata, key="pf_rank_screen", *, scope="both"):
         raise KeyError(f"no rank screen under {key!r}; run tl.rank_screen first")
     summary = adata.uns[key]["summary"]
     ranks = np.asarray(adata.uns[key]["ranks"], dtype=np.int64)
-    if scope == "all":
-        want = _RANK_SCREEN_ALL_COLUMNS
-    elif scope == "new":
-        want = _RANK_SCREEN_NEW_COLUMNS
-    else:
-        want = _RANK_SCREEN_ALL_COLUMNS + _RANK_SCREEN_NEW_COLUMNS
+    want = {
+        "all": _RANK_SCREEN_ALL_COLUMNS,
+        "new": _RANK_SCREEN_NEW_COLUMNS,
+        "both": _RANK_SCREEN_ALL_COLUMNS + _RANK_SCREEN_NEW_COLUMNS,
+    }[scope]
     ordered = [c for c in want if c in summary]
     if scope == "both":
-        extra = [c for c in summary if c != "rank" and c not in ordered]
-        ordered = ordered + extra
-    cols = {k: np.asarray(summary[k]) for k in ordered}
-    return pd.DataFrame(cols, index=pd.Index(ranks, name="rank"))
+        ordered += [c for c in summary if c != "rank" and c not in ordered]
+    return pd.DataFrame(
+        {k: np.asarray(summary[k]) for k in ordered}, index=pd.Index(ranks, name="rank")
+    )

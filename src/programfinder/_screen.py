@@ -82,6 +82,14 @@ def bh_adjust(pvalues):
     return out
 
 
+def _is_nonneg_integer(values):
+    """True when every entry of ``values`` is finite, non-negative, and integral."""
+    arr = np.asarray(values, dtype=np.float64)
+    return not arr.size or bool(
+        np.all(np.isfinite(arr)) and np.all(arr >= 0) and np.all(np.floor(arr) == arr)
+    )
+
+
 def binomial_count_split(counts, fit_fraction=0.5, *, seed=0):
     """Split a non-negative integer count matrix ``X = X_fit + X_test`` via
     entrywise Binomial thinning ``X_fit ~ Binomial(X, fit_fraction)``.
@@ -91,7 +99,7 @@ def binomial_count_split(counts, fit_fraction=0.5, *, seed=0):
     in-sample double-dipping when fitting PCA/ICA on ``X_fit`` and scoring
     diagnostics on ``X_test`` (Neufeld et al. 2024).
     """
-    if isinstance(fit_fraction, bool) or not isinstance(
+    if isinstance(fit_fraction, (bool, np.bool_)) or not isinstance(
         fit_fraction, (int, float, np.integer, np.floating)
     ):
         raise ValueError(f"count_split must be a float in (0, 1), got {fit_fraction!r}")
@@ -99,29 +107,21 @@ def binomial_count_split(counts, fit_fraction=0.5, *, seed=0):
     if not np.isfinite(p) or not (0.0 < p < 1.0):
         raise ValueError(f"count_split must lie strictly in (0, 1), got {fit_fraction!r}")
     rng = np.random.default_rng(seed)
-    if sparse.issparse(counts):
-        coo = counts.tocoo()
-        data = np.asarray(coo.data, dtype=np.float64)
-        if data.size and (
-            not np.all(np.isfinite(data))
-            or np.any(data < 0)
-            or np.any(np.floor(data) != data)
-        ):
-            raise ValueError("count_split requires finite non-negative integer counts")
-        n_int = data.astype(np.int64)
-        d_fit = rng.binomial(n_int, p).astype(np.float32)
-        d_test = (n_int - d_fit.astype(np.int64)).astype(np.float32)
-        x_fit = sparse.csr_matrix((d_fit, (coo.row, coo.col)), shape=counts.shape)
-        x_test = sparse.csr_matrix((d_test, (coo.row, coo.col)), shape=counts.shape)
-        x_fit.eliminate_zeros()
-        x_test.eliminate_zeros()
-        return x_fit, x_test
-    arr = np.asarray(counts, dtype=np.float64)
-    if not np.all(np.isfinite(arr)) or np.any(arr < 0) or np.any(np.floor(arr) != arr):
+    is_sp = sparse.issparse(counts)
+    coo = counts.tocoo() if is_sp else None
+    raw = coo.data if is_sp else counts
+    if not _is_nonneg_integer(raw):
         raise ValueError("count_split requires finite non-negative integer counts")
-    n_int = arr.astype(np.int64)
-    x_fit = rng.binomial(n_int, p).astype(np.float32)
-    x_test = (n_int - x_fit.astype(np.int64)).astype(np.float32)
+    n_int = np.asarray(raw, dtype=np.int64)
+    d_fit = rng.binomial(n_int, p)
+    d_test = (n_int - d_fit).astype(np.float32)
+    d_fit = d_fit.astype(np.float32)
+    if not is_sp:
+        return d_fit, d_test
+    x_fit = sparse.csr_matrix((d_fit, (coo.row, coo.col)), shape=counts.shape)
+    x_test = sparse.csr_matrix((d_test, (coo.row, coo.col)), shape=counts.shape)
+    x_fit.eliminate_zeros()
+    x_test.eliminate_zeros()
     return x_fit, x_test
 
 
@@ -136,43 +136,27 @@ def _prepare_glm_counts(counts, family, device="cpu"):
     """
     is_cupy = hasattr(counts, "get")
     if is_cupy:
-        import cupy as cp
-        import cupyx.scipy.sparse as cpx_sparse
+        import cupy as xp
+        import cupyx.scipy.sparse as sp_mod
+    else:
+        xp, sp_mod = np, sparse
 
-        if cpx_sparse.issparse(counts):
-            Y = counts if cpx_sparse.isspmatrix_csc(counts) else counts.tocsc()
-            if family == "binomial" and Y.nnz and bool(((Y.data != 0) & (Y.data != 1)).any()):
-                Y = (Y > 0).astype(cp.float32).tocsc()
-                Y.eliminate_zeros()
-            return Y
-        Y = counts
-        if family == "binomial" and bool(((Y != 0) & (Y != 1)).any()):
-            Y = (Y > 0).astype(cp.float32)
-        return Y
-
-    if sparse.issparse(counts):
-        Y = counts if sparse.isspmatrix_csc(counts) else counts.tocsc()
-        if family == "binomial" and Y.nnz and ((Y.data != 0) & (Y.data != 1)).any():
-            Y = (Y > 0).astype(np.float32).tocsc()
+    if sp_mod.issparse(counts):
+        Y = counts if sp_mod.isspmatrix_csc(counts) else counts.tocsc()
+        if family == "binomial" and Y.nnz and bool(((Y.data != 0) & (Y.data != 1)).any()):
+            Y = (Y > 0).astype(xp.float32).tocsc()
             Y.eliminate_zeros()
-            return Y
-        if device == "gpu" and family != "binomial":
-            import cupy as cp
+    else:
+        Y = counts if is_cupy else np.asarray(counts)
+        if family == "binomial" and bool(((Y != 0) & (Y != 1)).any()):
+            Y = (Y > 0).astype(xp.float32)
 
-            free, _ = cp.cuda.runtime.memGetInfo()
-            if Y.shape[0] * Y.shape[1] * 8 <= free // 8:
-                return cp.asarray(Y.toarray(), dtype=cp.float64)
-        return Y
-
-    Y = np.asarray(counts)
-    if family == "binomial" and ((Y != 0) & (Y != 1)).any():
-        Y = (Y > 0).astype(np.float32)
-    if device == "gpu" and family != "binomial":
+    if not is_cupy and device == "gpu" and family != "binomial":
         import cupy as cp
 
         free, _ = cp.cuda.runtime.memGetInfo()
         if Y.shape[0] * Y.shape[1] * 8 <= free // 8:
-            return cp.asarray(Y, dtype=cp.float64)
+            return cp.asarray(Y.toarray() if sparse.issparse(Y) else Y, dtype=cp.float64)
     return Y
 
 
@@ -186,8 +170,6 @@ def _null_design(n_obs, covariates):
         cov = cov[:, None]
     if cov.shape[0] != n_obs:
         raise ValueError(f"covariates have {cov.shape[0]} rows, expected {n_obs}")
-    if cov.shape[1] == 0:
-        return intercept
     return np.hstack([intercept, cov])
 
 
@@ -250,11 +232,18 @@ def _lrt_pvalues(full_res, null_res, df=1):
         stat = (diff / df) / (full_res.deviance / full_res.df_resid)
         pvalue = stats.f.sf(np.maximum(stat, 0.0), df, full_res.df_resid)
     else:
-        stat = diff
-        pvalue = stats.chi2.sf(np.maximum(stat, 0.0), df)
+        pvalue = stats.chi2.sf(np.maximum(diff, 0.0), df)
     no_mle = (Status.ALL_ZERO, Status.ALL_ONE)
     degenerate = np.isin(full_res.status, no_mle) | np.isin(null_res.status, no_mle)
     return np.where(degenerate, np.nan, pvalue)
+
+
+def _tally_hits(pval, coef, alpha, min_abs_coef):
+    """BH-adjust p-values and return ``(n_hits, n_tested)``."""
+    fdr = bh_adjust(pval)
+    tested = np.isfinite(fdr)
+    hits = tested & (fdr <= alpha) & (np.abs(coef) >= min_abs_coef)
+    return int(hits.sum()), int(tested.sum())
 
 
 def glm_hits(
@@ -327,37 +316,35 @@ def glm_hits(
         )
     n_features = counts.shape[1]
 
+    fit_disp = "glmgampoi" if (family == "nb" and dispersion is None) else dispersion
+    need_null = mode == "marginal" and (
+        test == "lrt" or (family == "nb" and isinstance(fit_disp, str))
+    )
     if null_fit is not None:
         null_res, X0, Y = null_fit
+    elif need_null:
+        # Fit the intercept+covariate null once and hold its dispersion fixed so
+        # every IC's LRT is strictly nested and fast.
+        null_res, X0, Y = fit_glm_null(
+            counts,
+            family=family,
+            link=link,
+            dispersion=fit_disp,
+            size_factors=size_factors,
+            offset=offset,
+            covariates=covariates,
+            device=dev,
+            batch_size=batch_size,
+            tol=tol,
+            max_iter=max_iter,
+        )
     else:
         Y = _prepare_glm_counts(counts, family, device=dev)
         X0 = _null_design(n_obs, covariates)
         null_res = None
 
-    fit_disp = dispersion
-    if family == "nb" and fit_disp is None:
-        fit_disp = "glmgampoi"
-
-    # For marginal LRT (or when NB dispersion is estimated in marginal mode),
-    # fit the intercept+covariate null once and hold its dispersion fixed so
-    # every IC's LRT is strictly nested and fast.
-    if mode == "marginal" and (test == "lrt" or (family == "nb" and isinstance(fit_disp, str))):
-        if null_res is None:
-            null_res, X0, Y = fit_glm_null(
-                Y,
-                family=family,
-                link=link,
-                dispersion=fit_disp,
-                size_factors=size_factors,
-                offset=offset,
-                covariates=covariates,
-                device=dev,
-                batch_size=batch_size,
-                tol=tol,
-                max_iter=max_iter,
-            )
-        if family == "nb" and isinstance(fit_disp, str):
-            fit_disp = null_res.dispersion
+    if need_null and family == "nb" and isinstance(fit_disp, str):
+        fit_disp = null_res.dispersion
 
     fit_kw = {
         "family": family,
@@ -373,9 +360,9 @@ def glm_hits(
 
     n_hits = np.zeros(r, dtype=np.int64)
     n_tested = np.zeros(r, dtype=np.int64)
+    p0 = X0.shape[1]
 
     if mode == "marginal":
-        p0 = X0.shape[1]
         contrast = np.zeros(p0 + 1, dtype=np.float64)
         contrast[-1] = 1.0
         coef_init = (
@@ -390,17 +377,13 @@ def glm_hits(
             if np.linalg.matrix_rank(Xk) < Xk.shape[1]:
                 continue
             res = cuglm.fit(Y, Xk, coef_init=coef_init, **fit_kw)
-            if test == "lrt":
-                pval = _lrt_pvalues(res, null_res, df=1)
-            else:
-                pval = res.wald(contrast)["pvalue"]
-            fdr = bh_adjust(pval)
-            tested = np.isfinite(fdr)
-            n_tested[k] = int(tested.sum())
-            hits = tested & (fdr <= alpha) & (np.abs(res.coef[:, -1]) >= min_abs_coef)
-            n_hits[k] = int(hits.sum())
+            pval = (
+                _lrt_pvalues(res, null_res, df=1)
+                if test == "lrt"
+                else res.wald(contrast)["pvalue"]
+            )
+            n_hits[k], n_tested[k] = _tally_hits(pval, res.coef[:, -1], alpha, min_abs_coef)
     else:
-        p0 = X0.shape[1]
         active_idx = np.flatnonzero(valid_ic)
         if active_idx.size > 0:
             X_full = np.hstack([X0, A_std[:, active_idx]])
@@ -412,30 +395,21 @@ def glm_hits(
             res = cuglm.fit(Y, X_full, **fit_kw)
             if test == "wald":
                 coef_ic = res.coef[:, p0:]
-                se_ic = res.se[:, p0:]
                 with np.errstate(divide="ignore", invalid="ignore"):
-                    stat = coef_ic / se_ic
+                    stat = coef_ic / res.se[:, p0:]
                 dist = stats.t(res.df_resid) if family == "gaussian" else stats.norm()
                 pvals = 2.0 * dist.sf(np.abs(stat))
                 for pos, k in enumerate(active_idx):
-                    fdr = bh_adjust(pvals[:, pos])
-                    tested = np.isfinite(fdr)
-                    n_tested[k] = int(tested.sum())
-                    hits = tested & (fdr <= alpha) & (np.abs(coef_ic[:, pos]) >= min_abs_coef)
-                    n_hits[k] = int(hits.sum())
+                    n_hits[k], n_tested[k] = _tally_hits(
+                        pvals[:, pos], coef_ic[:, pos], alpha, min_abs_coef
+                    )
             else:
                 for pos, k in enumerate(active_idx):
                     keep = [j for j in range(X_full.shape[1]) if j != p0 + pos]
                     pval = res.lrt(X_full[:, keep])["pvalue"]
-                    fdr = bh_adjust(pval)
-                    tested = np.isfinite(fdr)
-                    n_tested[k] = int(tested.sum())
-                    hits = (
-                        tested
-                        & (fdr <= alpha)
-                        & (np.abs(res.coef[:, p0 + pos]) >= min_abs_coef)
+                    n_hits[k], n_tested[k] = _tally_hits(
+                        pval, res.coef[:, p0 + pos], alpha, min_abs_coef
                     )
-                    n_hits[k] = int(hits.sum())
 
     return {
         "n_hits": n_hits,
@@ -472,12 +446,30 @@ def top_feature_indices(loadings, top_n=30, *, pole="abs"):
     if m < 2:
         raise ValueError(f"need at least 2 features (top_n={top_n}, n_features={n_features})")
     scores = np.abs(L) if pole == "abs" else L
-    if m == n_features:
-        return np.argsort(-scores, axis=1)
     part = np.argpartition(-scores, m - 1, axis=1)[:, :m]
     rows = np.arange(r)[:, None]
     order = np.argsort(-scores[rows, part], axis=1)
     return part[rows, order]
+
+
+def _noise_floor_value(noise_floor, m, n_obs):
+    if noise_floor == "mp":
+        return (1.0 + np.sqrt(m / float(n_obs))) ** 2 if n_obs is not None else 1.0
+    if noise_floor == "unit":
+        return 1.0
+    floor = float(noise_floor)
+    if floor < 0:
+        raise ValueError(f"noise_floor must be non-negative, got {noise_floor!r}")
+    return floor
+
+
+def _effective_rank_from_eigvals(eigvals, floor):
+    excess = np.maximum(eigvals - floor, 0.0)
+    total = float(excess.sum())
+    if total <= 0.0:
+        return np.nan
+    p = excess[excess > 0.0] / total
+    return float(np.exp(-float((p * np.log(p)).sum())))
 
 
 def effective_rank(corr, *, n_obs=None, noise_floor="mp"):
@@ -499,22 +491,9 @@ def effective_rank(corr, *, n_obs=None, noise_floor="mp"):
     m = C.shape[0]
     if m < 2:
         return np.nan
-    eigvals = np.linalg.eigvalsh(0.5 * (C + C.T))[::-1]
-    eigvals = np.maximum(eigvals, 0.0)
-    if noise_floor == "mp":
-        floor = (1.0 + np.sqrt(m / float(n_obs))) ** 2 if n_obs is not None else 1.0
-    elif noise_floor == "unit":
-        floor = 1.0
-    else:
-        floor = float(noise_floor)
-        if floor < 0:
-            raise ValueError(f"noise_floor must be non-negative, got {noise_floor!r}")
-    excess = np.maximum(eigvals - floor, 0.0)
-    total = float(excess.sum())
-    if total <= 0.0:
-        return np.nan
-    p = excess[excess > 0.0] / total
-    return float(np.exp(-float((p * np.log(p)).sum())))
+    eigvals = np.maximum(np.linalg.eigvalsh(0.5 * (C + C.T))[::-1], 0.0)
+    floor = _noise_floor_value(noise_floor, m, n_obs)
+    return _effective_rank_from_eigvals(eigvals, floor)
 
 
 def _materialize_columns(expression, cols, xp):
@@ -537,9 +516,7 @@ def _materialize_columns(expression, cols, xp):
         for pos, col in enumerate(cols):
             c = int(col)
             obs_col = expression._observations[:, c:c + 1].toarray()
-            blk = expression._residual_block(c, c + 1, obs_col, np)
-            if hasattr(expression, "_clipped_block"):
-                blk = expression._clipped_block(blk, np)
+            blk = expression._clipped_block(expression._residual_block(c, c + 1, obs_col, np), np)
             out[:, pos] = blk[:, 0]
         return xp.asarray(out, dtype=xp.float64)
     if sparse.issparse(expression):
@@ -601,14 +578,9 @@ def merge_effective_rank(
 
         eigvals = np.maximum(np.linalg.eigvalsh(C_host)[::-1], 0.0)
         top_eigs[k] = float(eigvals[0])
-        if noise_floor == "mp":
-            floor = (1.0 + np.sqrt(mv / float(n_cells))) ** 2
-        elif noise_floor == "unit":
-            floor = 1.0
-        else:
-            floor = float(noise_floor)
+        floor = _noise_floor_value(noise_floor, mv, n_cells)
         n_modes[k] = int((eigvals > floor).sum())
-        eranks[k] = effective_rank(C_host, n_obs=n_cells, noise_floor=noise_floor)
+        eranks[k] = _effective_rank_from_eigvals(eigvals, floor)
         off_sum = float(np.abs(C_host).sum() - mv)
         mean_abs_corr[k] = off_sum / (mv * (mv - 1))
 
@@ -662,31 +634,25 @@ def loading_coherence_null(
     U, valid = _unit_rows(gene_vectors)
     pool = np.flatnonzero(valid)
     m = int(min(int(top_n), pool.size))
-    if m < 2 or int(n_random) < 1:
-        return {
-            "null_mean": np.nan,
-            "null_sd": np.nan,
-            "n_random": int(n_random),
-            "top_n": m,
-            "seed": int(seed),
-        }
-    rng = np.random.default_rng(seed)
     n_random = int(n_random)
-    draws = np.empty((n_random, m), dtype=np.intp)
-    for b in range(n_random):
-        draws[b] = rng.choice(pool, size=m, replace=False)
-
-    U_dev = xp.asarray(U, dtype=xp.float64)
-    scores = np.empty(n_random, dtype=np.float64)
-    batch = 64
-    for lo in range(0, n_random, batch):
-        hi = min(lo + batch, n_random)
-        idx_b = xp.asarray(draws[lo:hi])
-        scores[lo:hi] = _batch_mean_abs_cos(U_dev[idx_b], xp)
+    null_mean = np.nan
+    null_sd = np.nan
+    if m >= 2 and n_random >= 1:
+        rng = np.random.default_rng(seed)
+        draws = np.array(
+            [rng.choice(pool, size=m, replace=False) for _ in range(n_random)], dtype=np.intp
+        )
+        U_dev = xp.asarray(U, dtype=xp.float64)
+        scores = np.empty(n_random, dtype=np.float64)
+        for lo in range(0, n_random, 64):
+            hi = min(lo + 64, n_random)
+            scores[lo:hi] = _batch_mean_abs_cos(U_dev[xp.asarray(draws[lo:hi])], xp)
+        null_mean = float(scores.mean())
+        null_sd = float(scores.std(ddof=1)) if n_random > 1 else np.nan
 
     return {
-        "null_mean": float(scores.mean()),
-        "null_sd": float(scores.std(ddof=1)) if n_random > 1 else np.nan,
+        "null_mean": null_mean,
+        "null_sd": null_sd,
         "n_random": n_random,
         "top_n": m,
         "seed": int(seed),
@@ -842,10 +808,7 @@ def build_knn_graph(embedding, *, n_neighbors=15, use_gpu=True, chunk=2048):
         dist2 = norms2[lo:hi, None] + norms2[None, :] - 2.0 * (blk @ Xd.T)
         local = xp.arange(hi - lo)
         dist2[local, xp.arange(lo, hi)] = xp.inf
-        if k < n - 1:
-            part = xp.argpartition(dist2, k - 1, axis=1)[:, :k]
-        else:
-            part = xp.argsort(dist2, axis=1)[:, :k]
+        part = xp.argpartition(dist2, k - 1, axis=1)[:, :k]
         indices[lo:hi] = to_host(part, xp).astype(np.int32)
 
     indptr = np.arange(0, (n + 1) * k, k, dtype=np.int64)
@@ -918,25 +881,12 @@ def match_previous_rank(activities_prev, activities_curr):
     rank (``prev_max_abs_r``), distinguishing splits/unmerges of existing
     programs from brand-new orthogonal directions.
     """
-    ap, valid_p = _standardize_columns(activities_prev)
-    ac, valid_c = _standardize_columns(activities_curr)
-    n_obs, r_prev = ap.shape
-    r_curr = ac.shape[1]
-    if ac.shape[0] != n_obs:
-        raise ValueError(
-            f"activities_prev has {n_obs} cells but activities_curr has {ac.shape[0]}"
-        )
+    abs_corr = _abs_corr_columns(activities_prev, activities_curr)
+    r_prev, r_curr = abs_corr.shape
     if r_prev > r_curr:
         raise ValueError(
             f"expected previous rank ({r_prev}) <= current rank ({r_curr})"
         )
-    abs_corr = np.abs((ap.T @ ac) / float(max(n_obs, 1)))
-    abs_corr = np.clip(abs_corr, 0.0, 1.0)
-    if not valid_p.all():
-        abs_corr[~valid_p, :] = 0.0
-    if not valid_c.all():
-        abs_corr[:, ~valid_c] = 0.0
-
     row_i, col_j = linear_sum_assignment(-abs_corr)
     is_new = np.ones(r_curr, dtype=bool)
     is_new[col_j] = False
@@ -961,13 +911,15 @@ def _safe_stat(arr, fn):
 
 def summarize_rank(per_ic, *, mask=None):
     """Collapse one rank's per-IC screen arrays (or a boolean subset ``mask``) into scalars."""
-    glm_n_hits = np.asarray(per_ic["glm_n_hits"], dtype=np.int64)
-    glm_pass = np.asarray(per_ic["glm_pass"], dtype=bool)
     sel = np.asarray(mask, dtype=bool) if mask is not None else None
-    if sel is not None:
-        glm_n_hits = glm_n_hits[sel]
-        glm_pass = glm_pass[sel]
 
+    def _pick(key, dtype=np.float64, fallback=None):
+        val = per_ic[key] if fallback is None else per_ic.get(key, per_ic[fallback])
+        arr = np.asarray(val, dtype=dtype)
+        return arr[sel] if sel is not None else arr
+
+    glm_n_hits = _pick("glm_n_hits", np.int64)
+    glm_pass = _pick("glm_pass", bool)
     n = int(glm_n_hits.size)
     out = {
         "rank": n,
@@ -978,25 +930,14 @@ def summarize_rank(per_ic, *, mask=None):
     if "merge_effective_rank" not in per_ic:
         return out
 
-    erank = np.asarray(per_ic["merge_effective_rank"], dtype=np.float64)
-    coh = np.asarray(per_ic["loading_coherence"], dtype=np.float64)
-    coh_z = np.asarray(per_ic["loading_coherence_z"], dtype=np.float64)
-    split_r = np.asarray(per_ic["split_max_abs_r"], dtype=np.float64)
-    partner_r = np.asarray(
-        per_ic.get("split_partner_r", per_ic["split_max_abs_r"]), dtype=np.float64
-    )
-    split_mask = np.asarray(per_ic["split_mask"], dtype=bool)
-    knn_coh = np.asarray(per_ic["knn_coherence"], dtype=np.float64)
-    sap = np.asarray(per_ic["salt_and_pepper"], dtype=bool)
-    if sel is not None:
-        erank = erank[sel]
-        coh = coh[sel]
-        coh_z = coh_z[sel]
-        split_r = split_r[sel]
-        partner_r = partner_r[sel]
-        split_mask = split_mask[sel]
-        knn_coh = knn_coh[sel]
-        sap = sap[sel]
+    erank = _pick("merge_effective_rank")
+    coh = _pick("loading_coherence")
+    coh_z = _pick("loading_coherence_z")
+    split_r = _pick("split_max_abs_r")
+    partner_r = _pick("split_partner_r", fallback="split_max_abs_r")
+    split_mask = _pick("split_mask", bool)
+    knn_coh = _pick("knn_coherence")
+    sap = _pick("salt_and_pepper", bool)
 
     out.update({
         "mean_merge_effective_rank": _safe_stat(erank, np.mean),
@@ -1065,20 +1006,12 @@ def cross_project_activities(operator, components, score_to_activity):
 
 def _abs_corr_columns(x, y):
     """Pairwise ``|corr(x[:, i], y[:, j])`` with zero-variance columns zeroed."""
-    xz, valid_x = _standardize_columns(x)
-    yz, valid_y = _standardize_columns(y)
+    xz, _ = _standardize_columns(x)
+    yz, _ = _standardize_columns(y)
     if xz.shape[0] != yz.shape[0]:
-        raise ValueError(
-            f"row count mismatch: {xz.shape[0]} vs {yz.shape[0]}"
-        )
-    n_obs = max(xz.shape[0], 1)
-    corr = np.abs((xz.T @ yz) / float(n_obs))
-    corr = np.clip(corr, 0.0, 1.0)
-    if not valid_x.all():
-        corr[~valid_x, :] = 0.0
-    if not valid_y.all():
-        corr[:, ~valid_y] = 0.0
-    return corr
+        raise ValueError(f"row count mismatch: {xz.shape[0]} vs {yz.shape[0]}")
+    # Invalid / zero-variance columns are already zeroed by _standardize_columns.
+    return np.clip(np.abs((xz.T @ yz) / float(max(xz.shape[0], 1))), 0.0, 1.0)
 
 
 def cross_split_match(act_a, act_b, proj_b_from_a, proj_a_from_b):
