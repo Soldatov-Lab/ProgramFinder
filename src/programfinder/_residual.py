@@ -23,7 +23,10 @@ from scipy import sparse
 
 from ._backend import _backend
 
-__all__ = ["NBResidualOperator", "BernoulliResidualOperator"]
+__all__ = ["NBResidualOperator", "BernoulliResidualOperator", "RESIDUALS"]
+
+RESIDUALS = ("pearson", "deviance")
+DEFAULT_DEVIANCE_DISPERSION = 0.01
 
 
 # --------------------------------------------------------------------------
@@ -118,17 +121,101 @@ def _validate_depth_bins(value):
     return None if value is None else _positive_int(value, "depth_bins")
 
 
-def _validate_clip(value):
-    """``None`` (no clipping) or a positive, finite bound on ``|Z|``."""
+def _baseline_only(X, size_factors):
+    """Sparse log-rate baseline ``log(sum_i x_ij / sum_i s_i)`` without MoM dispersion."""
+    s = np.asarray(size_factors, dtype=np.float64)
+    sums = np.asarray(X.sum(axis=0)).ravel()
+    rate = np.maximum(sums / np.maximum(float(s.sum()), 1e-12), 1e-10)
+    return np.log(rate)
+
+
+def _validate_residual(value):
+    if value not in RESIDUALS:
+        raise ValueError(f"residual must be one of {RESIDUALS}, got {value!r}")
+    return value
+
+
+def _validate_scalar_dispersion(value):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(
+            "dispersion must be None, 'mom', a non-negative number, or a per-feature array, "
+            f"got {value!r}"
+        )
+    bound = float(value)
+    if not np.isfinite(bound) or bound < 0:
+        raise ValueError(f"dispersion must be finite and non-negative, got {value!r}")
+    return bound
+
+
+def _log1p_over_x(t, xp):
+    """Evaluate ``log(1 + t) / t`` accurately down to ``t = 0`` (including ``t = 0``)."""
+    small = xp.abs(t) <= 1e-5
+    safe_t = xp.where(small, 1.0, t)
+    exact = xp.log1p(xp.where(small, 0.0, t)) / safe_t
+    series = 1.0 - t * (0.5 - t * (1.0 / 3.0 - 0.25 * t))
+    return xp.where(small, series, exact)
+
+
+def _nb_deviance_null(mean, phi, xp):
+    """``-Z_dev`` at a zero count: ``sqrt((2 / phi) * log(1 + phi * mean))`` (exact at 0)."""
+    mean64 = xp.asarray(mean, dtype=xp.float64)
+    phi64 = xp.asarray(phi, dtype=xp.float64)
+    d0 = 2.0 * mean64 * _log1p_over_x(phi64 * mean64, xp)
+    return xp.sqrt(xp.maximum(d0, 0.0))
+
+
+def _nb_deviance_residual(counts, mean, phi, xp):
+    """Signed NB deviance residual, smoothly reducing to Poisson deviance at ``phi = 0``."""
+    x = xp.asarray(counts, dtype=xp.float64)
+    mu = xp.maximum(xp.asarray(mean, dtype=xp.float64), 1e-12)
+    phi64 = xp.asarray(phi, dtype=xp.float64)
+    denom = 1.0 + phi64 * mu
+    diff = x - mu
+    t = phi64 * diff / denom
+    log_ratio = xp.log1p(t)
+    pos = x > 0
+    x_safe = xp.where(pos, x, 1.0)
+    term_x = xp.where(pos, x * (xp.log(x_safe / mu) - log_ratio), 0.0)
+    term_invphi = (diff / denom) * _log1p_over_x(t, xp)
+    d = 2.0 * (term_x - term_invphi)
+    return xp.sign(diff) * xp.sqrt(xp.maximum(d, 0.0))
+
+
+def _bernoulli_deviance_null(p, xp):
+    """``-Z_dev`` at a zero detection: ``sqrt(-2 * log(1 - p))``."""
+    usable = p * (1.0 - p) > 0
+    safe_p = xp.where(usable, p, 0.0)
+    return xp.where(usable, xp.sqrt(xp.maximum(-2.0 * xp.log1p(-safe_p), 0.0)), 0.0)
+
+
+def _bernoulli_deviance_pos(p, xp):
+    """``+Z_dev`` at a positive detection: ``sqrt(-2 * log(p))``."""
+    usable = p * (1.0 - p) > 0
+    safe_p = xp.where(usable, p, 1.0)
+    return xp.where(usable, xp.sqrt(xp.maximum(-2.0 * xp.log(safe_p), 0.0)), 0.0)
+
+
+def _validate_clip(value, n_cells=None):
+    """``None`` (no clipping), ``"auto"``, or a positive, finite bound on ``|Z|``.
+
+    ``"auto"`` resolves to ``clip(sqrt(n_cells / 12), 10.0, 50.0)`` — matching
+    the active-cell MoM-NB residual scale ``sqrt(N / m_min)`` for a minimum
+    population of ~12 cells while flooring at 10 and capping at 50 for large
+    atlases.
+    """
     if value is None:
         return None
-    # Real scalars only: a string, a bool (np.bool_ is not a bool subclass) or
-    # an array is a caller mistake, not a bound.
+    if isinstance(value, str) and value == "auto":
+        if n_cells is None or n_cells <= 0:
+            raise ValueError("clip='auto' requires n_cells > 0")
+        return float(np.clip(np.sqrt(float(n_cells) / 12.0), 10.0, 50.0))
+    # Real scalars only: other strings, bools (np.bool_ is not a bool subclass)
+    # or arrays are caller mistakes, not bounds.
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
-        raise ValueError(f"clip must be a positive number or None, got {value!r}")
+        raise ValueError(f"clip must be a positive number, 'auto', or None, got {value!r}")
     coerced = float(value)
     if not np.isfinite(coerced) or coerced <= 0:
-        raise ValueError(f"clip must be a positive number or None, got {value!r}")
+        raise ValueError(f"clip must be a positive number, 'auto', or None, got {value!r}")
     return coerced
 
 
@@ -537,25 +624,31 @@ class _ImplicitResidualOperator:
 
 
 class NBResidualOperator(_ImplicitResidualOperator):
-    """Matrix-free Pearson residuals under a feature-wise NB null model.
+    """Matrix-free Pearson or deviance residuals under a feature-wise NB null model.
 
-    The conceptual matrix is ``(X - s * rate) / sqrt(mu + phi * mu**2)``.
+    With ``residual="pearson"`` (default), the conceptual matrix is
+    ``(X - s * rate) / sqrt(mu + phi * mu**2)``. With ``residual="deviance"``,
+    it is the signed NB deviance residual (reducing smoothly to Poisson
+    deviance at ``phi = 0``), which compresses rare-gene single-cell spikes as
+    ``O(sqrt(x * log(x / mu)))`` without needing a hard clip.
+
     Counts stay sparse on the host and only one feature block is densified on
     the selected compute device.
 
-    ``clip`` bounds the residual at ``+-clip`` (``None``: no clipping). One
-    count of a rare gene in a shallow cell gives a Pearson residual far above
-    the rest of the matrix, and a few such entries can each pull a principal
-    component onto themselves. A zero count has residual ``-sqrt(w)``, at most
-    ``1 / sqrt(phi)``, so for any practical bound only observed counts are
-    clipped and the operator stays sparse-plus-binned; see
-    :class:`_ImplicitResidualOperator`. The null parameters are fitted on the
-    raw counts either way.
+    ``dispersion`` controls the NB overdispersion ``phi`` when ``baseline`` is
+    not supplied: ``"mom"`` fits per-feature method-of-moments dispersion (the
+    default for Pearson residuals), while a non-negative float fixes a uniform
+    dispersion across features (``0.01``, i.e. ``theta = 100``, is the default
+    for deviance residuals so program variance is not absorbed into ``phi``;
+    ``0.0`` gives exact Poisson deviance).
+
+    ``clip`` bounds the residual at ``+-clip`` (``None``: no clipping). The
+    null parameters are fitted on the raw counts either way.
     """
 
     def __init__(self, counts, size_factors=None, *, block_size=512,
                  depth_bins=256, device="gpu", baseline=None, dispersion=None,
-                 bin_assignment=None, clip=None):
+                 bin_assignment=None, clip=None, residual="pearson"):
         self.counts = sparse.csc_matrix(counts, dtype=np.float32)
         self.counts.sum_duplicates()
         self.counts.eliminate_zeros()
@@ -567,25 +660,54 @@ class NBResidualOperator(_ImplicitResidualOperator):
                              else np.asarray(size_factors, dtype=np.float64))
         if self.size_factors.shape != (self.shape[0],):
             raise ValueError("size_factors must contain one value per cell")
-        if (baseline is None) != (dispersion is None):
-            raise ValueError("supply baseline and dispersion together, or neither")
-        # validate the cheap arguments before the method-of-moments fit
+        # validate the cheap arguments before the null fit
         self.block_size = _positive_int(block_size, "block_size")
         self.depth_bins = _validate_depth_bins(depth_bins)
-        self.clip = _validate_clip(clip)
+        self.clip = _validate_clip(clip, self.shape[0])
+        self.residual = _validate_residual(residual)
         if baseline is None:
-            # Program-free method of moments: with nothing explaining the
-            # programs, their structure is absorbed into the dispersion.
-            # `refit_null_given_programs` is the corrected version.
-            self.baseline, self.dispersion = _null_parameters(
-                self.counts.tocsr(), self.size_factors
-            )
+            if dispersion is None:
+                if self.residual == "pearson":
+                    self.baseline, self.dispersion = _null_parameters(
+                        self.counts.tocsr(), self.size_factors
+                    )
+                else:
+                    self.baseline = _baseline_only(self.counts.tocsr(), self.size_factors)
+                    self.dispersion = np.full(
+                        self.shape[1], DEFAULT_DEVIANCE_DISPERSION, dtype=np.float64
+                    )
+            elif isinstance(dispersion, str):
+                if dispersion != "mom":
+                    raise ValueError(
+                        f"dispersion string must be 'mom', got {dispersion!r}"
+                    )
+                self.baseline, self.dispersion = _null_parameters(
+                    self.counts.tocsr(), self.size_factors
+                )
+            elif isinstance(dispersion, numbers.Real) and not isinstance(dispersion, bool):
+                phi_scalar = _validate_scalar_dispersion(dispersion)
+                self.baseline = _baseline_only(self.counts.tocsr(), self.size_factors)
+                self.dispersion = np.full(self.shape[1], phi_scalar, dtype=np.float64)
+            else:
+                raise ValueError(
+                    "supply baseline and dispersion together, or pass dispersion=None, "
+                    "'mom', or a non-negative scalar"
+                )
         else:
+            if dispersion is None or (isinstance(dispersion, str) and dispersion == "mom"):
+                raise ValueError("supply baseline and dispersion together, or neither")
             self.baseline = np.asarray(baseline, dtype=np.float64)
-            self.dispersion = np.asarray(dispersion, dtype=np.float64)
-            if self.baseline.shape != (self.shape[1],) or \
-                    self.dispersion.shape != (self.shape[1],):
+            if self.baseline.shape != (self.shape[1],):
                 raise ValueError("baseline and dispersion need one value per feature")
+            if isinstance(dispersion, numbers.Real) and not isinstance(dispersion, bool):
+                phi_scalar = _validate_scalar_dispersion(dispersion)
+                self.dispersion = np.full(self.shape[1], phi_scalar, dtype=np.float64)
+            else:
+                self.dispersion = np.asarray(dispersion, dtype=np.float64)
+                if self.dispersion.shape != (self.shape[1],):
+                    raise ValueError("baseline and dispersion need one value per feature")
+                if not np.all(np.isfinite(self.dispersion)) or np.any(self.dispersion < 0):
+                    raise ValueError("dispersion must be finite and non-negative")
         self.rate = np.exp(self.baseline)
         self.effect_link = "log"
         self.device = device
@@ -626,20 +748,20 @@ class NBResidualOperator(_ImplicitResidualOperator):
 
         csr, rows, cols = self._nonzero_coordinates()
         mean = self.size_factors[rows] * self.rate[cols]
-        inv_sd = 1 / np.sqrt(np.maximum(mean + self.dispersion[cols] * mean**2, 1e-8))
-        weighted_data = csr.data * inv_sd
-
-        # The Fisher weight of the same null, gathered onto the nonzeros. The
-        # design-side products need `sqrt(w) * Z`, and for the NB null `sqrt(w)`
-        # is also the residual null block, so this is that same quantity carried
-        # onto the observed terms once rather than per iteration.
+        phi = self.dispersion[cols]
         bin_mean = self.bin_size_factors[self.bin_index[rows]] * self.rate[cols]
         root_weight = np.sqrt(
-            bin_mean / np.maximum(1 + self.dispersion[cols] * bin_mean, 1e-8)
+            bin_mean / np.maximum(1 + phi * bin_mean, 1e-8)
         )
-        # `root_weight` is also the residual null at the nonzeros, so Z there is
-        # `weighted_data - root_weight`; the clip acts on that difference.
-        weighted_data = self._clip_nonzeros(weighted_data, root_weight,
+        if self.residual == "pearson":
+            inv_sd = 1 / np.sqrt(np.maximum(mean + phi * mean**2, 1e-8))
+            weighted_data = csr.data * inv_sd
+            null_at_nz = root_weight
+        else:
+            null_at_nz = _nb_deviance_null(bin_mean, phi, np)
+            z_obs = _nb_deviance_residual(csr.data, mean, phi, np)
+            weighted_data = z_obs + null_at_nz
+        weighted_data = self._clip_nonzeros(weighted_data, null_at_nz,
                                             self.bin_index[rows], cols)
         self._cache_binned_observations(csr, weighted_data,
                                         weighted_data * root_weight)
@@ -650,49 +772,61 @@ class NBResidualOperator(_ImplicitResidualOperator):
     def _host_residual_null_at(self, bins, columns):
         return self._residual_null_at(bins, columns, np)
 
-    def _residual_null_block(self, start, stop, xp):
-        """``sqrt(w)`` over depth bins, which is also ``-Z`` at a zero count.
-
-        With ``m = s_b * rate`` and Fisher weight ``w = m / (1 + phi m)``, the
-        Pearson residual satisfies ``Z = sqrt(w) * t`` for the working target
-        ``t = (x - m) / m``. At ``x = 0`` that is ``-sqrt(w)``, so the single
-        array serves both as the null contribution to ``Z`` and as the design
-        weight the weighted fit needs. This coincidence is specific to the NB
-        null; see :class:`BernoulliResidualOperator`.
-        """
+    def _root_weight_block(self, start, stop, xp):
+        """Fisher root-weight ``sqrt(w) = sqrt(m / (1 + phi * m))`` over depth bins."""
         s = xp.asarray(self.bin_size_factors, dtype=xp.float32)[:, None]
         rate = xp.asarray(self.rate[start:stop], dtype=xp.float32)[None, :]
         phi = xp.asarray(self.dispersion[start:stop], dtype=xp.float32)[None, :]
         mean = s * rate
         return xp.sqrt(mean / xp.maximum(1 + phi * mean, 1e-8))
 
+    def _residual_null_block(self, start, stop, xp):
+        """``-Z`` at a zero count over depth bins."""
+        if self.residual == "pearson":
+            return self._root_weight_block(start, stop, xp)
+        s = xp.asarray(self.bin_size_factors, dtype=xp.float64)[:, None]
+        rate = xp.asarray(self.rate[start:stop], dtype=xp.float64)[None, :]
+        phi = xp.asarray(self.dispersion[start:stop], dtype=xp.float64)[None, :]
+        return _nb_deviance_null(s * rate, phi, xp).astype(xp.float32)
+
     def _residual_null_at(self, bins, columns, xp):
         """:meth:`_residual_null_block` at ``(bins[k], columns[k])`` pairs."""
-        s = xp.asarray(self.bin_size_factors, dtype=xp.float32)[bins]
-        rate = xp.asarray(self.rate, dtype=xp.float32)[columns]
-        phi = xp.asarray(self.dispersion, dtype=xp.float32)[columns]
-        mean = s * rate
-        return xp.sqrt(mean / xp.maximum(1 + phi * mean, 1e-8))
+        if self.residual == "pearson":
+            s = xp.asarray(self.bin_size_factors, dtype=xp.float32)[bins]
+            rate = xp.asarray(self.rate, dtype=xp.float32)[columns]
+            phi = xp.asarray(self.dispersion, dtype=xp.float32)[columns]
+            mean = s * rate
+            return xp.sqrt(mean / xp.maximum(1 + phi * mean, 1e-8))
+        s = xp.asarray(self.bin_size_factors, dtype=xp.float64)[bins]
+        rate = xp.asarray(self.rate, dtype=xp.float64)[columns]
+        phi = xp.asarray(self.dispersion, dtype=xp.float64)[columns]
+        return _nb_deviance_null(s * rate, phi, xp).astype(xp.float32)
 
-    #: retained name; the NB residual null and ``sqrt(w)`` are the same array
+    #: retained name for the residual null block
     _null_block = _residual_null_block
-    _root_weight_block = _residual_null_block
 
     def weight_block(self, start, stop, xp):
         """Fisher weights ``w`` for one feature block, over depth bins."""
-        return xp.square(self._residual_null_block(start, stop, xp))
+        return xp.square(self._root_weight_block(start, stop, xp))
 
     def _root_weighted_null_block(self, start, stop, xp):
-        """``-sqrt(w) * Z`` at a zero count, which for the NB null is ``w``."""
-        return self.weight_block(start, stop, xp)
+        """``-sqrt(w) * Z`` at a zero count (``w`` for Pearson, ``sqrt(w) * null`` for deviance)."""
+        if self.residual == "pearson":
+            return self.weight_block(start, stop, xp)
+        return self._root_weight_block(start, stop, xp) * self._residual_null_block(start, stop, xp)
 
     def _residual_block(self, start, stop, counts, xp):
-        s = xp.asarray(self.size_factors, dtype=xp.float32)[:, None]
-        rate = xp.asarray(self.rate[start:stop], dtype=xp.float32)[None, :]
-        phi = xp.asarray(self.dispersion[start:stop], dtype=xp.float32)[None, :]
-        mean = s * rate
-        scale = xp.sqrt(xp.maximum(mean + phi * mean**2, 1e-8))
-        return (xp.asarray(counts, dtype=xp.float32) - mean) / scale
+        if self.residual == "pearson":
+            s = xp.asarray(self.size_factors, dtype=xp.float32)[:, None]
+            rate = xp.asarray(self.rate[start:stop], dtype=xp.float32)[None, :]
+            phi = xp.asarray(self.dispersion[start:stop], dtype=xp.float32)[None, :]
+            mean = s * rate
+            scale = xp.sqrt(xp.maximum(mean + phi * mean**2, 1e-8))
+            return (xp.asarray(counts, dtype=xp.float32) - mean) / scale
+        s = xp.asarray(self.size_factors, dtype=xp.float64)[:, None]
+        rate = xp.asarray(self.rate[start:stop], dtype=xp.float64)[None, :]
+        phi = xp.asarray(self.dispersion[start:stop], dtype=xp.float64)[None, :]
+        return _nb_deviance_residual(counts, s * rate, phi, xp).astype(xp.float32)
 
 def _fit_detection_rates(depths, detection_totals, block_size, xp=np, n_iter=40):
     """Per-feature detection rate ``q_j`` of the depth-adjusted Bernoulli null.
@@ -782,7 +916,7 @@ class BernoulliResidualOperator(_ImplicitResidualOperator):
 
     def __init__(self, counts, depths=None, *, block_size=512, depth_bins=256,
                  device="gpu", detection_rate=None, n_bisection_iterations=40,
-                 clip=None):
+                 clip=None, residual="pearson"):
         raw = sparse.csc_matrix(counts, dtype=np.float32)
         raw.sum_duplicates()
         raw.eliminate_zeros()
@@ -823,7 +957,8 @@ class BernoulliResidualOperator(_ImplicitResidualOperator):
         self.effect_link = "logit"
         self.block_size = _positive_int(block_size, "block_size")
         self.depth_bins = _validate_depth_bins(depth_bins)
-        self.clip = _validate_clip(clip)
+        self.clip = _validate_clip(clip, self.shape[0])
+        self.residual = _validate_residual(residual)
         self.device = device
         self.n_bisection_iterations = _positive_int(
             n_bisection_iterations, "n_bisection_iterations"
@@ -923,26 +1058,37 @@ class BernoulliResidualOperator(_ImplicitResidualOperator):
         # at every stored nonzero. Degenerate columns contribute nothing, which
         # is what `cp.where(std > 0, ..., 0)` does in the dense reference.
         safe_variance = np.where(usable, variance, 1.0)
-        observed = np.where(usable, csr.data / np.sqrt(safe_variance), 0.0)
-        if self.clip is None:
-            root_observed = np.where(usable, csr.data, 0.0)
+        if self.residual == "pearson":
+            observed = np.where(usable, csr.data / np.sqrt(safe_variance), 0.0)
+            if self.clip is None:
+                root_observed = np.where(usable, csr.data, 0.0)
+            else:
+                null = np.where(usable, np.sqrt(p / np.where(usable, 1.0 - p, 1.0)), 0.0)
+                observed = self._clip_nonzeros(observed, null, self.bin_index[rows], cols)
+                root_observed = np.where(usable, observed * np.sqrt(safe_variance), 0.0)
         else:
-            null = np.where(usable, np.sqrt(p / np.where(usable, 1.0 - p, 1.0)), 0.0)
+            null = _bernoulli_deviance_null(p, np)
+            pos = _bernoulli_deviance_pos(p, np)
+            observed = np.where(usable, pos + null, 0.0)
             observed = self._clip_nonzeros(observed, null, self.bin_index[rows], cols)
             root_observed = np.where(usable, observed * np.sqrt(safe_variance), 0.0)
         self._cache_binned_observations(csr, observed, root_observed)
 
     def _host_residual_null_block(self, start, stop):
         p = self.bin_p[:, start:stop]
-        usable = p * (1.0 - p) > 0
-        return np.where(usable, np.sqrt(p / np.where(usable, 1.0 - p, 1.0)), 0.0)
+        if self.residual == "pearson":
+            usable = p * (1.0 - p) > 0
+            return np.where(usable, np.sqrt(p / np.where(usable, 1.0 - p, 1.0)), 0.0)
+        return _bernoulli_deviance_null(p, np)
 
     def _host_residual_null_at(self, bins, columns):
         # the formula of `_residual_null_at`, on the host table: going through
         # `_device_bin_p(np)` would cache a host array for a GPU operator
         p = self.bin_p[bins, columns]
-        usable = p * (1 - p) > 0
-        return np.where(usable, np.sqrt(p / np.where(usable, 1 - p, 1)), 0).astype(np.float32)
+        if self.residual == "pearson":
+            usable = p * (1 - p) > 0
+            return np.where(usable, np.sqrt(p / np.where(usable, 1 - p, 1)), 0).astype(np.float32)
+        return _bernoulli_deviance_null(p, np).astype(np.float32)
 
     def _device_bin_p(self, xp):
         if self._bin_p_device is None:
@@ -970,39 +1116,43 @@ class BernoulliResidualOperator(_ImplicitResidualOperator):
         return xp.sqrt(p * (1 - p)).astype(xp.float32)
 
     def _residual_null_block(self, start, stop, xp):
-        """``-Z`` at a zero detection, which is ``sqrt(p / (1 - p))``.
-
-        This is *not* ``sqrt(w)``. The Bernoulli Pearson residual divides by
-        ``sqrt(p(1-p))`` while the Fisher weight multiplies by it, so the two
-        differ by a factor of ``p(1-p)`` rather than coinciding as they do for
-        the NB null.
-        """
+        """``-Z`` at a zero detection: ``sqrt(p/(1-p))`` (Pearson) or ``sqrt(-2 log(1-p))``."""
         p = self._binned_p(start, stop, xp)
-        variance = p * (1 - p)
-        usable = variance > 0
-        null = xp.where(usable, xp.sqrt(p / xp.where(usable, 1 - p, 1)), 0)
-        return null.astype(xp.float32)
+        if self.residual == "pearson":
+            variance = p * (1 - p)
+            usable = variance > 0
+            null = xp.where(usable, xp.sqrt(p / xp.where(usable, 1 - p, 1)), 0)
+            return null.astype(xp.float32)
+        return _bernoulli_deviance_null(p, xp).astype(xp.float32)
 
     def _residual_null_at(self, bins, columns, xp):
         """:meth:`_residual_null_block` at ``(bins[k], columns[k])`` pairs."""
         p = self._device_bin_p(xp)[bins, columns]
-        variance = p * (1 - p)
-        usable = variance > 0
-        null = xp.where(usable, xp.sqrt(p / xp.where(usable, 1 - p, 1)), 0)
-        return null.astype(xp.float32)
+        if self.residual == "pearson":
+            variance = p * (1 - p)
+            usable = variance > 0
+            null = xp.where(usable, xp.sqrt(p / xp.where(usable, 1 - p, 1)), 0)
+            return null.astype(xp.float32)
+        return _bernoulli_deviance_null(p, xp).astype(xp.float32)
 
     def _root_weighted_null_block(self, start, stop, xp):
-        """``-sqrt(w) * Z`` at a zero detection, which is just ``p``."""
+        """``-sqrt(w) * Z`` at a zero detection (``p`` for Pearson, else ``sqrt(w) * null``)."""
         p = self._binned_p(start, stop, xp)
-        return xp.where(p * (1 - p) > 0, p, 0).astype(xp.float32)
+        if self.residual == "pearson":
+            return xp.where(p * (1 - p) > 0, p, 0).astype(xp.float32)
+        return self._root_weight_block(start, stop, xp) * self._residual_null_block(start, stop, xp)
 
     def _residual_block(self, start, stop, detections, xp):
         p = self._detection_probability(start, stop, xp)
-        variance = p * (1 - p)
-        usable = variance > 0
         x = xp.asarray(detections, dtype=xp.float64)
-        residual = xp.where(
-            usable, (x - p) / xp.sqrt(xp.where(usable, variance, 1.0)), 0.0
-        )
-        return residual.astype(xp.float32)
+        if self.residual == "pearson":
+            variance = p * (1 - p)
+            usable = variance > 0
+            residual = xp.where(
+                usable, (x - p) / xp.sqrt(xp.where(usable, variance, 1.0)), 0.0
+            )
+            return residual.astype(xp.float32)
+        pos = _bernoulli_deviance_pos(p, xp)
+        null = _bernoulli_deviance_null(p, xp)
+        return xp.where(x > 0, pos, -null).astype(xp.float32)
 

@@ -420,6 +420,19 @@ def test_clip_validation_accepts_real_scalars(clip):
     assert operator.clip == 30.0 and type(operator.clip) is float
 
 
+def test_nb_clip_auto_scales_with_cell_count():
+    counts = _spiky_nb_counts()
+    op = NBResidualOperator(counts, depth_bins=8, device="cpu", clip="auto")
+    expected = float(np.clip(np.sqrt(counts.shape[0] / 12.0), 10.0, 50.0))
+    assert op.clip == expected
+    from programfinder._residual import _validate_clip
+    assert _validate_clip("auto", 2700) == pytest.approx(15.0)
+    assert _validate_clip("auto", 100) == 10.0
+    assert _validate_clip("auto", 100_000) == 50.0
+    with pytest.raises(ValueError, match="clip"):
+        _validate_clip("invalid", 2700)
+
+
 def test_nb_clip_is_validated_before_the_null_fit(monkeypatch):
     import programfinder._residual as residual_module
 
@@ -453,3 +466,192 @@ def test_clipped_gpu_matches_cpu(model, depth_bins):
                                    getattr(device, name)(argument).get(), rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(host.column_sumsq(), device.column_sumsq().get(),
                                rtol=1e-4, atol=1e-4)
+
+
+# --------------------------------------------------------------------------
+# Deviance residuals (NB, Poisson, Bernoulli)
+# --------------------------------------------------------------------------
+
+def _dense_nb_deviance_ref(counts, size_factors, rate, phi):
+    X = np.asarray(counts, dtype=np.float64)
+    mu = np.asarray(size_factors, dtype=np.float64)[:, None] * rate[None, :]
+    phi = np.asarray(phi, dtype=np.float64)[None, :]
+    out = np.empty_like(X)
+    for i in range(X.shape[0]):
+        for j in range(X.shape[1]):
+            x, m, p = X[i, j], mu[i, j], phi[0, j]
+            if p == 0.0:
+                d = 2.0 * (x * np.log(x / m) - (x - m)) if x > 0 else 2.0 * m
+            else:
+                t1 = x * np.log(x / m) if x > 0 else 0.0
+                t2 = (x + 1.0 / p) * np.log((1.0 + p * x) / (1.0 + p * m))
+                d = 2.0 * (t1 - t2)
+            out[i, j] = np.sign(x - m) * np.sqrt(max(d, 0.0))
+    return out
+
+
+@pytest.mark.parametrize("dispersion", [0.0, 0.01, 0.5, "mom"])
+def test_nb_deviance_exact_and_binned_match_reference(dispersion):
+    rng = np.random.default_rng(17)
+    counts = sparse.csr_matrix(rng.poisson(rng.uniform(0.05, 3.0, (45, 29))))
+    exact = NBResidualOperator(
+        counts, block_size=7, depth_bins=None, device="cpu",
+        residual="deviance", dispersion=dispersion,
+    )
+    ref = _dense_nb_deviance_ref(counts.toarray(), exact.size_factors, exact.rate, exact.dispersion)
+    dense = exact.toarray()
+    np.testing.assert_allclose(dense, ref, rtol=1e-5, atol=1e-5)
+
+    # Exact-mode products match materialized deviance residuals
+    right = rng.normal(size=(29, 4)).astype(np.float32)
+    left = rng.normal(size=(45, 3)).astype(np.float32)
+    np.testing.assert_allclose(exact.matmat(right), dense @ right, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(exact.rmatmat(left), dense.T @ left, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(exact.column_sumsq(), np.square(dense).sum(0), rtol=1e-5, atol=1e-5)
+
+    # Binned products (including root-weighted) match dense_binned()
+    binned = NBResidualOperator(
+        counts, block_size=7, depth_bins=8, device="cpu",
+        residual="deviance", dispersion=dispersion,
+    )
+    residual, root_weight = binned.dense_binned()
+    np.testing.assert_allclose(binned.matmat(right), residual @ right, rtol=2e-5, atol=2e-5)
+    np.testing.assert_allclose(binned.rmatmat(left), residual.T @ left, rtol=2e-5, atol=2e-5)
+    np.testing.assert_allclose(
+        binned.root_weighted_matmat(right), (root_weight * residual) @ right, rtol=2e-5, atol=2e-5
+    )
+    np.testing.assert_allclose(
+        binned.root_weighted_rmatmat(left), (root_weight * residual).T @ left, rtol=2e-5, atol=2e-5
+    )
+    np.testing.assert_allclose(
+        binned.column_sumsq(), np.square(residual).sum(0), rtol=2e-5, atol=2e-5
+    )
+    np.testing.assert_allclose(
+        binned.column_sumsq(nnz_chunk=7), np.square(residual).sum(0), rtol=2e-5, atol=2e-5
+    )
+
+    # With one bin per cell, binned deviance equals exact deviance
+    full_bins = NBResidualOperator(
+        counts, block_size=7, depth_bins=counts.shape[0], device="cpu",
+        residual="deviance", dispersion=dispersion,
+    )
+    np.testing.assert_allclose(full_bins.dense_binned()[0], dense, rtol=2e-5, atol=2e-5)
+
+
+def test_nb_deviance_default_dispersion_and_spike_compression():
+    counts = _spiky_nb_counts()
+    pearson = NBResidualOperator(counts, depth_bins=8, device="cpu", residual="pearson")
+    deviance = NBResidualOperator(counts, depth_bins=8, device="cpu", residual="deviance")
+    assert deviance.residual == "deviance"
+    np.testing.assert_allclose(deviance.dispersion, 0.01)
+    # Deviance naturally compresses the single-cell outlier spike far below unclipped Pearson
+    assert np.abs(deviance.dense_binned()[0]).max() < 0.35 * np.abs(pearson.dense_binned()[0]).max()
+
+
+def test_nb_deviance_with_clip_matches_dense():
+    counts = _spiky_nb_counts()
+    plain = NBResidualOperator(counts, depth_bins=8, device="cpu", residual="deviance")
+    z_plain, _ = plain.dense_binned()
+    clip = _clip_between(plain, z_plain)
+    clipped = NBResidualOperator(counts, depth_bins=8, device="cpu", residual="deviance", clip=clip)
+    z_clip, w_clip = clipped.dense_binned()
+    np.testing.assert_allclose(z_clip, np.clip(z_plain, -clip, clip), rtol=1e-5, atol=1e-5)
+    rng = np.random.default_rng(9)
+    right = rng.normal(size=(counts.shape[1], 3)).astype(np.float32)
+    np.testing.assert_allclose(
+        clipped.root_weighted_matmat(right), (w_clip * z_clip) @ right, rtol=2e-5, atol=2e-5
+    )
+
+
+def test_bernoulli_deviance_exact_and_binned_match_reference():
+    rng = np.random.default_rng(19)
+    mask = rng.random((40, 24)) < rng.uniform(0.05, 0.5, 24)
+    counts = sparse.csr_matrix(mask.astype(np.float32))
+    depths = rng.uniform(50.0, 200.0, size=40)
+    exact = BernoulliResidualOperator(
+        counts, depths=depths, block_size=7, depth_bins=None, device="cpu", residual="deviance"
+    )
+    q = exact.detection_rate
+    p = -np.expm1(depths[:, None] * np.log1p(-q)[None, :])
+    x = (counts.toarray() > 0)
+    usable = p * (1.0 - p) > 0
+    ref = np.where(
+        usable,
+        np.where(x, np.sqrt(-2.0 * np.log(np.where(usable, p, 1.0))),
+                 -np.sqrt(-2.0 * np.log1p(-np.where(usable, p, 0.0)))),
+        0.0,
+    )
+    np.testing.assert_allclose(exact.toarray(), ref, rtol=1e-5, atol=1e-5)
+
+    binned = BernoulliResidualOperator(
+        counts, depths=depths, block_size=7, depth_bins=6, device="cpu", residual="deviance"
+    )
+    residual, root_weight = binned.dense_binned()
+    right = rng.normal(size=(24, 3)).astype(np.float32)
+    left = rng.normal(size=(40, 2)).astype(np.float32)
+    np.testing.assert_allclose(binned.matmat(right), residual @ right, rtol=2e-5, atol=2e-5)
+    np.testing.assert_allclose(binned.rmatmat(left), residual.T @ left, rtol=2e-5, atol=2e-5)
+    np.testing.assert_allclose(
+        binned.root_weighted_matmat(right), (root_weight * residual) @ right, rtol=2e-5, atol=2e-5
+    )
+    np.testing.assert_allclose(
+        binned.root_weighted_rmatmat(left), (root_weight * residual).T @ left, rtol=2e-5, atol=2e-5
+    )
+    np.testing.assert_allclose(
+        binned.column_sumsq(), np.square(residual).sum(0), rtol=2e-5, atol=2e-5
+    )
+
+
+def test_deviance_validation_errors():
+    counts = _spiky_nb_counts()
+    with pytest.raises(ValueError, match="residual"):
+        NBResidualOperator(counts, depth_bins=8, device="cpu", residual="bogus")
+    with pytest.raises(ValueError, match="residual"):
+        BernoulliResidualOperator(counts, depth_bins=8, device="cpu", residual="bogus")
+    with pytest.raises(ValueError, match="dispersion"):
+        NBResidualOperator(counts, depth_bins=8, device="cpu", residual="deviance", dispersion=-0.1)
+    with pytest.raises(ValueError, match="dispersion"):
+        NBResidualOperator(counts, depth_bins=8, device="cpu", residual="deviance", dispersion=True)
+    with pytest.raises(ValueError, match="dispersion"):
+        NBResidualOperator(
+            counts, depth_bins=8, device="cpu", residual="deviance", dispersion="bad"
+        )
+
+
+@requires_gpu
+@pytest.mark.parametrize("model,depth_bins,dispersion", [
+    ("nb", 8, 0.01),
+    ("nb", 8, 0.0),
+    ("nb", None, 0.01),
+    ("bernoulli", 8, None),
+])
+def test_deviance_gpu_matches_cpu(model, depth_bins, dispersion):
+    counts = _spiky_nb_counts()
+    if model == "nb":
+        host = NBResidualOperator(
+            counts, depth_bins=depth_bins, device="cpu",
+            residual="deviance", dispersion=dispersion,
+        )
+        dev = NBResidualOperator(
+            counts, depth_bins=depth_bins, device="gpu",
+            residual="deviance", dispersion=dispersion,
+        )
+    else:
+        host = BernoulliResidualOperator(
+            counts, depth_bins=depth_bins, device="cpu", residual="deviance",
+        )
+        dev = BernoulliResidualOperator(
+            counts, depth_bins=depth_bins, device="gpu", residual="deviance",
+        )
+    rng = np.random.default_rng(4)
+    right = rng.normal(size=(host.shape[1], 3)).astype(np.float32)
+    left = rng.normal(size=(host.shape[0], 2)).astype(np.float32)
+    products = [("matmat", right), ("rmatmat", left)]
+    if depth_bins is not None:
+        products += [("root_weighted_matmat", right), ("root_weighted_rmatmat", left)]
+    for name, argument in products:
+        np.testing.assert_allclose(
+            getattr(host, name)(argument), getattr(dev, name)(argument).get(),
+            rtol=1e-4, atol=1e-4,
+        )
+    np.testing.assert_allclose(host.column_sumsq(), dev.column_sumsq().get(), rtol=1e-4, atol=1e-4)
