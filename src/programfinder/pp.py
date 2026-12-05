@@ -21,9 +21,14 @@ import numpy as np
 from scipy import sparse
 
 from ._backend import resolve_device
-from ._residual import BernoulliResidualOperator, NBResidualOperator
+from ._residual import (
+    RESIDUALS,
+    BernoulliResidualOperator,
+    NBResidualOperator,
+    _validate_residual,
+)
 
-__all__ = ["residual_null", "residual_operator", "feature_coordinates", "MODELS"]
+__all__ = ["residual_null", "residual_operator", "feature_coordinates", "MODELS", "RESIDUALS"]
 
 
 def feature_coordinates(adata, *, chrom_key=None, start_key=None, end_key=None, copy=False):
@@ -78,14 +83,22 @@ def _depth(adata, depth_key, counts, model):
     return depth
 
 
-def residual_null(adata, *, model="nb", layer=None, depth_key=None, depth_bins=256,
-                  block_size=512, clip=None, device="auto", key="pf_residual", copy=False):
+def residual_null(adata, *, model="nb", residual="pearson", dispersion=None,
+                  layer=None, depth_key=None, depth_bins=256, block_size=512,
+                  clip=None, device="auto", key="pf_residual", copy=False):
     """Fit and record the feature-wise null of the count matrix.
 
     Parameters
     ----------
     adata : AnnData with raw counts in ``.X`` or ``.layers[layer]``
     model : ``"nb"`` (UMI counts) or ``"bernoulli"`` (detections, e.g. ATAC)
+    residual : ``"pearson"`` (default) or ``"deviance"``
+    dispersion : NB overdispersion ``phi`` (only for ``model="nb"``).
+        ``None`` uses per-feature method-of-moments (``"mom"``) for Pearson
+        residuals and fixed ``0.01`` (``theta = 100``) for deviance residuals
+        so program variance is not absorbed into ``phi``. Pass ``0.0`` for
+        exact Poisson deviance, a positive float for fixed-dispersion NB, or
+        ``"mom"`` for per-feature method-of-moments.
     layer : layer holding the counts; ``None`` uses ``.X``
     depth_key : ``adata.obs`` column with the per-cell depth. For NB the
         default is the row sum, turned into a size factor. For Bernoulli it is
@@ -93,8 +106,10 @@ def residual_null(adata, *, model="nb", layer=None, depth_key=None, depth_bins=2
     depth_bins : number of equal-count depth bins for the binned null, or
         ``None`` for the exact blockwise evaluation (no PCA possible then)
     block_size : features densified per block on the compute device
-    clip : bound on the Pearson residual, ``Z -> clip(Z, -clip, clip)``, or
-        ``None``. It changes the residual, not the null: the null parameters
+    clip : bound on the residual, ``Z -> clip(Z, -clip, clip)``, ``"auto"``, or
+        ``None``. ``"auto"`` uses ``clip(sqrt(n_cells / 12), 10, 50)`` to damp
+        rare-gene single-cell bursts while preserving populations of >= ~12
+        cells. It changes the residual, not the null: the null parameters
         are fitted on the raw counts either way. Recorded with the null so
         ``residual_operator`` (and ``tl.pca``) rebuild the clipped operator.
         With depth bins only observed entries may exceed the bound; a null
@@ -107,24 +122,34 @@ def residual_null(adata, *, model="nb", layer=None, depth_key=None, depth_bins=2
     """
     if model not in MODELS:
         raise ValueError(f"model must be one of {MODELS}, got {model!r}")
+    _validate_residual(residual)
+    if model == "bernoulli" and dispersion is not None:
+        raise ValueError("dispersion applies only to model='nb'")
     adata = adata.copy() if copy else adata
     device = resolve_device(device)
     counts = _counts(adata, layer)
     depth = _depth(adata, depth_key, counts, model)
     if model == "nb":
         size_factors = depth / depth.mean()
-        operator = NBResidualOperator(counts, size_factors=size_factors, depth_bins=depth_bins,
-                                      block_size=block_size, device=device, clip=clip)
+        operator = NBResidualOperator(
+            counts, size_factors=size_factors, depth_bins=depth_bins,
+            block_size=block_size, device=device, clip=clip,
+            residual=residual, dispersion=dispersion,
+        )
         adata.var[f"{key}_baseline"] = operator.baseline
         adata.var[f"{key}_dispersion"] = operator.dispersion
         adata.obs[f"{key}_depth"] = size_factors
     else:
-        operator = BernoulliResidualOperator(counts, depths=depth, depth_bins=depth_bins,
-                                             block_size=block_size, device=device, clip=clip)
+        operator = BernoulliResidualOperator(
+            counts, depths=depth, depth_bins=depth_bins,
+            block_size=block_size, device=device, clip=clip,
+            residual=residual,
+        )
         adata.var[f"{key}_detection_rate"] = operator.detection_rate
         adata.obs[f"{key}_depth"] = depth
     adata.uns[key] = {
         "model": model,
+        "residual": operator.residual,
         "layer": layer,
         "depth_key": depth_key,
         "depth_bins": depth_bins,
@@ -142,16 +167,16 @@ def residual_null(adata, *, model="nb", layer=None, depth_key=None, depth_bins=2
 _RECORDED = object()
 
 
-def residual_operator(adata, *, key="pf_residual", device="auto", clip=_RECORDED):
+def residual_operator(adata, *, key="pf_residual", device="auto",
+                      clip=_RECORDED, residual=_RECORDED):
     """Rebuild the matrix-free residual operator recorded by ``residual_null``.
 
-    The null parameters and the residual clip are read back from ``.var``,
+    The null parameters, residual type, and clip are read back from ``.var``,
     ``.obs`` and ``.uns``, so the operator is identical to the one fitted, on
     whichever device is asked for.
 
-    ``clip`` overrides the recorded clip (a number, or ``None`` for none) to
-    compare bounds without refitting the null. ``tl.pca`` always uses the
-    recorded value.
+    ``clip`` and ``residual`` override the recorded settings without refitting
+    the null. ``tl.pca`` always uses the recorded values.
     """
     if key not in adata.uns:
         raise KeyError(f"adata.uns[{key!r}] not found; run pp.residual_null first")
@@ -167,13 +192,17 @@ def residual_operator(adata, *, key="pf_residual", device="auto", clip=_RECORDED
     depth_bins = None if depth_bins is None else int(depth_bins)
     if clip is _RECORDED:
         clip = spec.get("clip")   # absent from nulls recorded before the clip existed
+    if residual is _RECORDED:
+        residual = spec.get("residual", "pearson")
     if spec["model"] == "nb":
         return NBResidualOperator(
             counts, size_factors=depth, depth_bins=depth_bins,
             block_size=int(spec["block_size"]), device=device, clip=clip,
+            residual=residual,
             baseline=np.asarray(adata.var[f"{key}_baseline"], np.float64),
             dispersion=np.asarray(adata.var[f"{key}_dispersion"], np.float64))
     return BernoulliResidualOperator(
         counts, depths=depth, depth_bins=depth_bins,
         block_size=int(spec["block_size"]), device=device, clip=clip,
+        residual=residual,
         detection_rate=np.asarray(adata.var[f"{key}_detection_rate"], np.float64))
