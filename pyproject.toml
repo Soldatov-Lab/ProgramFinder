@@ -7,7 +7,7 @@ name = "programfinder"
 version = "0.1.0.dev0"
 description = "Residuals -> PCA -> feature-space ICA (gICA) cell-program discovery, scanpy-style"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = {text = "MIT"}
 authors = [{name = "Louis Faure"}]
 dependencies = [
@@ -18,10 +18,14 @@ dependencies = [
 
 [project.optional-dependencies]
 gpu = ["cupy-cuda12x"]
+glm = ["cuglm @ git+https://github.com/LouisFaure/cuglm.git"]
 io = ["h5py"]
 picard = ["python-picard"]
 plot = ["matplotlib>=3.5"]
 test = ["pytest>=7"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/programfinder"]
@@ -32,4 +36,4 @@ addopts = "-q"
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"

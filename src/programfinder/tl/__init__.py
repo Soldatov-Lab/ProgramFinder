@@ -1,12 +1,18 @@
-"""Tools: ``decomposition`` (pca, gica, gica_stability, gica_dependence) and ``genomic`` read-outs.
+"""Tools: ``decomposition`` (pca, gica, gica_stability, gica_dependence),
+``screen`` (gica_screen, rank_screen) and ``genomic`` read-outs.
 
-Both submodules are re-exported here, so ``pf.tl.pca`` and ``pf.tl.genomic_autocorr``
-work as well as ``pf.tl.decomposition.pca`` and ``pf.tl.genomic.genomic_autocorr``.
+All submodules are re-exported here, so ``pf.tl.pca``, ``pf.tl.rank_screen``
+and ``pf.tl.genomic_autocorr`` work directly.
 """
 
-from . import decomposition, genomic
+from . import decomposition, genomic, screen
 from .decomposition import gica, gica_dependence, gica_stability, pca
 from .genomic import chromosome_effects, copy_number_routes, genome_profiles, genomic_autocorr
+from .screen import gica_screen, rank_screen
 
-__all__ = ["decomposition", "genomic", "pca", "gica", "gica_stability", "gica_dependence",
-           "genomic_autocorr", "chromosome_effects", "copy_number_routes", "genome_profiles"]
+__all__ = [
+    "decomposition", "genomic", "screen",
+    "pca", "gica", "gica_stability", "gica_dependence",
+    "gica_screen", "rank_screen",
+    "genomic_autocorr", "chromosome_effects", "copy_number_routes", "genome_profiles",
+]
