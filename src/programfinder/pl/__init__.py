@@ -1,11 +1,13 @@
-"""Plotting: ``genomic`` read-outs and ``screen`` rank summaries."""
+"""Plotting: ``genomic`` read-outs, ``joint`` multi-modal selection, and ``screen`` summaries."""
 
-from . import genomic, screen
+from . import genomic, joint, screen
 from .genomic import chromosome_effects, copy_number_routes, genome_profiles, genomic_autocorr
+from .joint import joint_rank_scan, mcv_weight_sweep, rank_scan
 from .screen import rank_screen
 
 __all__ = [
-    "genomic", "screen",
+    "genomic", "joint", "screen",
     "genomic_autocorr", "chromosome_effects", "copy_number_routes", "genome_profiles",
+    "mcv_weight_sweep", "joint_rank_scan", "rank_scan",
     "rank_screen",
 ]

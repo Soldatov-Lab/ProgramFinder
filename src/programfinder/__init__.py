@@ -12,11 +12,12 @@
 Lower-level building blocks are importable from the private modules:
 ``_residual`` (matrix-free NB / Bernoulli Pearson residual operators),
 ``_pca`` (centred randomized PCA), ``_basis`` (feature whitening, contrasts,
-read-out), ``_jade`` (JADE) and ``_stability``.
+read-out), ``_jade`` (JADE), ``_stability``, ``_dependence`` and ``_screen``.
 """
 
 from . import get, io, pl, pp, tl
 from ._basis import CONTRASTS, feature_ica, whiten_loadings
+from ._joint import StackedOperator
 from ._pca import CentredOperator, randomized_pca
 from ._residual import BernoulliResidualOperator, NBResidualOperator
 from ._stability import alternating_blocks, effective_support
@@ -24,7 +25,7 @@ from ._stability import alternating_blocks, effective_support
 __all__ = [
     "pp", "tl", "pl", "io", "get",
     "NBResidualOperator", "BernoulliResidualOperator",
-    "CentredOperator", "randomized_pca",
+    "CentredOperator", "StackedOperator", "randomized_pca",
     "whiten_loadings", "feature_ica", "CONTRASTS",
     "alternating_blocks", "effective_support",
 ]
