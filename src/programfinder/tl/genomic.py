@@ -72,7 +72,7 @@ def copy_number_routes(adata, key="pf_gica", *, n_top=200, run_peaks=100, exclud
 
     * ``chrom_share``: largest one-chromosome share among the ``n_top`` most
       extreme features of either pole -- an arm or whole chromosome;
-    * ``run_z``: largest |mean z| over ``run_peaks`` neighbouring features of
+    * ``run_z``: largest ``|mean z|`` over ``run_peaks`` neighbouring features of
       one chromosome -- a focal amplicon too small to fill the top list;
     * ``opposite_arms_z``: the weaker of two opposite-sign arms of one
       chromosome -- p loss with q gain, which splits between the poles;

@@ -1,0 +1,20 @@
+# Plotting — `programfinder.pl`
+
+Matplotlib figures for rank screening and chromosome-scale dosage read-outs.
+
+```{eval-rst}
+.. currentmodule:: programfinder.pl
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+
+   rank_scan
+   rank_screen
+   mcv_weight_sweep
+   joint_rank_scan
+   genomic_autocorr
+   chromosome_effects
+   copy_number_routes
+   genome_profiles
+```

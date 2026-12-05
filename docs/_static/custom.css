@@ -1,0 +1,305 @@
+/* ProgramFinder documentation: custom styles on top of the scverse-doc theme,
+   modeled on cubam / cubwa. The link colour comes from the theme's `accent`
+   option in conf.py. */
+
+/* ── Brand colours ───────────────────────────────────────────────────────── */
+:root {
+    /* Links follow each mode's temperature: blue on light (4.8:1 on white); on
+       the sepia of dark mode, a softer shade of the amber `accent` in conf.py
+       (8.0:1). The theme derives the text shade and the tints from the accent: pin them. */
+    --scverse-color-accent-text: light-dark(#176de8, #d69e64);
+    --scverse-color-accent-decorative: light-dark(#176de8, #e68c2c);
+    --pf-green: #73b301;
+    --pf-green-dark: #5a8c00;
+    --pst-color-secondary: var(--pf-green);
+}
+
+/* Hovered links keep their hue, darker on light and lighter on dark. The theme
+   sets its hover colour on html[data-theme], which outranks :root, so these do too */
+html[data-theme="light"] {
+    --pst-color-secondary: var(--pf-green);
+    --pst-color-link-hover: #0f4fa8;
+}
+
+html[data-theme="dark"] {
+    --pst-color-secondary: var(--pf-green);
+    --pst-color-link-hover: #f7be83;
+    --pst-color-link-higher-contrast: #deb78f;
+}
+
+/* ── Dark mode: sepia ────────────────────────────────────────────────────── */
+/* The theme derives its dark neutrals from a cool blue (oklch hue 245); these
+   are the same steps in a warm brown, a little less bright for the text.
+   pydata-sphinx-theme also sets data-theme="dark" when following the system. */
+html[data-theme="dark"] {
+    --scverse-color-background: oklch(18% 0.012 70);
+    --scverse-color-surface-alt: oklch(21% 0.016 70); /* search field */
+    /* code blocks, inline code, copy buttons; as light as pydata-sphinx-theme's
+       dark surface (#29313d), so they stand out from the page */
+    --scverse-color-surface: oklch(31% 0.022 70);
+    /* inline code border, above the surface */
+    --scverse-color-border-muted: oklch(37% 0.022 70);
+    --scverse-color-border: oklch(41% 0.024 70);
+    --scverse-color-text: oklch(91% 0.018 80);
+    --scverse-color-text-secondary: oklch(80% 0.02 75);
+    /* 5:1 or more on the cards and code surface */
+    --scverse-color-text-muted: oklch(71% 0.022 70);
+    --scverse-color-heading: oklch(86% 0.016 78);
+    --scverse-color-code-bg: oklch(20% 0.014 70);
+    --scverse-color-footer-bg: oklch(22% 0.018 70);
+    /* cards, admonitions, tabs, dropdowns, notebook outputs: lighter than the
+       page, a step below the code surface */
+    --pst-color-on-background: oklch(27% 0.024 70);
+    /* Tables: header keeps the surface; rows step down from it in sepia. */
+    --pst-color-table-row-zebra-low-bg: oklch(22% 0.016 70);
+    --pst-color-table-row-zebra-high-bg: oklch(25% 0.02 70);
+    --pst-color-table-inner-border: var(--scverse-color-border-muted);
+}
+
+/* Tabs: no background of their own, as on light pages; cards keep the lighter shade */
+html[data-theme="dark"] .bd-content .sd-tab-set .sd-tab-content {
+    background-color: transparent;
+}
+html[data-theme="dark"] .bd-content .sd-tab-set > input:checked + label {
+    background-color: var(--pst-color-background);
+}
+html[data-theme="dark"] .bd-content .sd-tab-set > label {
+    background-color: var(--pst-color-surface);
+}
+
+/* ── Logo ──────────────────────────────────────────────────────────────── */
+/* The SVG has a viewBox but no width or height: size it explicitly for Safari. */
+.navbar-brand img {
+    width: 100%;
+    max-width: 15rem;
+    height: auto;
+}
+
+/* ── Primary sidebar width (pydata-sphinx-theme default: 25%) ─────────────── */
+@media (min-width: 960px) {
+    .bd-sidebar-primary {
+        --pst-sidebar-primary-width: max(20%, 14rem);
+    }
+}
+
+/* ── Primary sidebar spacing: tighter than the theme's ───────────────────── */
+nav.bd-links li > a,
+.bd-sidebar-primary li.has-children > .reference {
+    padding-block: 0.125rem;
+}
+.bd-sidebar-primary li.has-children > details > summary .toctree-toggle {
+    height: calc(1lh + 0.25rem);
+}
+nav.bd-links p.caption {
+    margin-top: 0.875rem;
+    margin-bottom: 0.25rem;
+}
+
+/* ── Toctree caption headings (sidebar section labels) ───────────────────── */
+p.caption .caption-text,
+.bd-sidebar-secondary .onthispage {
+    color: var(--pf-green);
+    font-weight: 600;
+    text-transform: uppercase;
+}
+
+/* ── Code ────────────────────────────────────────────────────────────────── */
+div.highlight pre {
+    border-radius: 6px;
+}
+
+code.literal {
+    background-color: var(--pst-color-surface);
+    border: 1px solid var(--pst-color-border);
+    border-radius: 3px;
+    padding: 1px 4px;
+    font-size: 0.88em;
+}
+
+html[data-theme="dark"] code.literal {
+    background-color: var(--pst-color-surface);
+    border-color: var(--pst-color-border-muted);
+}
+
+/* ── Notebook outputs & dataframes ───────────────────────────────────────── */
+.cell_output img,
+.output img {
+    max-width: 100%;
+    height: auto !important;
+    width: auto !important;
+    border-radius: 6px;
+}
+
+.cell_output .output.text_html {
+    overflow-x: auto;
+}
+
+.cell_output table.dataframe {
+    border-collapse: collapse;
+    font-size: 0.86rem;
+    width: auto;
+    max-width: 100%;
+}
+
+.cell_output table.dataframe th,
+.cell_output table.dataframe td {
+    padding: 0.3rem 0.6rem;
+    border-bottom: 1px solid var(--pst-color-table-inner-border);
+}
+
+html[data-theme="dark"] .cell_output table.dataframe thead th {
+    background-color: var(--scverse-color-surface);
+    color: var(--scverse-color-heading);
+}
+
+html[data-theme="dark"] .cell_output table.dataframe tbody tr:nth-child(odd) {
+    background-color: var(--pst-color-table-row-zebra-low-bg);
+}
+
+html[data-theme="dark"] .cell_output table.dataframe tbody tr:nth-child(even) {
+    background-color: var(--pst-color-table-row-zebra-high-bg);
+}
+
+/* Styled joint program summary tables inside tutorial notebooks */
+.pf-prog-tbl {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.76rem;
+    line-height: 1.35;
+    color: var(--pst-color-text-base);
+    background-color: transparent;
+}
+
+.pf-prog-tbl thead th {
+    padding: 0.35rem 0.35rem;
+    border-bottom: 2px solid var(--pst-color-border);
+    background-color: var(--pst-color-surface);
+    color: var(--pst-color-text-base);
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.pf-prog-tbl td {
+    padding: 0.25rem 0.35rem;
+    border-bottom: 1px solid var(--pst-color-table-inner-border);
+    color: var(--pst-color-text-base);
+    vertical-align: middle;
+}
+
+.pf-prog-tbl tbody tr:nth-child(odd) {
+    background-color: var(--pst-color-table-row-zebra-low-bg);
+}
+
+.pf-prog-tbl tbody tr:nth-child(even) {
+    background-color: var(--pst-color-table-row-zebra-high-bg);
+}
+
+.pf-prog-tbl tbody tr:hover {
+    background-color: var(--pst-color-surface);
+}
+
+.pf-prog-tbl .pf-muted {
+    color: var(--pst-color-text-muted);
+}
+
+.pf-prog-tbl .pf-bar-track {
+    width: 28px;
+    height: 5px;
+    background: var(--pst-color-border);
+    border-radius: 3px;
+    overflow: hidden;
+    flex-shrink: 0;
+}
+
+.pf-prog-tbl .pf-bar-rna { background: #1d8cf8; }
+.pf-prog-tbl .pf-bar-atac { background: #d97706; }
+
+.pf-prog-tbl .pf-badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.pf-prog-tbl .pf-badge-lineage    { background: rgba(2, 132, 199, 0.14);   color: #0369a1; }
+.pf-prog-tbl .pf-badge-rare       { background: rgba(147, 51, 234, 0.14);  color: #7e22ce; }
+.pf-prog-tbl .pf-badge-subset     { background: rgba(22, 163, 74, 0.14);   color: #15803d; }
+.pf-prog-tbl .pf-badge-activity   { background: rgba(217, 119, 6, 0.16);   color: #b45309; }
+.pf-prog-tbl .pf-badge-rna        { background: rgba(219, 39, 119, 0.14);  color: #be185d; }
+.pf-prog-tbl .pf-badge-other      { background: rgba(100, 116, 139, 0.16); color: #475569; }
+.pf-prog-tbl .pf-badge-borderline { background: rgba(220, 38, 38, 0.14);   color: #b91c1c; }
+
+html[data-theme="dark"] .bd-content div.cell_output .text_html:has(.pf-prog-tbl) {
+    background-color: transparent;
+    color: var(--scverse-color-text);
+    padding: 0;
+}
+
+html[data-theme="dark"] .pf-prog-tbl thead th {
+    background-color: var(--scverse-color-surface);
+    color: var(--scverse-color-heading);
+    border-bottom-color: var(--scverse-color-border);
+}
+
+html[data-theme="dark"] .pf-prog-tbl td {
+    color: var(--scverse-color-text);
+    border-bottom-color: var(--scverse-color-border-muted);
+}
+
+html[data-theme="dark"] .pf-prog-tbl .pf-muted {
+    color: var(--scverse-color-text-muted);
+}
+
+html[data-theme="dark"] .pf-prog-tbl .pf-bar-track {
+    background: var(--scverse-color-border-muted);
+}
+
+html[data-theme="dark"] .pf-prog-tbl .pf-bar-rna { background: #60a5fa; }
+html[data-theme="dark"] .pf-prog-tbl .pf-bar-atac { background: #f59e0b; }
+
+html[data-theme="dark"] .pf-prog-tbl .pf-badge-lineage    { background: rgba(56, 189, 248, 0.22);  color: #7dd3fc; }
+html[data-theme="dark"] .pf-prog-tbl .pf-badge-rare       { background: rgba(192, 132, 252, 0.22); color: #d8b4fe; }
+html[data-theme="dark"] .pf-prog-tbl .pf-badge-subset     { background: rgba(74, 222, 128, 0.20);  color: #86efac; }
+html[data-theme="dark"] .pf-prog-tbl .pf-badge-activity   { background: rgba(251, 191, 36, 0.22);  color: #fcd34d; }
+html[data-theme="dark"] .pf-prog-tbl .pf-badge-rna        { background: rgba(244, 114, 182, 0.22); color: #f9a8d4; }
+html[data-theme="dark"] .pf-prog-tbl .pf-badge-other      { background: rgba(148, 163, 184, 0.22); color: #cbd5e1; }
+html[data-theme="dark"] .pf-prog-tbl .pf-badge-borderline { background: rgba(248, 113, 113, 0.22); color: #fca5a5; }
+
+/* ── Back-to-top button ──────────────────────────────────────────────────── */
+#pst-back-to-top {
+    background-color: var(--pf-green);
+    color: #fff;
+}
+
+#pst-back-to-top:hover {
+    background-color: var(--pf-green-dark);
+    color: #fff;
+}
+
+#pst-back-to-top:focus-visible {
+    outline-color: var(--pf-green);
+}
+
+/* ── Footer ──────────────────────────────────────────────────────────────── */
+footer.bd-footer {
+    border-top: 1px solid var(--pst-color-border);
+    font-size: 0.85rem;
+}
+
+/* ── Tables: scroll sideways on narrow screens instead of overflowing ─────── */
+table.docutils {
+    width: 100%;
+    overflow-x: auto;
+    display: block;
+}
+
+/* ── Heading anchor links ─────────────────────────────────────────────────── */
+a.headerlink {
+    color: var(--pf-green);
+}
+
+a.headerlink:hover {
+    color: var(--pf-green-dark);
+}
