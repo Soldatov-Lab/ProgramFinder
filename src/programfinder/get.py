@@ -7,7 +7,8 @@ import numpy as np
 from .pp import residual_operator as operator  # noqa: F401  (re-exported)
 
 __all__ = [
-    "activities", "copy_number_table", "joint_rank_scan_table",
+    "activities", "copy_number_table", "feature_split_glm_features",
+    "feature_split_glm_table", "joint_rank_scan_table",
     "joint_rank_spectra_table", "loadings", "mcv_weight_table",
     "operator", "pcs", "rank_scan_table", "rank_screen_table", "screen_table", "stability_table",
 ]
@@ -297,3 +298,99 @@ def joint_rank_spectra_table(obj, key="pf_joint_rank_scan", *, scope=None, pca_r
     if pca_rank is not None:
         df = df[df["pca_rank"] == int(pca_rank)]
     return df.reset_index(drop=True)
+
+
+def _resolve_feature_split_glm(adata, key, *, modality=None, result_key=None):
+    if isinstance(adata, dict) and "r_ab" in adata:
+        return adata
+    if key not in adata.uns:
+        raise KeyError(f"adata.uns[{key!r}] not found; run tl.gica and tl.feature_split_glm first")
+    subkey = (
+        result_key
+        if result_key is not None
+        else (f"feature_split_glm_{modality}" if modality is not None else "feature_split_glm")
+    )
+    if subkey not in adata.uns[key]:
+        raise KeyError(
+            f"no {subkey!r} under adata.uns[{key!r}]; run tl.feature_split_glm first"
+        )
+    return adata.uns[key][subkey]
+
+
+def feature_split_glm_table(adata, key="pf_gica", *, modality=None, result_key=None):
+    """One row per IC summarizing :func:`programfinder.tl.feature_split_glm`."""
+    import pandas as pd
+
+    res = _resolve_feature_split_glm(adata, key, modality=modality, result_key=result_key)
+    K = len(res["r_ab"])
+    table = pd.DataFrame(index=[f"c{k}" for k in range(K)])
+    table["effective_support"] = np.asarray(res["effective_support"], dtype=np.float64)
+    table["spike"] = np.asarray(res["spike"], dtype=bool)
+    table["rebuilt_r"] = np.asarray(res["rebuilt_r"], dtype=np.float64)
+    table["r_ab"] = np.asarray(res["r_ab"], dtype=np.float64)
+    if "r_ab_modality" in res:
+        table["r_ab_modality"] = np.asarray(res["r_ab_modality"], dtype=np.float64)
+    if "cv_train_r" in res:
+        table["cv_train_r"] = np.asarray(res["cv_train_r"], dtype=np.float64)
+    if res["params"].get("sample_key") is not None:
+        table["between_sample_share"] = np.asarray(res["between_sample_share"], dtype=np.float64)
+        table["sample_level"] = np.asarray(res["sample_level"], dtype=bool)
+    table["n_tested_genome"] = int(res["n_tested_genome"])
+    table["n_features_fitted"] = int(res["n_features_fitted"])
+    table["n_sig"] = np.asarray(res["n_sig"], dtype=np.int64)
+    table["n_sig_fc"] = np.asarray(res["n_sig_fc"], dtype=np.int64)
+    table["min_p"] = np.asarray(res["min_p"], dtype=np.float64)
+    table["glm_frac_pos"] = np.asarray(res["glm_frac_pos"], dtype=np.float64)
+    table["glm_frac_neg"] = np.asarray(res["glm_frac_neg"], dtype=np.float64)
+    table["glm_frac"] = np.asarray(res["glm_frac"], dtype=np.float64)
+    table["glm_fc_frac_pos"] = np.asarray(res["glm_fc_frac_pos"], dtype=np.float64)
+    table["glm_fc_frac_neg"] = np.asarray(res["glm_fc_frac_neg"], dtype=np.float64)
+    table["med_beta_pos"] = np.asarray(res["med_beta_pos"], dtype=np.float64)
+    table["med_beta_neg"] = np.asarray(res["med_beta_neg"], dtype=np.float64)
+    if "null" in res:
+        nul = res["null"]
+        table["null_n_features"] = int(nul["n_features_fitted"])
+        table["null_n_sig"] = np.asarray(nul["n_sig"], dtype=np.int64)
+        table["null_n_sig_fc"] = np.asarray(nul["n_sig_fc"], dtype=np.int64)
+        table["null_glm_frac"] = np.asarray(nul["glm_frac"], dtype=np.float64)
+    return table
+
+
+def feature_split_glm_features(
+    adata,
+    component,
+    key="pf_gica",
+    *,
+    modality=None,
+    result_key=None,
+    only_sig=False,
+):
+    """Per-feature GLM statistics for one IC from :func:`programfinder.tl.feature_split_glm`."""
+    import pandas as pd
+
+    res = _resolve_feature_split_glm(adata, key, modality=modality, result_key=result_key)
+    K = len(res["r_ab"])
+    if isinstance(component, str) and component.startswith("c") and component[1:].isdigit():
+        k = int(component[1:])
+    else:
+        k = int(component)
+    if not (0 <= k < K):
+        raise IndexError(f"component {component!r} out of range for K={K}")
+
+    feats = np.asarray(res["features"], dtype=np.int64)
+    df = pd.DataFrame({
+        "feature": np.asarray(res["feature_names"], dtype=str),
+        "feature_index": feats,
+        "built_half": np.asarray(res["built_half"], dtype=str),
+        "coef": np.asarray(res["coef"][:, k], dtype=np.float64),
+        "se": np.asarray(res["se"][:, k], dtype=np.float64),
+        "pvalue": np.asarray(res["pvalue"][:, k], dtype=np.float64),
+        "qvalue": np.asarray(res["qvalue"][:, k], dtype=np.float64),
+        "status": np.asarray(res["status"], dtype=np.int32),
+    })
+    if only_sig:
+        alpha = float(res["params"].get("alpha", 0.05))
+        df = df[np.isfinite(df["qvalue"]) & (df["qvalue"] < alpha)]
+    df["abs_coef"] = np.abs(df["coef"])
+    df = df.sort_values(["qvalue", "abs_coef"], ascending=[True, False], na_position="last")
+    return df.drop(columns=["abs_coef"]).reset_index(drop=True)
