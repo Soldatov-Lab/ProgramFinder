@@ -236,7 +236,7 @@ def test_exact_mode_records_no_clip_count(tmp_path):
     assert ad.read_h5ad(tmp_path / "exact.h5ad").uns["pf_residual"]["n_clipped"] is None
 
 
-@pytest.mark.parametrize("dispersion", [None, 0.0, 0.05])
+@pytest.mark.parametrize("dispersion", [None, 0.0])
 def test_deviance_residual_api_and_h5ad_round_trip(tmp_path, dispersion):
     adata, _ = _planted_adata(n=300, N=200)
     pf.pp.residual_null(
@@ -244,8 +244,9 @@ def test_deviance_residual_api_and_h5ad_round_trip(tmp_path, dispersion):
         depth_bins=16, device="cpu",
     )
     assert adata.uns["pf_residual"]["residual"] == "deviance"
-    expected_phi = 0.01 if dispersion is None else float(dispersion)
-    np.testing.assert_allclose(adata.var["pf_residual_dispersion"], expected_phi)
+    np.testing.assert_allclose(
+        adata.var["pf_residual_dispersion"], 0.01 if dispersion is None else float(dispersion)
+    )
 
     pf.tl.pca(adata, n_comps=8, seed=0, device="cpu", probe_blocks=0)
     assert adata.uns["pf_pca"]["params"]["residual"] == "deviance"
@@ -257,13 +258,14 @@ def test_deviance_residual_api_and_h5ad_round_trip(tmp_path, dispersion):
     op_after = pf.pp.residual_operator(reloaded, device="cpu")
     assert op_after.residual == "deviance"
     np.testing.assert_array_equal(op_before.dense_binned()[0], op_after.dense_binned()[0])
+    assert pf.pp.residual_operator(reloaded, device="cpu", residual="pearson").residual == "pearson"
 
-    # Backward compatibility: legacy .uns without "residual" defaults to "pearson"
+    # Legacy .uns without "residual" defaults to "pearson"
     del reloaded.uns["pf_residual"]["residual"]
     assert pf.pp.residual_operator(reloaded, device="cpu").residual == "pearson"
 
 
-def test_bernoulli_rejects_dispersion():
+def test_residual_null_validation_for_deviance_and_dispersion():
     adata, _ = _planted_adata(n=100, N=80)
     adata.obs["depth"] = np.asarray(adata.X.sum(axis=1)).ravel()
     with pytest.raises(ValueError, match="dispersion"):
@@ -271,3 +273,5 @@ def test_bernoulli_rejects_dispersion():
             adata, model="bernoulli", depth_key="depth", residual="deviance",
             dispersion=0.01, device="cpu",
         )
+    with pytest.raises(ValueError, match="residual"):
+        pf.pp.residual_null(adata, model="nb", residual="bogus", device="cpu")

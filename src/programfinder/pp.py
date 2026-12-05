@@ -21,7 +21,12 @@ import numpy as np
 from scipy import sparse
 
 from ._backend import resolve_device
-from ._residual import RESIDUALS, BernoulliResidualOperator, NBResidualOperator
+from ._residual import (
+    RESIDUALS,
+    BernoulliResidualOperator,
+    NBResidualOperator,
+    _validate_residual,
+)
 
 __all__ = ["residual_null", "residual_operator", "feature_coordinates", "MODELS", "RESIDUALS"]
 
@@ -117,8 +122,7 @@ def residual_null(adata, *, model="nb", residual="pearson", dispersion=None,
     """
     if model not in MODELS:
         raise ValueError(f"model must be one of {MODELS}, got {model!r}")
-    if residual not in RESIDUALS:
-        raise ValueError(f"residual must be one of {RESIDUALS}, got {residual!r}")
+    _validate_residual(residual)
     if model == "bernoulli" and dispersion is not None:
         raise ValueError("dispersion applies only to model='nb'")
     adata = adata.copy() if copy else adata
