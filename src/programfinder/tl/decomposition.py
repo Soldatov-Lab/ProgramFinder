@@ -30,26 +30,36 @@ __all__ = ["pca", "gica", "gica_stability", "gica_dependence"]
 # residual PCA
 # --------------------------------------------------------------------------
 
-def pca(adata, n_comps=50, *, oversample=20, n_power=7, seed=0, use_key="pf_residual",
-        key_added="pf_pca", device="auto", probe_blocks=4, probe_width=2048,
-        check_seed=None, centring_tol=1e-3, copy=False):
+def pca(adata, n_comps=50, *, oversample=20, n_power=10, method="krylov",
+        ritz_warn_tol=0.05, seed=0, use_key="pf_residual", key_added="pf_pca",
+        device="auto", probe_blocks=4, probe_width=2048, check_seed=None,
+        centring_tol=1e-3, copy=False):
     """Matrix-free centred randomized PCA of the recorded residual.
+
+    Uses Randomized Block Krylov (``method="krylov"``, default) with CGS2 block
+    re-orthogonalization or subspace power iteration (``method="power"``).
 
     Stores
     ------
-    - ``adata.obsm[f"X_{key_added}"]``: ``(cells, n_comps)`` scores
-    - ``adata.varm[f"{key_added}_components"]``: ``(features, n_comps)`` loadings
+    - ``adata.obsm[f"X_{key_added}"]``: ``(cells, rank)`` scores (up to ``n_comps``)
+    - ``adata.varm[f"{key_added}_components"]``: ``(features, rank)`` loadings
     - ``adata.var[f"{key_added}_mean"]``: column means of the residual
     - ``adata.uns[key_added]``: ``variance``, ``variance_ratio``,
       ``singular_values``, ``params`` and ``provenance`` (centring residual,
-      feature-block probe errors, score invariant, and the agreement between
-      two independent sketches when ``check_seed`` is given)
+      feature-block probe errors, global score invariant, per-PC Ritz
+      residuals ``ritz_residual_per_pc`` / ``ritz_residual_max`` /
+      ``ritz_residual_tail_median`` over the trailing quarter of returned PCs,
+      and agreement between two independent sketches when ``check_seed`` is given)
 
     ``probe_blocks=0`` skips the feature-block provenance probe (it needs the
     depth-binned null). ``check_seed`` runs a second sketch with another
     Gaussian seed and records how well the two agree, which bounds the sketch
-    variance; the first sketch is the one stored.
+    variance; the first sketch is the one stored. If ``ritz_warn_tol`` is not
+    ``None`` (set ``None`` to disable) and ``ritz_residual_max > ritz_warn_tol``,
+    emits a ``UserWarning``.
     """
+    _pca.validate_method(method)
+    _pca.validate_ritz_warn_tol(ritz_warn_tol)
     adata = adata.copy() if copy else adata
     started = time.time()
     device = resolve_device(device)
@@ -76,16 +86,24 @@ def pca(adata, n_comps=50, *, oversample=20, n_power=7, seed=0, use_key="pf_resi
         provenance["block_probes"] = blocks
 
     result = _pca.randomized_pca(centred, n_comps, oversample=oversample, n_power=n_power,
-                                 seed=seed, xp=xp, total_variance=total_variance)
+                                 seed=seed, xp=xp, total_variance=total_variance,
+                                 method=method)
     if check_seed is not None:
         other = _pca.randomized_pca(centred, n_comps, oversample=oversample,
                                     n_power=n_power, seed=check_seed, xp=xp,
-                                    total_variance=total_variance)
-        provenance["independent_sketch_agreement"] = _pca.subspace_agreement(
-            result["scores"], other["scores"])
+                                    total_variance=total_variance, method=result["method"])
+        provenance["independent_sketch_agreement"] = {
+            "method": other["method"],
+            **_pca.subspace_agreement(result["scores"], other["scores"]),
+        }
         del other
-    provenance["score_invariant_frobenius_relative_error"] = _pca.score_invariant_frobenius(
-        operator, result["components"], mean.astype(np.float32), result["scores"], xp)
+    ritz = _pca.score_invariant_metrics(
+        operator, result["components"], result["scores"], xp, mean=mean
+    )
+    provenance.update(ritz)
+    _pca.warn_ritz_residuals(
+        ritz, ritz_warn_tol, method=result["method"], n_power=n_power, oversample=oversample
+    )
 
     adata.obsm[f"X_{key_added}"] = result["scores"]
     adata.varm[f"{key_added}_components"] = np.ascontiguousarray(result["components"].T)
@@ -97,6 +115,7 @@ def pca(adata, n_comps=50, *, oversample=20, n_power=7, seed=0, use_key="pf_resi
         "sketch_singular_values": result["sketch_singular_values"],
         "params": {"n_comps": int(result["scores"].shape[1]), "oversample": int(oversample),
                    "sketch_rank": result["sketch_rank"], "n_power": int(n_power),
+                   "pca_method": result["method"],
                    "seed": int(seed), "use_key": use_key, "device": operator.device,
                    "residual": getattr(operator, "residual", "pearson"),
                    "clip": operator.clip, "n_clipped": operator.n_clipped,
