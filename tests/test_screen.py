@@ -225,7 +225,7 @@ def test_glm_hits_families_covariates_and_degenerate_ics():
         )
 
 
-def test_import_cuglm_friendly_error(monkeypatch):
+def test_import_cuglm_friendly_error_and_fail_fast(monkeypatch):
     import builtins
 
     real_import = builtins.__import__
@@ -235,9 +235,19 @@ def test_import_cuglm_friendly_error(monkeypatch):
             raise ImportError("no cuglm")
         return real_import(name, *args, **kwargs)
 
+    adata = _planted_count_adata(seed=19, n=80, N=40, r=2)
+    pf.pp.residual_null(adata, model="nb", device="cpu")
+    called = {"split": False}
+
+    def _boom(*args, **kwargs):
+        called["split"] = True
+        raise AssertionError("binomial_count_split should not run when cuglm is missing")
+
     monkeypatch.setattr(builtins, "__import__", _block_cuglm)
+    monkeypatch.setattr(_screen, "binomial_count_split", _boom)
     with pytest.raises(ImportError, match="method='cross_split'"):
-        _screen._import_cuglm()
+        pf.tl.rank_screen(adata, ranks=[2], method="glm", device="cpu")
+    assert not called["split"]
 
 
 # --------------------------------------------------------------------------
@@ -309,6 +319,9 @@ def test_rank_screen_both_accessors_h5ad_and_plots(screened_both_adata, tmp_path
         assert glm_ic["is_new"].sum() == 2
         default_ic = pf.get.screen_table(adata)
         assert len(default_ic) == 4 and default_ic.index.name == "ic"
+        default_cs = pf.get.screen_table(adata, method="cross_split")
+        assert len(default_cs) == int(adata.uns["pf_rank_screen"]["cross_split_plateau_rank"])
+        assert default_cs.index.name == "match_rank"
         new_cols = set(pf.get.rank_screen_table(adata, scope="new").columns)
         assert {"n_new", "new_n_glm_pass"} <= new_cols
         assert "n_new" not in pf.get.rank_screen_table(adata, scope="all").columns
@@ -341,14 +354,20 @@ def test_rank_screen_dispersion_array_covariates_insample_and_reproducibility(tm
 
     # Per-feature dispersion NumPy array works for BOTH count_split=0.5 and count_split=False
     disp_vec = np.full(adata.n_vars, 0.05, dtype=np.float64)
+    # Unused categorical levels from subsetting must not trigger rank-deficiency
+    import pandas as pd
+
+    adata.obs["sub_cat"] = pd.Categorical(
+        adata.obs["donor"].to_numpy(), categories=["d0", "d1", "d2", "unused_level"]
+    )
     out_a = pf.tl.rank_screen(
         adata, ranks=[2, 4], method="glm", count_split=0.5,
-        dispersion=disp_vec, covariates_key=["donor", "score", "const_cat"],
+        dispersion=disp_vec, covariates_key=["sub_cat", "score", "const_cat"],
         size_factors_key="depth", seed=3, device="cpu", copy=True,
     )
     out_b = pf.tl.rank_screen(
         adata, ranks=[2, 4], method="glm", count_split=0.5,
-        dispersion=disp_vec, covariates_key=["donor", "score", "const_cat"],
+        dispersion=disp_vec, covariates_key=["sub_cat", "score", "const_cat"],
         size_factors_key="depth", seed=3, device="cpu", copy=True,
     )
     assert out_a.uns["pf_rank_screen"]["params"]["dispersion"] == "array"
@@ -379,13 +398,28 @@ def test_rank_screen_null_calibration_poisson_and_overdispersed_nb():
     pf.tl.rank_screen(ad_pois, ranks=[2, 4], method="glm", count_split=True, seed=0, device="cpu")
     assert pf.get.rank_screen_table(ad_pois)["n_glm_pass"].max() == 0
 
-    # Overdispersed NB null (phi=0.25): completes cleanly with finite summary
-    lam = rng.gamma(1.0 / 0.25, scale=mu * 0.25)
+    # Overdispersed NB null (phi=0.15, modest depth): most noise ICs fail held-out gate
+    lam = rng.gamma(1.0 / 0.15, scale=mu * 0.15)
     ad_nb = ad.AnnData(X=sparse.csr_matrix(rng.poisson(lam).astype(np.float32)))
     pf.pp.residual_null(ad_nb, model="nb", residual="deviance", clip="auto", device="cpu")
     pf.tl.rank_screen(ad_nb, ranks=[2, 4], method="glm", count_split=0.5, seed=0, device="cpu")
     tbl_nb = pf.get.rank_screen_table(ad_nb)
-    assert np.isfinite(tbl_nb["n_glm_pass"]).all()
+    assert tbl_nb["n_glm_pass"].max() <= 1
+
+    # High-UMI int32 counts (>= 46,341) must not overflow in MoM dispersion estimation
+    from programfinder._residual import _null_parameters
+
+    hi = sparse.csr_matrix(
+        np.vstack([
+            np.full((4, 8), 60_000, dtype=np.int32),
+            np.full((4, 8), 20_000, dtype=np.int32),
+        ])
+    )
+    sf = np.ones(8, dtype=np.float64)
+    _, phi_cast = _null_parameters(hi.astype(np.float64), sf)
+    _, phi_ref = _null_parameters(sparse.csr_matrix(hi.toarray().astype(np.float64)), sf)
+    np.testing.assert_allclose(phi_cast, phi_ref, rtol=1e-12)
+    assert np.all(phi_cast > 0.1)  # int32 overflow would clamp phi to 1e-4
 
 
 def test_rank_screen_cross_split_atac_bernoulli_and_plot(tmp_path):
@@ -520,6 +554,13 @@ def test_validation_errors():
             (
                 ValueError, "cells",
                 lambda: _screen.glm_hits(adata.X, np.ones((10, 2)), device="cpu"),
+            ),
+            (
+                ValueError, "rank-deficient",
+                lambda: _screen.glm_hits(
+                    adata.X, np.ones((60, 2)), covariates=np.ones((60, 1)),
+                    dispersion=0.1, mode="marginal", test="wald", device="cpu",
+                ),
             ),
         ]
     for exc, pattern, fn in cases:

@@ -178,6 +178,15 @@ def _standardize_columns(A):
     return out, valid
 
 
+def _validate_glm_mode_test(mode, test):
+    if mode not in ("marginal", "joint"):
+        raise ValueError(f"mode must be 'marginal' or 'joint', got {mode!r}")
+    eff_test = ("lrt" if mode == "marginal" else "wald") if test is None else test
+    if eff_test not in ("lrt", "wald"):
+        raise ValueError(f"test must be 'lrt' or 'wald', got {test!r}")
+    return eff_test
+
+
 def prepare_glm_context(
     counts,
     *,
@@ -199,16 +208,15 @@ def prepare_glm_context(
     staging, dispersion estimation, and marginal LRT null fits happen once.
     """
     cuglm = _import_cuglm()
-    if mode not in ("marginal", "joint"):
-        raise ValueError(f"mode must be 'marginal' or 'joint', got {mode!r}")
-    if test is None:
-        test = "lrt" if mode == "marginal" else "wald"
-    if test not in ("lrt", "wald"):
-        raise ValueError(f"test must be 'lrt' or 'wald', got {test!r}")
+    test = _validate_glm_mode_test(mode, test)
 
     dev = resolve_device(device)
     Y = _prepare_glm_counts(counts, family, device=dev)
     X0 = _null_design(Y.shape[0], covariates)
+    if np.linalg.matrix_rank(X0) < X0.shape[1]:
+        raise ValueError(
+            "covariate design [1, covariates] is rank-deficient; drop collinear covariates"
+        )
     fit_disp = "glmgampoi" if (family == "nb" and dispersion is None) else dispersion
 
     need_null = mode == "marginal" and (

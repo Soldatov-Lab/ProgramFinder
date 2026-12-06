@@ -51,6 +51,8 @@ def _encode_covariates(adata, covariates_key):
                 raise ValueError(f"covariate {col!r} contains non-finite values")
             blocks.append(vals)
         else:
+            if isinstance(series.dtype, pd.CategoricalDtype):
+                series = series.cat.remove_unused_categories()
             dummies = pd.get_dummies(series, drop_first=True, dtype=np.float64)
             if dummies.shape[1] > 0:
                 blocks.append(dummies.to_numpy(dtype=np.float64))
@@ -424,6 +426,10 @@ def rank_screen(
     run_glm = method in ("glm", "both")
     run_cs = method in ("cross_split", "both")
 
+    if run_glm:
+        _screen._import_cuglm()
+        _screen._validate_glm_mode_test(glm_mode, glm_test)
+
     if run_cs:
         if not _is_int(n_splits) or int(n_splits) < 1:
             raise ValueError(f"n_splits must be an integer >= 1, got {n_splits!r}")
@@ -513,13 +519,14 @@ def rank_screen(
             del op_fit, pca_fit, counts_fit
 
             counts = counts_test
+            del counts_test
             if size_factors_key is None:
                 depth_test = np.maximum(
-                    np.asarray(counts_test.sum(axis=1)).ravel().astype(np.float64), 1.0
+                    np.asarray(counts.sum(axis=1)).ravel().astype(np.float64), 1.0
                 )
                 sf = depth_test / depth_test.mean()
             if is_auto_disp and fam == "nb":
-                _, disp = _null_parameters(counts_test.tocsr(), sf)
+                _, disp = _null_parameters(counts.astype(np.float64), sf)
         else:
             if max_r > int(adata.n_vars) - 1:
                 raise ValueError(
@@ -592,7 +599,10 @@ def rank_screen(
         glm_plateau_rank = int(ranks_list[int(np.argmax(n_pass_arr == glm_n_plateau))])
         disp_record = (
             dispersion
-            if (dispersion is None or isinstance(dispersion, (str, int, float, np.floating)))
+            if (
+                dispersion is None
+                or isinstance(dispersion, (str, int, float, np.integer, np.floating))
+            )
             else "array"
         )
         params.update({
@@ -609,7 +619,10 @@ def rank_screen(
             "min_hits": int(min_hits),
             "count_split": split_frac,
         })
-        del glm_ctx, counts, scores_all, comps_all, prev_activities
+        del glm_ctx, counts, scores_all, comps_all, prev_activities, fit
+        if use_gpu:
+            xp, _ = _backend(dev)
+            xp.get_default_memory_pool().free_all_blocks()
 
     cs_plateau_rank = None
     cs_n_plateau = None

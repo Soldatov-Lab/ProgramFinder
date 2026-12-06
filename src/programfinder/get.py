@@ -118,8 +118,13 @@ def screen_table(adata, key="pf_rank_screen", *, rank=None, method=None):
     if key not in adata.uns or "per_rank" not in adata.uns[key]:
         raise KeyError(f"no rank screen under {key!r}; run tl.rank_screen first")
     spec = adata.uns[key]
+    if method is not None and method not in ("glm", "cross_split"):
+        raise ValueError(f"method must be 'glm', 'cross_split', or None, got {method!r}")
     if rank is None:
-        rank = int(spec["plateau_rank"])
+        if method == "cross_split" and "cross_split_plateau_rank" in spec:
+            rank = int(spec["cross_split_plateau_rank"])
+        else:
+            rank = int(spec["plateau_rank"])
     rkey = str(int(rank))
     if rkey not in spec["per_rank"]:
         available = sorted(int(k) for k in spec["per_rank"])
@@ -128,8 +133,6 @@ def screen_table(adata, key="pf_rank_screen", *, rank=None, method=None):
 
     if method is None:
         method = "glm" if "glm_n_hits" in scr else "cross_split"
-    if method not in ("glm", "cross_split"):
-        raise ValueError(f"method must be 'glm', 'cross_split', or None, got {method!r}")
 
     if method == "glm":
         if "glm_n_hits" not in scr:
