@@ -776,19 +776,20 @@ def mcv_weight_sweep(
     # 1. Fit unimodal endpoints first (indexed numerically by grid position to avoid key collisions)
     bases: dict[int | str, np.ndarray] = {}
     weight_pca_methods: list[str] = [""] * len(w_grid)
-    for idx_end, op_end in ((0, rna_tr_op), (len(w_grid) - 1, atac_tr_op)):
+
+    def _fit_weight(idx_w: int, op_w, w_label: float) -> np.ndarray:
         p = _pca.randomized_pca(
-            op_end, n_comps, oversample=oversample, n_power=n_power,
+            op_w, n_comps, oversample=oversample, n_power=n_power,
             seed=pca_seed, xp=xp, method=pca_method,
         )
-        _pca.require_rank(
-            p["scores"].shape[1], n_comps, f"mcv_weight_sweep weight={w_grid[idx_end]}"
-        )
-        weight_pca_methods[idx_end] = p["method"]
+        _pca.require_rank(p["singular_values"], n_comps, f"mcv_weight_sweep weight={w_label}")
+        weight_pca_methods[idx_w] = p["method"]
         sv = np.asarray(p["singular_values"], dtype=np.float64)
         Q = np.asarray(p["scores"], dtype=np.float64) / np.maximum(sv[None, :], 1e-12)
-        bases[idx_end] = np.ascontiguousarray(Q, dtype=np.float32)
-        del p
+        return np.ascontiguousarray(Q, dtype=np.float32)
+
+    for idx_end, op_end in ((0, rna_tr_op), (len(w_grid) - 1, atac_tr_op)):
+        bases[idx_end] = _fit_weight(idx_end, op_end, w_grid[idx_end])
         _free_gpu(dev)
 
     max_nc = max(1, (n_obs - Z_sample.shape[1] - 4) // 2)
@@ -814,16 +815,8 @@ def mcv_weight_sweep(
         w_r = float(np.sqrt(1.0 - w_val) / np.sqrt(noise_rna_tr))
         w_a = float(np.sqrt(w_val) / np.sqrt(noise_atac_tr))
         stacked = _joint.StackedOperator([rna_tr_op, atac_tr_op], [w_r, w_a], names=("rna", "atac"))
-        p = _pca.randomized_pca(
-            stacked, n_comps, oversample=oversample, n_power=n_power,
-            seed=pca_seed, xp=xp, method=pca_method,
-        )
-        _pca.require_rank(p["scores"].shape[1], n_comps, f"mcv_weight_sweep weight={w_val}")
-        weight_pca_methods[idx] = p["method"]
-        sv = np.asarray(p["singular_values"], dtype=np.float64)
-        Q = np.asarray(p["scores"], dtype=np.float64) / np.maximum(sv[None, :], 1e-12)
-        bases[idx] = np.ascontiguousarray(Q, dtype=np.float32)
-        del p, stacked
+        bases[idx] = _fit_weight(idx, stacked, w_val)
+        del stacked
         _free_gpu(dev)
 
     train_lams: dict[int, tuple[np.ndarray, np.ndarray]] = {}
@@ -1168,7 +1161,7 @@ def _run_rank_scan(
             seed=pca_seed, xp=xp, method=pca_method,
         )
         V = np.asarray(pca["components"], dtype=np.float64).T
-        _pca.require_rank(V.shape[1], max_rank, f"rank_scan fold {fold}")
+        _pca.require_rank(pca["singular_values"], max_rank, f"rank_scan fold {fold}")
         fold_pca_methods.append(pca["method"])
         fold_singular_values.append(np.asarray(pca["singular_values"], dtype=np.float64))
         del tr_ops, pca_op, pca
@@ -1464,6 +1457,7 @@ def rank_scan(
         raise ValueError(
             f"split_mode must be 'auto', 'random', or 'alternating_blocks', got {split_mode!r}"
         )
+    _pca.validate_method(pca_method, name="pca_method")
     started = time.time()
     group_key = library_key if library_key is not None else sample_key
     library = _lookup_obs_column(group_key, adata) if group_key is not None else None

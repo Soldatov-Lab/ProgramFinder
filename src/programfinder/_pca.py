@@ -104,11 +104,14 @@ def validate_method(method, *, name="method"):
         raise ValueError(f"{name} must be one of {PCA_METHODS}, got {method!r}")
 
 
-def require_rank(got, expected, context):
-    """Raise ``ValueError`` when a fixed-rank caller recovers fewer PCs than requested."""
-    if int(got) < int(expected):
+def require_rank(singular_values, expected, context):
+    """Raise ``ValueError`` when fewer than ``expected`` non-trivial PCs are recovered."""
+    sv = np.asarray(singular_values, dtype=np.float64)
+    n_eff = int((sv > _KRYLOV_DROP_TOL * sv[0]).sum()) if sv.size and sv[0] > 0.0 else 0
+    if n_eff < int(expected):
         raise ValueError(
-            f"{context}: PCA recovered {int(got)} components, fewer than requested {int(expected)}"
+            f"{context}: PCA recovered {n_eff} effective components, "
+            f"fewer than requested {int(expected)}"
         )
 
 
@@ -117,15 +120,19 @@ def _krylov_memory_limit(xp):
         return None
     free_bytes = int(xp.cuda.runtime.memGetInfo()[0])
     if hasattr(xp, "get_default_memory_pool"):
-        free_bytes += int(xp.get_default_memory_pool().free_bytes())
+        pool = xp.get_default_memory_pool()
+        free_bytes += int(pool.free_bytes())
+        pool_limit = int(pool.get_limit()) if hasattr(pool, "get_limit") else 0
+        if pool_limit > 0:
+            free_bytes = min(free_bytes, max(0, pool_limit - int(pool.used_bytes())))
     return int(0.60 * free_bytes)
 
 
 def _orth_filter(mat, xp, scale_ref=0.0, tol=_KRYLOV_DROP_TOL):
     """Orthonormalize ``mat`` via thin QR + SVD of ``R``, dropping directions below tolerance."""
-    if not bool(xp.isfinite(mat).all()):
-        raise ValueError("PCA operator produced non-finite values (NaN or Inf)")
     q, r = xp.linalg.qr(mat, mode="reduced")
+    if not bool(xp.isfinite(r).all()):
+        raise ValueError("PCA operator produced non-finite values (NaN or Inf)")
     u_r, s_r, _ = xp.linalg.svd(r, full_matrices=False)
     top = float(s_r[0]) if s_r.size else 0.0
     if top <= 0.0:
@@ -136,12 +143,10 @@ def _orth_filter(mat, xp, scale_ref=0.0, tol=_KRYLOV_DROP_TOL):
     return q @ u_r[:, :n_keep], top
 
 
-def _block_krylov_basis(centred, omega, total_cols, n_power, xp):
+def _block_krylov_basis(centred, y0, total_cols, n_power, xp):
     """Orthonormal Krylov basis ``[Z_c Omega, (Z_c Z_c^T) Z_c Omega, ...]`` via CGS2."""
     n_cells = centred.shape[0]
-    y0 = centred.matmat(omega)
     q_prev, _ = _orth_filter(y0, xp)
-    del y0
     if q_prev is None:
         return xp.zeros((n_cells, 0), dtype=xp.float32)
 
@@ -185,17 +190,17 @@ def _block_krylov_basis(centred, omega, total_cols, n_power, xp):
     return Q[:, :col]
 
 
-def _power_basis(centred, omega, n_power, xp):
+def _power_basis(centred, y0, n_power, xp):
     """Standard Halko-Martinsson-Tropp subspace power iteration basis."""
-    y0 = centred.matmat(omega)
-    if not bool(xp.isfinite(y0).all()):
-        raise ValueError("PCA operator produced non-finite values (NaN or Inf)")
     q, _ = xp.linalg.qr(y0, mode="reduced")
-    del y0
     for _ in range(n_power):
-        z, _ = xp.linalg.qr(centred.rmatmat(q), mode="reduced")
-        q, _ = xp.linalg.qr(centred.matmat(z), mode="reduced")
+        z, r_z = xp.linalg.qr(centred.rmatmat(q), mode="reduced")
+        if not bool(xp.isfinite(r_z).all()):
+            raise ValueError("PCA operator produced non-finite values (NaN or Inf)")
+        q, r_q = xp.linalg.qr(centred.matmat(z), mode="reduced")
         del z
+        if not bool(xp.isfinite(r_q).all()):
+            raise ValueError("PCA operator produced non-finite values (NaN or Inf)")
     return q
 
 
@@ -254,7 +259,11 @@ def randomized_pca(
 
     used_method = method
     if used_method == "krylov":
-        est_bytes = 4 * ((n_cells + 2 * n_features) * total_cols + 3 * total_cols * total_cols)
+        est_bytes = 4 * (
+            (n_cells + 2 * n_features) * total_cols
+            + 4 * n_cells * block
+            + 3 * total_cols * total_cols
+        )
         limit = _krylov_memory_limit(xp)
         if limit is not None and est_bytes > limit:
             warnings.warn(
@@ -266,11 +275,15 @@ def randomized_pca(
             used_method = "power"
 
     omega = np.random.default_rng(seed).standard_normal((n_features, block)).astype(np.float32)
-    if used_method == "krylov":
-        q = _block_krylov_basis(centred, omega, total_cols, n_power, xp)
-    else:
-        q = _power_basis(centred, omega, n_power, xp)
+    y0 = centred.matmat(omega)
     del omega
+    if not bool(xp.isfinite(y0).all()):
+        raise ValueError("PCA operator produced non-finite values (NaN or Inf)")
+    if used_method == "krylov":
+        q = _block_krylov_basis(centred, y0, total_cols, n_power, xp)
+    else:
+        q = _power_basis(centred, y0, n_power, xp)
+    del y0
 
     basis_cols = int(q.shape[1])
     if basis_cols == 0:
@@ -284,6 +297,8 @@ def randomized_pca(
         projected = centred.rmatmat(q)                     # (n_features, basis_cols)
         qp, r_small = xp.linalg.qr(projected, mode="reduced")
         del projected
+        if not bool(xp.isfinite(r_small).all()):
+            raise ValueError("PCA operator produced non-finite values (NaN or Inf)")
         v_r, singular, u_rt = xp.linalg.svd(r_small, full_matrices=False)
         rank = int(min(n_components, singular.size))
         scores = (q @ u_rt.T[:, :rank]) * singular[:rank][None, :]
@@ -393,6 +408,10 @@ def validate_ritz_warn_tol(ritz_warn_tol):
     """Validate ``ritz_warn_tol`` (``None`` or finite float >= 0)."""
     if ritz_warn_tol is None:
         return None
+    if isinstance(ritz_warn_tol, (bool, np.bool_)):
+        raise ValueError(
+            f"ritz_warn_tol must be None or a finite value >= 0, got {ritz_warn_tol!r}"
+        )
     tol = float(ritz_warn_tol)
     if not np.isfinite(tol) or tol < 0.0:
         raise ValueError(

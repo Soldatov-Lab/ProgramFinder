@@ -7,7 +7,7 @@ name = "programfinder"
 version = "0.1.0.dev0"
 description = "Residuals -> PCA -> feature-space ICA (gICA) cell-program discovery, scanpy-style"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = {text = "MIT"}
 authors = [{name = "Louis Faure"}]
 dependencies = [

@@ -204,6 +204,19 @@ def test_orth_filter_dependent_columns_and_nonfinite():
         with pytest.raises(ValueError, match="non-finite"):
             _pca.randomized_pca(_DenseOperator(bad), 2, oversample=2, n_power=1, method=method)
 
+    # Finite matmat but non-finite rmatmat rejected at n_power=0 (projection) and n_power=1 (loop)
+    class _BadTransposeOp(_DenseOperator):
+        def rmatmat(self, left):
+            out = super().rmatmat(left).copy()
+            out[0, 0] = np.inf
+            return out
+
+    bad_t = _BadTransposeOp(np.ones((20, 10), dtype=np.float32))
+    for method in _pca.PCA_METHODS:
+        for n_pow in (0, 1):
+            with pytest.raises(ValueError, match="non-finite"):
+                _pca.randomized_pca(bad_t, 2, oversample=2, n_power=n_pow, method=method)
+
 
 def test_block_krylov_orthogonality_low_rank_and_zero():
     rng = np.random.default_rng(11)
@@ -211,7 +224,7 @@ def test_block_krylov_orthogonality_low_rank_and_zero():
     op = _random_operator(seed=8, n=250, p=120)
     centred = _pca.CentredOperator(op)
     omega = rng.standard_normal((120, 12)).astype(np.float32)
-    Q = _pca._block_krylov_basis(centred, omega, total_cols=72, n_power=5, xp=np)
+    Q = _pca._block_krylov_basis(centred, centred.matmat(omega), total_cols=72, n_power=5, xp=np)
     assert Q.flags["F_CONTIGUOUS"]
     gram_err = np.linalg.norm((Q.T @ Q).astype(np.float64) - np.eye(Q.shape[1]))
     assert gram_err < 1e-4
@@ -273,9 +286,18 @@ def test_krylov_memory_limit_and_fallback(monkeypatch):
         cuda=types.SimpleNamespace(
             runtime=types.SimpleNamespace(memGetInfo=lambda: (1000, 2000))
         ),
-        get_default_memory_pool=lambda: types.SimpleNamespace(free_bytes=lambda: 500),
+        get_default_memory_pool=lambda: types.SimpleNamespace(
+            free_bytes=lambda: 500, get_limit=lambda: 0, used_bytes=lambda: 0
+        ),
     )
     assert _pca._krylov_memory_limit(fake_xp) == 900
+    capped_xp = types.SimpleNamespace(
+        cuda=fake_xp.cuda,
+        get_default_memory_pool=lambda: types.SimpleNamespace(
+            free_bytes=lambda: 500, get_limit=lambda: 1200, used_bytes=lambda: 200
+        ),
+    )
+    assert _pca._krylov_memory_limit(capped_xp) == 600
 
     centred = _pca.CentredOperator(_random_operator(seed=8, n=120, p=80))
     monkeypatch.setattr(_pca, "_krylov_memory_limit", lambda _xp: 1024)
@@ -302,7 +324,7 @@ def test_randomized_pca_validation(kwargs, match):
         _pca.randomized_pca(centred, **params)
 
 
-@pytest.mark.parametrize("bad_tol", [-0.1, float("nan"), float("inf")])
+@pytest.mark.parametrize("bad_tol", [-0.1, float("nan"), float("inf"), False, True])
 def test_ritz_warn_tol_validation(bad_tol):
     with pytest.raises(ValueError, match="ritz_warn_tol"):
         _pca.validate_ritz_warn_tol(bad_tol)
@@ -316,11 +338,12 @@ def test_ritz_residuals_single_matmat_exact_and_warnings():
     pf.pp.residual_null(adata, model="nb", depth_bins=6, device="cpu")
 
     # Under-converged power run triggers UserWarning and matches exact dense Ritz residuals
-    with pytest.warns(UserWarning, match="under-converged.*method='krylov'"):
+    with pytest.warns(UserWarning, match=r"under-converged.*method='power'") as rec_bad:
         pf.tl.pca(
             adata, n_comps=12, oversample=2, n_power=1, method="power",
             ritz_warn_tol=0.05, probe_blocks=0, seed=0, device="cpu", key_added="p_bad",
         )
+    assert "using method='krylov'" in str(rec_bad[0].message)
     prov_bad = adata.uns["p_bad"]["provenance"]
     assert adata.uns["p_bad"]["params"]["pca_method"] == "power"
     assert prov_bad["ritz_residual_max"] > 0.05
@@ -399,7 +422,7 @@ def test_ritz_residuals_single_matmat_exact_and_warnings():
     assert j_ok.uns["pf_joint_pca"]["provenance"]["ritz_residual_max"] < 0.05
 
 
-def test_pca_method_propagation_legacy_replay_and_rank_guard():
+def test_pca_method_propagation_legacy_replay_and_rank_guard(monkeypatch):
     from programfinder.tl import screen as tl_screen
 
     # Fresh vs legacy (params without pca_method) vs explicit stored method
@@ -426,11 +449,19 @@ def test_pca_method_propagation_legacy_replay_and_rank_guard():
     assert res["params"]["pca_method"] == "power"
     assert res["params"]["pca_methods_by_fold"] == ["power", "power"]
 
-    # Rank-deficient operator (all features identical -> numerical rank 1) raises in rank_scan
+    # Rank-deficient operator (rank 1) raises in rank_scan under both krylov and power fallback
     col = (rng.poisson(2.0, size=(80, 1)) + 1).astype(np.float32)
     adata_low = ad.AnnData(X=sparse.csr_matrix(np.repeat(col, 20, axis=1)))
     pf.pp.residual_null(adata_low, model="nb", depth_bins=4, device="cpu")
     with pytest.raises(ValueError, match="fewer than requested 4"):
+        pf.tl.rank_scan(
+            adata_low, [4], n_folds=2, n_permutations=2, oversample=4, n_power=2,
+            pca_method="krylov", device="cpu",
+        )
+    monkeypatch.setattr(_pca, "_krylov_memory_limit", lambda _xp: 1)
+    with pytest.warns(UserWarning, match="falling back to method='power'"), pytest.raises(
+        ValueError, match="fewer than requested 4"
+    ):
         pf.tl.rank_scan(
             adata_low, [4], n_folds=2, n_permutations=2, oversample=4, n_power=2,
             pca_method="krylov", device="cpu",

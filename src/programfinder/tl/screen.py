@@ -73,12 +73,12 @@ def _pca_sketch_params_from_dict(pca_params):
     if not pca_params:
         return 20, 10, "krylov"
     # Legacy fits written before Block Krylov have params (e.g. n_power) without pca_method.
-    default_method = "krylov" if "pca_method" in pca_params else "power"
-    default_power = 10 if default_method == "krylov" else 7
+    method = str(pca_params.get("pca_method", "power"))
+    default_power = 10 if method == "krylov" else 7
     return (
         int(pca_params.get("oversample", 20)),
         int(pca_params.get("n_power", default_power)),
-        str(pca_params.get("pca_method", default_method)),
+        method,
     )
 
 
@@ -281,7 +281,7 @@ def _run_cross_split_screen(
             op, max_r, oversample=oversample, n_power=n_power,
             seed=half_seed, xp=xp, method=pca_method,
         )
-        _pca.require_rank(pca["scores"].shape[1], max_r, "rank_screen cross-split half")
+        _pca.require_rank(pca["singular_values"], max_r, "rank_screen cross-split half")
         return (
             op,
             np.asarray(pca["scores"], dtype=np.float64),
@@ -536,7 +536,7 @@ def rank_screen(
             )
             scores_all = np.asarray(pca_fit["scores"], dtype=np.float64)
             comps_all = np.asarray(pca_fit["components"], dtype=np.float64)
-            _pca.require_rank(scores_all.shape[1], max_r, "rank_screen count-split fit")
+            _pca.require_rank(pca_fit["singular_values"], max_r, "rank_screen count-split fit")
             del op_fit, pca_fit, counts_fit
 
             counts = counts_test
@@ -1013,7 +1013,7 @@ def _fit_fold_basis(
     )
     P_tr = np.asarray(pca_tr["components"], dtype=np.float64)
     Z_tr = np.asarray(pca_tr["scores"], dtype=np.float64)
-    _pca.require_rank(Z_tr.shape[1], K, f"feature_split_glm CV fold {f_idx}")
+    _pca.require_rank(pca_tr["singular_values"], K, f"feature_split_glm CV fold {f_idx}")
     del op_tr_full, pca_tr
     if is_joint:
         del tr_blocks
