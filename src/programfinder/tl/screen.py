@@ -903,6 +903,37 @@ def _meta_combine_fold_glms(fold_glms: list[dict], *, K: int, scope: str, n_geno
     }
 
 
+def _make_heldout_operator(counts_te, depth_te, frozen, *, device):
+    """Build a held-out CentredOperator from frozen training null parameters and means."""
+    counts_f32 = counts_te if counts_te.dtype == np.float32 else counts_te.astype(np.float32)
+    db = None if frozen["depth_bins"] is None else min(int(frozen["depth_bins"]), counts_f32.shape[0])
+    if frozen["model"] == "bernoulli":
+        op = BernoulliResidualOperator(
+            counts_f32,
+            depths=np.asarray(depth_te, dtype=np.float64),
+            detection_rate=frozen["detection_rate"],
+            depth_bins=db,
+            block_size=frozen["block_size"],
+            device=device,
+            clip=frozen["clip"],
+            residual=frozen["residual"],
+        )
+    else:
+        sf = np.maximum(np.asarray(depth_te, dtype=np.float64), 1.0) / frozen["mean_depth"]
+        op = NBResidualOperator(
+            counts_f32,
+            size_factors=sf,
+            baseline=frozen["baseline"],
+            dispersion=frozen["dispersion"],
+            depth_bins=db,
+            block_size=frozen["block_size"],
+            device=device,
+            clip=frozen["clip"],
+            residual=frozen["residual"],
+        )
+    return _pca.CentredOperator(op, mean=frozen["mean"])
+
+
 def _run_feature_split_glm_cv(
     *,
     adata,
@@ -952,29 +983,14 @@ def _run_feature_split_glm_cv(
         mod_specs = {}
         for m in mod_names:
             rk_m = residual_key[m] if isinstance(residual_key, dict) else residual_key
-            res_m = adatas[m].uns.get(rk_m) if rk_m is not None else None
-            def_m = res_m.get("model", "nb") if res_m is not None else "nb"
             mod_specs[m] = tl_joint._resolve_modality_spec(
                 adatas[m],
-                residual_key=rk_m,
-                default_model=def_m,
-                layer=None,
-                clip=None,
-                depth_bins=None,
-                block_size=None,
+                residual_key=rk_m or "pf_residual",
             )
     else:
-        rk = target_rk
-        res_u = target_adata.uns.get(rk) if rk is not None else None
-        def_u = res_u.get("model", "nb") if res_u is not None else "nb"
         u_spec = tl_joint._resolve_modality_spec(
             target_adata,
-            residual_key=rk,
-            default_model=def_u,
-            layer=None,
-            clip=None,
-            depth_bins=None,
-            block_size=None,
+            residual_key=target_rk or "pf_residual",
         )
 
     fold_glms = []
@@ -1007,6 +1023,7 @@ def _run_feature_split_glm_cv(
                     block_size=ms["block_size"],
                     dispersion=ms["dispersion"],
                     device=dev,
+                    return_frozen=True,
                 )
                 tr_blocks[m] = op_tr
                 frozen_map[m] = fr_m
@@ -1048,7 +1065,7 @@ def _run_feature_split_glm_cv(
                 if fr_m["model"] == "bernoulli":
                     c_te = _zero_dead_columns(c_te, np.asarray(fr_m["detection_rate"]) <= 0.0)
                 te_blocks.append(
-                    tl_joint._make_heldout_operator(c_te, ms["depth"][te_idx], fr_m, device=dev)
+                    _make_heldout_operator(c_te, ms["depth"][te_idx], fr_m, device=dev)
                 )
             op_te_full = _joint.StackedOperator(te_blocks, w_list, names=mod_names)
             feat_slice = op_tr_full.slices[modality]
@@ -1064,11 +1081,12 @@ def _run_feature_split_glm_cv(
                 block_size=u_spec["block_size"],
                 dispersion=u_spec["dispersion"],
                 device=dev,
+                return_frozen=True,
             )
             c_te = u_spec["counts"][te_idx]
             if fr_u["model"] == "bernoulli":
                 c_te = _zero_dead_columns(c_te, np.asarray(fr_u["detection_rate"]) <= 0.0)
-            op_te_full = tl_joint._make_heldout_operator(
+            op_te_full = _make_heldout_operator(
                 c_te, u_spec["depth"][te_idx], fr_u, device=dev
             )
             feat_slice = slice(0, int(target_adata.n_vars))
