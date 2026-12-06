@@ -135,15 +135,18 @@ $$\eta_{ij} = \log(\text{depth}_i) + b_{\text{sample}(i)} + \sum_{k=1}^{K} \beta
 using `family="nb", dispersion="glmgampoi"` for UMI counts and
 `family="binomial", link="cloglog"` for binarized ATAC peaks.
 
-- **`cv_folds=2` (leak-free held-out nuclei CV, recommended for validation):**
-  Refits residual nulls, PCA, and gICA strictly on each training fold, aligns
-  fold ICs to the full-cohort slots on training cells only (`cv_train_r`),
-  projects held-out nuclei through the frozen training $W$, and fits `cuglm`
-  strictly on held-out nuclei. This completely eliminates in-sample SVD/PCA
-  selection leakage (0/20 false positives on pure 0-program noise) while
-  preserving 100% UMI depth and native binarized ATAC support.
+- **`cv_folds=2` (default — held-out nuclei CV):**
+  Refits residual nulls, PCA, and gICA strictly on each training fold
+  (replaying the stored PCA, weighting, and gICA hyperparameters), projects
+  unseen held-out nuclei through the frozen training $W$ (with alive-feature
+  slicing for both NB and Bernoulli), and fits `cuglm` strictly on held-out
+  nuclei. Per-fold two-sided tests are strictly out-of-sample (preventing
+  in-sample SVD selection leakage on pure noise), while fold ICs are aligned
+  to the stored full-cohort slots on training cells only (`cv_train_r`) for
+  exploratory inverse-variance pooling across folds with BH scaled by the
+  union of fold-eligible features.
 - **`cv_folds=0` (same-cell locked-IC mode):** projects the full-cohort $W$ on
-  the same cells used to fit PCA/gICA. Useful for full-genome feature
+  the same cells used to fit PCA/gICA. Useful for fast full-genome feature
   membership (`scope="all"`) on components at a **pre-selected rank $r^*$**
   (e.g., chosen by {func}`~programfinder.tl.joint_rank_scan`), but **not**
   leak-free for rank selection or screening weak trailing ICs because in-sample
@@ -152,13 +155,18 @@ using `family="nb", dispersion="glmgampoi"` for UMI counts and
 - **`scope="top_union"` (fast IC screen):** fits only the union of the top
   `m_union` positive/negative loaded testable features per IC, applies
   conservative genome-wide BH (scaled by `n_tested_genome`), and scores each
-  tail's confirmation share `glm_frac` on the top `m_glm` features (with
-  matching sign at $q < 0.05$).
+  tail's confirmation share `glm_frac` over the requested top `m_glm` features
+  (with matching sign at $q < 0.05$).
 - **`scope="all"` (full-genome membership):** fits every feature with
-  $\ge \text{min\_feature\_nuclei}$ detections in chunks (`chunk_features=10_000`).
-- **Sample-level & null controls:** flags pure sample-offset ICs via
-  `between_sample_share >= sample_level_share` (since $b_{\text{sample}}$ absorbs
-  them) and optionally runs a within-sample shuffled-IC null (`null=True`).
+  $\ge \text{min\_feature\_nuclei}$ detections in host-sliced chunks
+  (`chunk_features=10_000`) with pooled genome-wide BH.
+- **Sample-level & null controls:** {func}`~programfinder.get.feature_split_glm_table`
+  flags pure sample-offset ICs via `between_sample_share >= sample_level_share`
+  (since $b_{\text{sample}}$ absorbs them) and `null=True` runs a matched
+  row-wise within-sample shuffled-IC GLM calibration check (preserving
+  within-sample IC covariance). For default RNA depth (total UMI count across
+  all genes), a tested gene still contributes slightly to cell depth scaling of
+  opposite-half residuals.
 
 **How Feature-Split GLM complements Binomial Count-Thinning (`tl.rank_screen`):**
 - Works **natively on binarized 0/1 ATAC peaks** (where Binomial count thinning
@@ -168,8 +176,8 @@ using `family="nb", dispersion="glmgampoi"` for UMI counts and
   both halves, whereas feature splitting puts the spike gene strictly in one
   half so it vanishes from the opposite-half activity (`r_ab_modality ≈ 0`).
 - **Preserves 100% UMI / fragment depth** in the GLM response matrix.
-- With `cv_folds=2`, provides **strictly leak-free validation** on unseen cells
-  aligned directly to the full-cohort IC numbering (`cv_train_r`).
+- With `cv_folds=2` (default), provides **out-of-sample held-out validation**
+  aligned to the full-cohort IC numbering (`cv_train_r`).
 
 ## Multi-modal joint PCA, weight selection, and rank scan
 
@@ -189,12 +197,14 @@ ProgramFinder extends the matrix-free workflow across modalities:
    `varm["pf_joint_pca_components"]`, and `uns["pf_joint_pca"]["feature_offsets"]`
    plug directly into {func}`~programfinder.tl.gica`.
 2. **Zero-prior MCV weight sweep ({func}`~programfinder.tl.mcv_weight_sweep`):**
-   Creates strictly zero-leakage train/test splits (`mode="hybrid"`: 50/50
-   Binomial UMI thinning for RNA + 50/50 random peak split for ATAC;
-   `mode="feature_split"`: 50/50 random gene + peak splits), refits independent
-   train/test residual nulls, sweeps $w \in [0, 1]$, evaluates held-out excess
-   variance explained $\Delta R^2_m(w)$ (pooled and within-sample) as `%` of
-   each modality's unimodal maximum, and selects the Pareto Utopia knee $w^*$.
+   Creates disjoint train/test splits (`mode="hybrid"`: 50/50 Binomial UMI
+   thinning for RNA + 1 Mb alternating genomic blocks for ATAC when coordinates
+   exist, else random 50/50 split; `mode="feature_split"`: 50/50 random gene +
+   ATAC splits), refits independent train/test residual nulls, sweeps
+   $w \in [0, 1]$, evaluates held-out excess variance explained
+   $\Delta R^2_m(w)$ (pooled and within-sample) as `%` of each modality's
+   unimodal endpoint, and selects the Pareto Utopia knee $w^*$ minimizing
+   Euclidean distance to $(100\%,\, 100\%)$.
 3. **Joint PCA rank scan ({func}`~programfinder.tl.joint_rank_scan`):**
    Runs library-stratified nuclei cross-validation (`n_folds=2`), refits
    training nulls and weighted joint PCA up to $\max(\text{candidates})$,
@@ -227,19 +237,22 @@ to {func}`~programfinder.tl.gica`:
    loadings `P`, preserving orthogonality to the pooled JADE rotation and exact
    activity reconstruction.
 2. Computes each modality's centred 4th-order cumulant matrix stack separately
-   over its feature slice (auto-read from `adata.uns[use_key]["feature_offsets"]`),
-   normalizes each modality's stack to unit Frobenius norm, scales by
-   $\sqrt{\text{weight}_m}$, and jointly diagonalizes the concatenated weighted
-   stacks.
+   over its feature mask (resolved from `adata.var["modality"]` so it is
+   invariant to feature reordering, falling back to `feature_offsets`),
+   normalizes each modality's stack to unit Frobenius norm into a single
+   preallocated combined stack, scales by $\sqrt{\text{weight}_m}$, and jointly
+   diagonalizes the combined stack.
 3. Records `objective_weights`, `raw_assay_cumulant_norm`,
    `assay_diagonal_fraction`, and `assay_weighted_diagonal_fraction` in
-   `adata.uns[key]` so you can directly inspect whether RNA and ATAC share
-   equal diagonalization weight.
+   `adata.uns[key]["diagnostics"]` so you can directly inspect whether RNA and
+   ATAC share equal diagonalization weight.
 
 Because JADE has no random start, {func}`~programfinder.tl.gica_stability`
-evaluates reliability via permuted Jacobi schedules, feature bootstraps, and
-fixed-whitening split halves (and restarts for Picard). Inside an independent
-subspace where individual ICA axes are not identifiable,
+evaluates reliability via permuted Jacobi schedules, feature bootstraps
+(stratified per modality for balanced-JADE fits), and fixed-whitening split
+halves anchored to the stored rotation/whitening (propagating
+`modality_weights` automatically, and using restarts for Picard). Inside an
+independent subspace where individual ICA axes are not identifiable,
 {func}`~programfinder.tl.gica_dependence` proposes partner groups from residual
 fourth-order dependence on one fit, and
 `tl.gica_stability(..., groups="partners")` tests whether each group's span is
