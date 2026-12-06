@@ -1,32 +1,31 @@
 """Numeric core for the Feature-Split Joint GLM screen (cuglm).
 
-Tests features of a modality against IC activities reconstructed strictly from
-the **other** half of that modality's features (while keeping the partner
-modality's weights untouched in joint multi-modal fits):
+Tests features of a modality against IC activities reconstructed from the
+opposite half of that modality's features (while keeping the partner modality's
+weights intact in joint multi-modal fits):
 
-- :func:`feature_split_activities`: exact linear activity reconstruction
-  ``W`` over a residual or stacked operator, zeroing out one feature half at a
-  time to build ``(activities_A, activities_B)`` and recording ``rebuilt_r``
-  and split reliability ``r_ab``.
+- :func:`feature_split_activities`: single-pass linear activity reconstruction
+  ``W`` over a residual or stacked operator, returning ``(full, A, B)``,
+  ``rebuilt_r``, ``r_ab``, and pure within-modality ``r_ab_modality``.
 - :func:`sample_dummies`, :func:`between_sample_share`, :func:`shuffle_within`:
-  within-sample design matrix helpers and shuffled-IC null generator.
+  within-sample design matrix helpers and row-wise shuffled-IC null generator.
 - :func:`wald_pvalues`, :func:`bh_columns`, :func:`conservative_genome_bh`:
-  two-sided Wald p-values, per-IC BH adjustment, and conservative genome-wide
-  BH for top-union fast screening.
+  two-sided Wald p-values and per-IC BH / conservative genome-wide BH.
 - :func:`fit_feature_split_glm`: chunked GPU/CPU joint GLM fitting via
   :mod:`cuglm` (NB with ``glmgampoi`` dispersion for counts; ``binomial`` with
-  ``cloglog`` link for binarized ATAC).
+  ``cloglog`` link for binarized ATAC), slicing chunks on host before GPU upload.
 """
 
 from __future__ import annotations
 
-import warnings
+import numbers
 
 import numpy as np
 from scipy import sparse
 from scipy.stats import norm
 
 from ._backend import _backend, resolve_device, to_host
+from ._screen import _import_cuglm, _standardize_columns, bh_adjust
 
 __all__ = [
     "col_corr",
@@ -39,6 +38,26 @@ __all__ = [
     "feature_split_activities",
     "fit_feature_split_glm",
 ]
+
+# cuglm.Status codes representing valid MLE fits (CONVERGED=0, SINGULAR=8;
+# in SINGULAR, unidentified coefficients already carry se=NaN and drop out of Wald tests).
+_VALID_CUGLM_STATUS = (0, 8)
+
+
+def empty_glm_result(K: int, n_tested_genome: int) -> dict:
+    """Canonical empty GLM result dictionary."""
+    empty_f = np.zeros((0, K), dtype=np.float32)
+    empty_p = np.zeros((0, K), dtype=np.float64)
+    return {
+        "features": np.zeros(0, dtype=np.int64),
+        "coef": empty_f,
+        "se": empty_f,
+        "pvalue": empty_p,
+        "qvalue": empty_p,
+        "status": np.zeros(0, dtype=np.int32),
+        "built_half": np.zeros(0, dtype="U1"),
+        "n_tested_genome": int(n_tested_genome),
+    }
 
 
 def col_corr(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
@@ -86,21 +105,17 @@ def between_sample_share(activities: np.ndarray, samples) -> np.ndarray:
     return np.clip(share, 0.0, 1.0)
 
 
-def shuffle_within(A: np.ndarray, samples=None, *, seed: int = 0) -> np.ndarray:
-    """Permute each column of ``A`` independently within each sample (or globally)."""
+def shuffle_within(A: np.ndarray, samples=None, *, seed=0) -> np.ndarray:
+    """Permute whole rows of ``A`` within each sample (or globally), preserving IC covariance."""
     arr = np.asarray(A, dtype=np.float64)
     rng = np.random.default_rng(seed)
-    out = arr.copy()
     if samples is None:
-        n = arr.shape[0]
-        for k in range(arr.shape[1]):
-            out[:, k] = arr[rng.permutation(n), k]
-        return out
+        return arr[rng.permutation(arr.shape[0])]
+    out = arr.copy()
     _, codes = np.unique(np.asarray(samples), return_inverse=True)
     for g in range(int(codes.max()) + 1 if codes.size else 0):
         rows = np.flatnonzero(codes == g)
-        for k in range(arr.shape[1]):
-            out[rows, k] = arr[rng.permutation(rows), k]
+        out[rows] = arr[rng.permutation(rows)]
     return out
 
 
@@ -111,55 +126,24 @@ def wald_pvalues(coef: np.ndarray, se: np.ndarray) -> np.ndarray:
     with np.errstate(invalid="ignore", divide="ignore"):
         z = np.where(s > 0.0, c / s, np.nan)
     p = 2.0 * norm.sf(np.abs(z))
-    p = np.where(np.isfinite(z), p, np.nan)
-    return p
+    return np.where(np.isfinite(z), p, np.nan)
 
 
-def bh_columns(pvalues: np.ndarray) -> np.ndarray:
+def bh_columns(pvalues: np.ndarray, *, m: int | None = None) -> np.ndarray:
     """Per-column Benjamini-Hochberg FDR adjustment, keeping NaNs out of the count."""
     p = np.asarray(pvalues, dtype=np.float64)
-    q = np.full_like(p, np.nan)
+    q = np.full_like(p, np.nan, dtype=np.float64)
     for k in range(p.shape[1]):
-        ok = np.flatnonzero(np.isfinite(p[:, k]))
-        if ok.size == 0:
-            continue
-        pk = np.clip(p[ok, k], 0.0, 1.0)
-        order = np.argsort(pk, kind="mergesort")
-        ranks = np.arange(1, ok.size + 1, dtype=np.float64)
-        ranked = pk[order] * (ok.size / ranks)
-        ranked = np.minimum.accumulate(ranked[::-1])[::-1]
-        q[ok[order], k] = np.clip(ranked, 0.0, 1.0)
+        q[:, k] = bh_adjust(p[:, k], m=m)
     return q
 
 
 def conservative_genome_bh(pvalues: np.ndarray, n_tested_genome: int) -> np.ndarray:
-    """Conservative genome-wide BH q-values when only a subset of features was fitted.
-
-    Scales each ranked p-value by ``n_tested_genome / rank`` (treating all
-    unfitted genome features as having ``p = 1``), giving a valid upper bound
-    on the full-genome BH q-value for every fitted feature.
-    """
+    """Conservative genome-wide BH q-values scaled by ``n_tested_genome``."""
     n_genome = int(n_tested_genome)
     if n_genome < 1:
         raise ValueError(f"n_tested_genome must be >= 1, got {n_genome}")
-    p = np.asarray(pvalues, dtype=np.float64)
-    out = np.ones_like(p, dtype=np.float64)
-    for k in range(p.shape[1]):
-        pk = p[:, k]
-        valid = np.isfinite(pk)
-        if not valid.any():
-            out[:, k] = np.nan
-            continue
-        pv = np.clip(pk[valid], 0.0, 1.0)
-        order = np.argsort(pv, kind="mergesort")
-        ranks = np.arange(1, pv.size + 1, dtype=np.float64)
-        q_sorted = np.minimum.accumulate((pv[order] * (n_genome / ranks))[::-1])[::-1]
-        q_sorted = np.clip(q_sorted, 0.0, 1.0)
-        qk = np.ones_like(pv)
-        qk[order] = q_sorted
-        out[valid, k] = qk
-        out[~valid, k] = np.nan
-    return out
+    return bh_columns(pvalues, m=n_genome)
 
 
 def feature_split_activities(
@@ -170,7 +154,7 @@ def feature_split_activities(
     feature_slice: slice | None = None,
     stored_activities: np.ndarray | None = None,
 ) -> dict:
-    """Build full and feature-split activities ``(A, B)`` from linear readout weights ``W``.
+    """Build full and feature-split activities ``(A, B)`` in a single linear ``matmat`` pass.
 
     Parameters
     ----------
@@ -198,35 +182,39 @@ def feature_split_activities(
     if not mask_a.any() or mask_a.all():
         raise ValueError("half_a must contain at least one feature in each half")
 
+    K = W.shape[1]
     device = getattr(operator, "device", "cpu")
     xp, _ = _backend(device)
 
-    def _proj(mat: np.ndarray) -> np.ndarray:
-        arr = np.ascontiguousarray(mat, dtype=np.float32)
-        return np.asarray(to_host(operator.matmat(arr), xp), dtype=np.float64)
+    W_mod_a = np.zeros_like(W)
+    W_mod_a[sl][mask_a] = W[sl][mask_a]
+    W_mod_b = np.zeros_like(W)
+    W_mod_b[sl][~mask_a] = W[sl][~mask_a]
 
-    full = _proj(W)
-    W_a = W.copy()
-    W_a[sl][~mask_a] = 0.0
-    W_b = W.copy()
-    W_b[sl][mask_a] = 0.0
-    act_a = _proj(W_a)
-    act_b = _proj(W_b)
+    is_full = sl == slice(0, W.shape[0])
+    if is_full:
+        packed = np.ascontiguousarray(np.hstack((W_mod_a, W_mod_b)), dtype=np.float32)
+        proj = np.asarray(to_host(operator.matmat(packed), xp), dtype=np.float64)
+        mod_a, mod_b = proj[:, :K], proj[:, K:]
+        act_a, act_b = mod_a, mod_b
+        full = mod_a + mod_b
+    else:
+        W_partner = W.copy()
+        W_partner[sl] = 0.0
+        packed = np.ascontiguousarray(np.hstack((W_mod_a, W_mod_b, W_partner)), dtype=np.float32)
+        proj = np.asarray(to_host(operator.matmat(packed), xp), dtype=np.float64)
+        mod_a, mod_b, partner = proj[:, :K], proj[:, K : 2 * K], proj[:, 2 * K :]
+        act_a = mod_a + partner
+        act_b = mod_b + partner
+        full = mod_a + mod_b + partner
 
     rebuilt_r = (
         np.abs(col_corr(full, stored_activities))
         if stored_activities is not None
-        else np.ones(W.shape[1], dtype=np.float64)
+        else np.ones(K, dtype=np.float64)
     )
     r_ab = col_corr(act_a, act_b)
-    if sl == slice(0, W.shape[0]):
-        r_ab_modality = r_ab.copy()
-    else:
-        W_mod_a = np.zeros_like(W)
-        W_mod_a[sl][mask_a] = W[sl][mask_a]
-        W_mod_b = np.zeros_like(W)
-        W_mod_b[sl][~mask_a] = W[sl][~mask_a]
-        r_ab_modality = col_corr(_proj(W_mod_a), _proj(W_mod_b))
+    r_ab_modality = r_ab.copy() if is_full else col_corr(mod_a, mod_b)
     return {
         "full": full,
         "A": act_a,
@@ -238,21 +226,17 @@ def feature_split_activities(
     }
 
 
-def _import_cuglm():
-    try:
-        import cuglm
-    except ImportError as exc:
-        raise ImportError(
-            "feature_split_glm requires the optional `cuglm` package. "
-            "Install `cuglm` to run feature-split GLM screening."
-        ) from exc
-    return cuglm
-
-
-def _zscore_columns(Z: np.ndarray) -> np.ndarray:
-    Zc = np.asarray(Z, dtype=np.float64) - np.mean(Z, axis=0, keepdims=True)
-    sd = np.std(Zc, axis=0, keepdims=True)
-    return Zc / np.where(sd > 1e-12, sd, 1.0)
+def _dispersion_for_chunk(dispersion, chunk_ids: np.ndarray, n_feat: int):
+    if dispersion is None or isinstance(dispersion, str):
+        return dispersion
+    if isinstance(dispersion, numbers.Real) and not isinstance(dispersion, (bool, np.bool_)):
+        return float(dispersion)
+    arr = np.asarray(dispersion, dtype=np.float64)
+    if arr.shape != (n_feat,):
+        raise ValueError(
+            f"vector dispersion shape {arr.shape} does not match n_features ({n_feat},)"
+        )
+    return arr[chunk_ids]
 
 
 def fit_feature_split_glm(
@@ -283,11 +267,9 @@ def fit_feature_split_glm(
     ``act_b`` in a joint within-sample design
     ``eta = log(depth) + b_sample + sum_k beta_k * zscore(IC_k)``.
 
-    When ``feature_indices`` is None (full-genome ``scope="all"``), fits every
-    feature with ``tested_mask == True`` and computes per-half BH q-values.
-    When ``feature_indices`` is provided (``scope="top_union"``), fits only
-    ``feature_indices`` and computes conservative genome-wide BH q-values
-    scaled by ``n_tested_genome``.
+    Note: for ``family="binomial"`` with more than 12 total design columns
+    (intercept + samples + K), :mod:`cuglm` uses its dense block kernel and
+    emits a notice rather than its sparse binomial kernel.
     """
     cuglm = _import_cuglm()
     dev = resolve_device(device)
@@ -311,21 +293,17 @@ def fit_feature_split_glm(
     n_base = base.shape[1]
     cols = slice(n_base, n_base + K)
 
-    # Prepare sparse CSC matrix on host or device (binarizing for binomial)
+    # Keep Y_csc on host so only active feature chunks are uploaded to GPU
     Y_csc = sparse.csc_matrix(Y, dtype=np.float32)
     if family == "binomial":
         Y_csc = Y_csc.copy()
         Y_csc.data = (Y_csc.data > 0).astype(np.float32)
         Y_csc.eliminate_zeros()
 
+    cp = cusp = None
     if dev == "gpu":
         import cupy as cp
         import cupyx.scipy.sparse as cusp
-
-        Y_dev = cusp.csc_matrix(Y_csc)
-    else:
-        cp = None
-        Y_dev = Y_csc
 
     use_subset = feature_indices is not None
     if use_subset:
@@ -338,102 +316,103 @@ def fit_feature_split_glm(
     fam_kw: dict = {"family": family, "device": dev, "max_iter": int(max_iter), "tol": float(tol)}
     if family == "binomial":
         fam_kw["link"] = "cloglog" if link is None else link
-    elif family == "nb":
-        fam_kw["dispersion"] = dispersion
+    elif link is not None:
+        fam_kw["link"] = link
 
-    rng_cap = np.random.default_rng(int(null_seed) + 1)
+    # Validate vector dispersion upfront before looping
+    if family == "nb":
+        _dispersion_for_chunk(dispersion, np.zeros(0, dtype=np.int64), n_feat)
+
+    # Split null_max_features across halves so total fitted <= null_max_features
+    cap_per_half: dict[str, int | None] = {"A": None, "B": None}
+    was_capped = False
+    if null and null_max_features is not None:
+        cap = int(null_max_features)
+        if cap < 1:
+            raise ValueError(f"null_max_features must be >= 1, got {null_max_features!r}")
+        cap_per_half = {"A": (cap + 1) // 2, "B": cap // 2}
+
+    ss_cap, ss_shuf_a, ss_shuf_b = np.random.SeedSequence(int(null_seed)).spawn(3)
+    rng_cap = np.random.default_rng(ss_cap)
+    shuf_seeds = {"A": ss_shuf_a, "B": ss_shuf_b}
     step = max(1, int(chunk_features))
 
-    out_feats = []
-    out_coef = []
-    out_se = []
-    out_p = []
-    out_q = []
-    out_status = []
-    out_built = []
+    out_feats, out_coef, out_se, out_p, out_status, out_built = [], [], [], [], [], []
 
     for built_label, act_mat in (("A", act_a), ("B", act_b)):
-        # Features from the OTHER half (strictly disjoint from the activities)
         other_mask = (~mask_a[target_feats]) if built_label == "A" else mask_a[target_feats]
         feats_h = target_feats[other_mask]
-        if null and null_max_features is not None and (int(null_max_features) // 2) < feats_h.size:
-            take = max(1, int(null_max_features) // 2)
-            feats_h = np.sort(rng_cap.choice(feats_h, size=take, replace=False))
+        h_cap = cap_per_half[built_label]
+        if h_cap is not None and h_cap < feats_h.size:
+            was_capped = True
+            feats_h = (
+                np.sort(rng_cap.choice(feats_h, size=h_cap, replace=False))
+                if h_cap > 0
+                else np.zeros(0, dtype=np.int64)
+            )
         if feats_h.size == 0:
             continue
 
         Z = np.asarray(act_mat, dtype=np.float64)
         if null:
-            Z = shuffle_within(Z, samples, seed=int(null_seed))
-        Z = _zscore_columns(Z)
+            Z = shuffle_within(Z, samples, seed=shuf_seeds[built_label])
+        Z, _ = _standardize_columns(Z)
         X = np.hstack([base, Z])
 
-        Yh = Y_dev[:, cp.asarray(feats_h)] if dev == "gpu" else Y_dev[:, feats_h]
         coef_h = np.full((feats_h.size, K), np.nan, dtype=np.float32)
         se_h = np.full((feats_h.size, K), np.nan, dtype=np.float32)
         status_h = np.zeros(feats_h.size, dtype=np.int32)
 
         for start in range(0, feats_h.size, step):
             stop = min(start + step, feats_h.size)
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", message="the sparse binomial kernel")
-                res = cuglm.fit(Yh[:, start:stop], X, size_factors=depth_arr, **fam_kw)
-            coef_h[start:stop] = np.asarray(res.coef[:, cols], dtype=np.float32)
-            se_h[start:stop] = np.asarray(res.se[:, cols], dtype=np.float32)
-            status_h[start:stop] = np.asarray(res.status, dtype=np.int32)
+            chunk_ids = feats_h[start:stop]
+            Y_chunk_host = Y_csc[:, chunk_ids]
+            Y_chunk = cusp.csc_matrix(Y_chunk_host) if dev == "gpu" else Y_chunk_host
+            kw = dict(fam_kw)
+            if family == "nb":
+                kw["dispersion"] = _dispersion_for_chunk(dispersion, chunk_ids, n_feat)
+            res = cuglm.fit(Y_chunk, X, size_factors=depth_arr, **kw)
+            st = np.asarray(res.status, dtype=np.int32)
+            bad = ~np.isin(st, _VALID_CUGLM_STATUS)
+            cf = np.asarray(res.coef[:, cols], dtype=np.float32)
+            se = np.asarray(res.se[:, cols], dtype=np.float32)
+            if bad.any():
+                cf = cf.copy()
+                se = se.copy()
+                cf[bad] = np.nan
+                se[bad] = np.nan
+            coef_h[start:stop] = cf
+            se_h[start:stop] = se
+            status_h[start:stop] = st
             if dev == "gpu":
+                del Y_chunk
                 cp.get_default_memory_pool().free_all_blocks()
-
-        del Yh
-        p_h = wald_pvalues(coef_h, se_h)
-        q_h = bh_columns(p_h) if not use_subset else np.full_like(p_h, np.nan)
 
         out_feats.append(feats_h)
         out_coef.append(coef_h)
         out_se.append(se_h)
-        out_p.append(p_h)
-        out_q.append(q_h)
+        out_p.append(wald_pvalues(coef_h, se_h))
         out_status.append(status_h)
         out_built.append(np.full(feats_h.size, built_label, dtype="U1"))
 
-    if dev == "gpu":
-        del Y_dev
-        cp.get_default_memory_pool().free_all_blocks()
-
     if not out_feats:
-        empty_f = np.zeros((0, K), dtype=np.float32)
-        empty_p = np.zeros((0, K), dtype=np.float64)
-        return {
-            "features": np.zeros(0, dtype=np.int64),
-            "coef": empty_f,
-            "se": empty_f,
-            "pvalue": empty_p,
-            "qvalue": empty_p,
-            "status": np.zeros(0, dtype=np.int32),
-            "built_half": np.zeros(0, dtype="U1"),
-            "n_tested_genome": n_genome,
-        }
+        return empty_glm_result(K, n_genome)
 
     feats_all = np.concatenate(out_feats)
-    coef_all = np.concatenate(out_coef, axis=0)
-    se_all = np.concatenate(out_se, axis=0)
-    p_all = np.concatenate(out_p, axis=0)
-    status_all = np.concatenate(out_status)
-    built_all = np.concatenate(out_built)
-
     order = np.argsort(feats_all, kind="mergesort")
     feats_all = feats_all[order]
-    coef_all = coef_all[order]
-    se_all = se_all[order]
-    p_all = p_all[order]
-    status_all = status_all[order]
-    built_all = built_all[order]
+    coef_all = np.concatenate(out_coef, axis=0)[order]
+    se_all = np.concatenate(out_se, axis=0)[order]
+    p_all = np.concatenate(out_p, axis=0)[order]
+    status_all = np.concatenate(out_status)[order]
+    built_all = np.concatenate(out_built)[order]
 
-    if use_subset:
-        q_all = conservative_genome_bh(p_all, n_genome)
-    else:
-        q_all = np.concatenate(out_q, axis=0)[order]
-
+    # Always adjust across the pooled genome family (conservative when subsetted or capped)
+    q_all = (
+        conservative_genome_bh(p_all, n_genome)
+        if (use_subset or was_capped)
+        else bh_columns(p_all)
+    )
     return {
         "features": feats_all,
         "coef": coef_all,

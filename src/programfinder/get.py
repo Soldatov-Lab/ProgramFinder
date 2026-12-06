@@ -317,15 +317,24 @@ def _resolve_feature_split_glm(adata, key, *, modality=None, result_key=None):
     return adata.uns[key][subkey]
 
 
-def feature_split_glm_table(adata, key="pf_gica", *, modality=None, result_key=None):
+def feature_split_glm_table(
+    adata,
+    key="pf_gica",
+    *,
+    modality=None,
+    result_key=None,
+    spike_support: float = 100.0,
+    sample_level_share: float = 0.8,
+):
     """One row per IC summarizing :func:`programfinder.tl.feature_split_glm`."""
     import pandas as pd
 
     res = _resolve_feature_split_glm(adata, key, modality=modality, result_key=result_key)
     K = len(res["r_ab"])
     table = pd.DataFrame(index=[f"c{k}" for k in range(K)])
-    table["effective_support"] = np.asarray(res["effective_support"], dtype=np.float64)
-    table["spike"] = np.asarray(res["spike"], dtype=bool)
+    eff = np.asarray(res["effective_support"], dtype=np.float64)
+    table["effective_support"] = eff
+    table["spike"] = eff < float(spike_support)
     table["rebuilt_r"] = np.asarray(res["rebuilt_r"], dtype=np.float64)
     table["r_ab"] = np.asarray(res["r_ab"], dtype=np.float64)
     if "r_ab_modality" in res:
@@ -333,8 +342,9 @@ def feature_split_glm_table(adata, key="pf_gica", *, modality=None, result_key=N
     if "cv_train_r" in res:
         table["cv_train_r"] = np.asarray(res["cv_train_r"], dtype=np.float64)
     if res["params"].get("sample_key") is not None:
-        table["between_sample_share"] = np.asarray(res["between_sample_share"], dtype=np.float64)
-        table["sample_level"] = np.asarray(res["sample_level"], dtype=bool)
+        bshare = np.asarray(res["between_sample_share"], dtype=np.float64)
+        table["between_sample_share"] = bshare
+        table["sample_level"] = bshare >= float(sample_level_share)
     table["n_tested_genome"] = int(res["n_tested_genome"])
     table["n_features_fitted"] = int(res["n_features_fitted"])
     table["n_sig"] = np.asarray(res["n_sig"], dtype=np.int64)
@@ -390,7 +400,8 @@ def feature_split_glm_features(
     })
     if only_sig:
         alpha = float(res["params"].get("alpha", 0.05))
-        df = df[np.isfinite(df["qvalue"]) & (df["qvalue"] < alpha)]
-    df["abs_coef"] = np.abs(df["coef"])
-    df = df.sort_values(["qvalue", "abs_coef"], ascending=[True, False], na_position="last")
-    return df.drop(columns=["abs_coef"]).reset_index(drop=True)
+        df = df.loc[np.isfinite(df["qvalue"]) & (df["qvalue"] < alpha)].copy()
+    df = df.assign(_abs_coef=df["coef"].abs()).sort_values(
+        ["qvalue", "_abs_coef"], ascending=[True, False], na_position="last"
+    )
+    return df.drop(columns=["_abs_coef"]).reset_index(drop=True)

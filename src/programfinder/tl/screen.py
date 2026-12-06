@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+import numbers
 import time
 import warnings
 
@@ -16,12 +18,12 @@ import numpy as np
 from scipy import sparse
 from scipy.optimize import linear_sum_assignment
 
-from .. import _feature_split, _genome, _joint, _pca, _screen
-from .._backend import _backend, resolve_device
+from .. import _feature_split, _joint, _pca, _screen, _stability
+from .._backend import _backend, resolve_device, to_host
 from .._basis import CONTRASTS, feature_ica
 from .._residual import BernoulliResidualOperator, NBResidualOperator, _null_parameters
-from .._stability import alternating_blocks
 from ..pp import _counts, residual_operator
+from . import joint as tl_joint
 from .decomposition import _span
 
 __all__ = ["RANK_SCREEN_METHODS", "feature_split_glm", "rank_screen"]
@@ -698,6 +700,8 @@ def _resolve_split_mask(
         mask = np.asarray(half_a, dtype=bool)
         if mask.shape != (n_feat,):
             raise ValueError(f"half_a shape {mask.shape} != n_vars {n_feat}")
+        if not mask.any() or mask.all():
+            raise ValueError("half_a must place at least one feature in each half")
         return mask, "custom"
 
     if split_mode not in ("auto", "random", "alternating_blocks"):
@@ -709,30 +713,53 @@ def _resolve_split_mask(
         split_mode == "auto" and model == "bernoulli"
     )
     if want_geo:
-        chrom, pos = None, None
-        if chrom_key in target_adata.var and pos_key in target_adata.var:
-            chrom = np.asarray(target_adata.var[chrom_key]).astype(str)
-            pos = np.asarray(target_adata.var[pos_key], dtype=np.int64)
-        elif chrom_key == "pf_chrom" and pos_key == "pf_mid":
-            try:
-                c, s, e = _genome.parse_feature_names(target_adata.var_names)
-                chrom = np.asarray(c).astype(str)
-                pos = (np.asarray(s, dtype=np.int64) + np.asarray(e, dtype=np.int64)) // 2
-            except ValueError:
-                chrom = None
-        if chrom is not None and pos is not None:
-            mask = alternating_blocks(pos, int(peak_block_bp), group=chrom)
-            if mask.any() and (~mask).any():
-                return mask, "alternating_blocks"
+        mask = tl_joint._resolve_feature_mask(
+            target_adata, peak_block_bp=peak_block_bp, chrom_key=chrom_key, pos_key=pos_key
+        )
+        if mask is not None:
+            return mask, "alternating_blocks"
         if split_mode == "alternating_blocks":
             raise ValueError(
                 "split_mode='alternating_blocks' requires genomic coordinates "
                 f"({chrom_key!r}/{pos_key!r} or chr:start-end var_names) spanning both halves"
             )
+        warnings.warn(
+            "no genomic coordinates found for Bernoulli feature split; falling back to a "
+            "random 50/50 split (co-accessible adjacent peaks may span both halves).",
+            UserWarning,
+            stacklevel=3,
+        )
 
     rng = np.random.default_rng(int(seed))
     mask = rng.permutation(n_feat) < (n_feat // 2)
     return mask, "random"
+
+
+def _select_top_union(loadings: np.ndarray, tested_idx: np.ndarray, m_union: int) -> np.ndarray:
+    """Sorted union of top ``m_union`` positive and negative loaded testable features per IC."""
+    m_u = min(int(m_union), tested_idx.size)
+    L_t = loadings[tested_idx]
+    union_set: set[int] = set()
+    for k in range(L_t.shape[1]):
+        lk = L_t[:, k]
+        union_set.update(tested_idx[np.argsort(-lk)[:m_u]].tolist())
+        union_set.update(tested_idx[np.argsort(lk)[:m_u]].tolist())
+    return np.array(sorted(union_set), dtype=np.int64)
+
+
+def _summarize_glm(glm_out: dict, *, alpha: float, min_abs_coef: float):
+    """Per-IC discovery counts and minimum finite p-value from a GLM result dict."""
+    q = glm_out["qvalue"]
+    p = glm_out["pvalue"]
+    c = glm_out["coef"]
+    K = q.shape[1]
+    sig = np.isfinite(q) & (q < alpha)
+    sig_fc = sig & (np.abs(c) >= min_abs_coef)
+    min_p = np.array(
+        [float(np.nanmin(p[:, k])) if np.isfinite(p[:, k]).any() else np.nan for k in range(K)],
+        dtype=np.float64,
+    )
+    return sig.sum(axis=0).astype(np.int64), sig_fc.sum(axis=0).astype(np.int64), min_p
 
 
 def _tail_glm_metrics(
@@ -750,7 +777,6 @@ def _tail_glm_metrics(
     feats = glm_out["features"]
     coef = np.asarray(glm_out["coef"], dtype=np.float64)
     qval = np.asarray(glm_out["qvalue"], dtype=np.float64)
-    feat_to_row = {int(f): i for i, f in enumerate(feats)}
 
     out = {
         "glm_frac_pos": np.full(K, np.nan, dtype=np.float64),
@@ -770,14 +796,14 @@ def _tail_glm_metrics(
         lk = L_t[:, k]
         for sign, suffix in ((1.0, "pos"), (-1.0, "neg")):
             top_f = tested_idx[np.argsort(-sign * lk)[:m_take]]
-            rows = [feat_to_row[int(f)] for f in top_f if int(f) in feat_to_row]
-            if not rows:
+            pos = np.searchsorted(feats, top_f)
+            present = (pos < feats.size) & (feats[np.minimum(pos, feats.size - 1)] == top_f)
+            rows = pos[present]
+            if rows.size == 0:
                 continue
-            rows_arr = np.asarray(rows, dtype=np.int64)
-            betas = coef[rows_arr, k]
-            qs = qval[rows_arr, k]
-            same_sign = (sign * betas) > 0.0
-            sig = np.isfinite(qs) & (qs < alpha) & same_sign
+            betas = coef[rows, k]
+            qs = qval[rows, k]
+            sig = np.isfinite(qs) & (qs < alpha) & ((sign * betas) > 0.0)
             sig_fc = sig & (np.abs(betas) >= min_abs_coef)
             out[f"glm_frac_{suffix}"][k] = float(sig.mean())
             out[f"glm_fc_frac_{suffix}"][k] = float(sig_fc.mean())
@@ -789,45 +815,8 @@ def _tail_glm_metrics(
     return out
 
 
-def _make_cv_folds(n_obs: int, n_folds: int, samples=None, *, seed: int = 0):
-    """Build ``n_folds`` disjoint ``(train_idx, test_idx)`` cell partitions."""
-    rng = np.random.default_rng(int(seed))
-    fold_ids = np.empty(n_obs, dtype=np.int64)
-    if samples is not None:
-        _, codes = np.unique(np.asarray(samples), return_inverse=True)
-        counts = np.bincount(codes)
-        if counts.size > 1 and int(counts.min()) >= n_folds:
-            for g in range(counts.size):
-                rows = rng.permutation(np.flatnonzero(codes == g))
-                fold_ids[rows] = np.arange(rows.size) % n_folds
-        else:
-            perm = rng.permutation(n_obs)
-            fold_ids[perm] = np.arange(n_obs) % n_folds
-    else:
-        perm = rng.permutation(n_obs)
-        fold_ids[perm] = np.arange(n_obs) % n_folds
-
-    folds = []
-    for f in range(n_folds):
-        te = np.flatnonzero(fold_ids == f)
-        tr = np.flatnonzero(fold_ids != f)
-        folds.append((tr, te))
-    return folds
-
-
-def _zero_dead_columns(counts_csr, dead_mask: np.ndarray):
-    """Zero out held-out counts for features that had zero detections in training."""
-    if not np.any(dead_mask):
-        return counts_csr
-    csc = counts_csr.tocsc(copy=True)
-    for j in np.flatnonzero(dead_mask):
-        csc.data[csc.indptr[j] : csc.indptr[j + 1]] = 0.0
-    csc.eliminate_zeros()
-    return csc.tocsr()
-
-
 def _align_fold_ics(ref_act_tr: np.ndarray, fold_act_tr: np.ndarray):
-    """Hungarian-align fold training ICs to full-cohort IC slots (training cells only)."""
+    """Hungarian-align fold training ICs to stored IC slots (training cells only)."""
     A = np.asarray(ref_act_tr, dtype=np.float64)
     B = np.asarray(fold_act_tr, dtype=np.float64)
     Ac = A - A.mean(axis=0, keepdims=True)
@@ -837,49 +826,59 @@ def _align_fold_ics(ref_act_tr: np.ndarray, fold_act_tr: np.ndarray):
     corr = An.T @ Bn
     ri, cj = linear_sum_assignment(-np.abs(corr))
     matched_corr = corr[ri, cj]
-    signs = np.where(matched_corr >= 0.0, 1.0, -1.0)
-    return cj, signs, np.abs(matched_corr)
+    return cj, np.where(matched_corr >= 0.0, 1.0, -1.0), np.abs(matched_corr)
 
 
-def _meta_combine_fold_glms(fold_glms: list[dict], *, K: int, scope: str, n_genome: int) -> dict:
+def _merge_status(prev: np.ndarray, curr: np.ndarray) -> np.ndarray:
+    """Aggregate categorical cuglm statuses across folds (0=converged, 8=singular, else failure)."""
+    valid = _feature_split._VALID_CUGLM_STATUS
+    out = prev.copy()
+    unseen = prev < 0
+    out[unseen] = curr[unseen]
+    seen = ~unseen
+    if seen.any():
+        p, c = prev[seen], curr[seen]
+        p_ok = np.isin(p, valid)
+        c_ok = np.isin(c, valid)
+        both_ok = p_ok & c_ok
+        merged = np.where(both_ok, np.where((p == 0) & (c == 0), 0, 8), np.where(p_ok, c, p))
+        out[seen] = merged
+    return out
+
+
+def _meta_combine_fold_glms(
+    fold_glms: list[dict],
+    *,
+    K: int,
+    scope: str,
+    n_genome: int,
+    mask_a: np.ndarray,
+    force_conservative: bool = False,
+) -> dict:
     """Inverse-variance meta-analysis of per-fold held-out feature GLMs."""
-    feat_set: set[int] = set()
-    half_map: dict[int, str] = {}
-    for fg in fold_glms:
-        for f_id, bh in zip(fg["features"], fg["built_half"], strict=True):
-            fi = int(f_id)
-            feat_set.add(fi)
-            half_map[fi] = str(bh)
-    if not feat_set:
-        empty_f = np.zeros((0, K), dtype=np.float32)
-        empty_p = np.zeros((0, K), dtype=np.float64)
-        return {
-            "features": np.zeros(0, dtype=np.int64),
-            "coef": empty_f,
-            "se": empty_f,
-            "pvalue": empty_p,
-            "qvalue": empty_p,
-            "status": np.zeros(0, dtype=np.int32),
-            "built_half": np.zeros(0, dtype="U1"),
-            "n_tested_genome": int(n_genome),
-        }
+    nonempty = [fg["features"] for fg in fold_glms if fg["features"].size]
+    if not nonempty:
+        return _feature_split.empty_glm_result(K, n_genome)
 
-    feats_all = np.array(sorted(feat_set), dtype=np.int64)
-    f_to_row = {int(f): i for i, f in enumerate(feats_all)}
+    feats_all = np.unique(np.concatenate(nonempty)).astype(np.int64)
     n_f = feats_all.size
     w_sum = np.zeros((n_f, K), dtype=np.float64)
     wb_sum = np.zeros((n_f, K), dtype=np.float64)
-    status_all = np.zeros(n_f, dtype=np.int32)
+    status_all = np.full(n_f, -1, dtype=np.int32)
 
     for fg in fold_glms:
-        rows = np.array([f_to_row[int(f)] for f in fg["features"]], dtype=np.int64)
+        if not fg["features"].size:
+            continue
+        rows = np.searchsorted(feats_all, fg["features"])
+        st = np.asarray(fg["status"], dtype=np.int32)
         cf = np.asarray(fg["coef"], dtype=np.float64)
         sf = np.asarray(fg["se"], dtype=np.float64)
-        ok = np.isfinite(cf) & np.isfinite(sf) & (sf > 0.0)
+        ok_row = np.isin(st, _feature_split._VALID_CUGLM_STATUS)[:, None]
+        ok = ok_row & np.isfinite(cf) & np.isfinite(sf) & (sf > 0.0)
         iv = np.where(ok, 1.0 / np.where(ok, sf * sf, 1.0), 0.0)
         w_sum[rows] += iv
         wb_sum[rows] += np.where(ok, iv * cf, 0.0)
-        status_all[rows] = np.maximum(status_all[rows], np.asarray(fg["status"], dtype=np.int32))
+        status_all[rows] = _merge_status(status_all[rows], st)
 
     has = w_sum > 0.0
     coef_meta = np.where(has, wb_sum / np.where(has, w_sum, 1.0), np.nan)
@@ -887,51 +886,178 @@ def _meta_combine_fold_glms(fold_glms: list[dict], *, K: int, scope: str, n_geno
     p_meta = _feature_split.wald_pvalues(coef_meta, se_meta)
     q_meta = (
         _feature_split.conservative_genome_bh(p_meta, n_genome)
-        if scope == "top_union"
+        if (scope == "top_union" or force_conservative)
         else _feature_split.bh_columns(p_meta)
     )
-    built_all = np.array([half_map[int(f)] for f in feats_all], dtype="U1")
     return {
         "features": feats_all,
         "coef": coef_meta.astype(np.float32),
         "se": se_meta.astype(np.float32),
         "pvalue": p_meta,
         "qvalue": q_meta,
-        "status": status_all,
-        "built_half": built_all,
+        "status": np.where(status_all < 0, 0, status_all).astype(np.int32),
+        "built_half": np.where(mask_a[feats_all], "B", "A").astype("U1"),
         "n_tested_genome": int(n_genome),
     }
 
 
-def _make_heldout_operator(counts_te, depth_te, frozen, *, device):
-    """Build a held-out CentredOperator from frozen training null parameters and means."""
-    counts_f32 = counts_te if counts_te.dtype == np.float32 else counts_te.astype(np.float32)
-    db = None if frozen["depth_bins"] is None else min(int(frozen["depth_bins"]), counts_f32.shape[0])
-    if frozen["model"] == "bernoulli":
-        op = BernoulliResidualOperator(
-            counts_f32,
-            depths=np.asarray(depth_te, dtype=np.float64),
-            detection_rate=frozen["detection_rate"],
-            depth_bins=db,
-            block_size=frozen["block_size"],
-            device=device,
-            clip=frozen["clip"],
-            residual=frozen["residual"],
+def _fit_fold_basis(
+    *,
+    tr_idx: np.ndarray,
+    te_idx: np.ndarray,
+    f_idx: int,
+    is_joint: bool,
+    modality: str | None,
+    mod_names: list[str] | None,
+    mod_specs: dict | None,
+    u_spec: dict | None,
+    jp: dict | None,
+    pca_params: dict,
+    gica_spec: dict,
+    stored_act: np.ndarray,
+    mask_a: np.ndarray,
+    samples,
+    seed: int,
+    dev: str,
+):
+    """Refit null, PCA, and gICA strictly on ``tr_idx`` and project held-out ``te_idx``."""
+    K = stored_act.shape[1]
+    oversample = int(pca_params.get("oversample", 20))
+    n_power = int(pca_params.get("n_power", 8))
+    gparams = gica_spec.get("params", {})
+    contrast = str(gica_spec.get("contrast", "jade"))
+    obj_weights = gparams.get("modality_weights")
+    samp_tr = samples[tr_idx] if samples is not None else None
+
+    if is_joint:
+        tr_blocks = {}
+        frozen_map = {}
+        for m in mod_names:
+            ms = mod_specs[m]
+            op_tr, fr_m = tl_joint._fit_centred_operator(
+                ms["counts"][tr_idx], ms["depth"][tr_idx],
+                model=ms["model"], residual=ms["residual"], clip=ms["clip"],
+                depth_bins=ms["depth_bins"], block_size=ms["block_size"],
+                dispersion=ms["dispersion"], device=dev, return_frozen=True,
+            )
+            tr_blocks[m] = op_tr
+            frozen_map[m] = fr_m
+
+        w_mode = pca_params.get("weight_mode")
+        if w_mode == "weights" or (
+            w_mode is None and jp.get("w") is None and jp.get("alpha") is None
+        ):
+            w_list = [float(jp["weights"][m]) for m in mod_names]
+        else:
+            nc_noise = min(
+                int(pca_params.get("noise_n_comps", 60)), max(2, tr_idx.size // 4)
+            )
+            n_noise = int(pca_params.get("n_noise", 48))
+            noise_m, _ = tl_joint._estimate_modality_noise_energies(
+                tr_blocks,
+                sample_labels=samp_tr if pca_params.get("sample_key") is not None else None,
+                noise_n_comps=nc_noise,
+                n_noise=n_noise,
+                oversample=oversample,
+                n_power=n_power,
+                seed=int(seed) + f_idx,
+            )
+            if w_mode == "alpha" or (w_mode is None and jp.get("w") is None):
+                resolved = _joint.resolve_joint_weights(noise_m, alpha=jp["alpha"])
+            elif w_mode == "default":
+                resolved = _joint.resolve_joint_weights(noise_m)
+            else:
+                resolved = _joint.resolve_joint_weights(noise_m, w=jp["w"])
+            w_list = [resolved["block_weights"][m] for m in mod_names]
+
+        op_tr_full = _joint.StackedOperator(
+            [tr_blocks[m] for m in mod_names], w_list, names=mod_names
         )
+        feat_slice = op_tr_full.slices[modality]
+        tr_slices = op_tr_full.slices
+        mod_slices = tr_slices if obj_weights is not None else None
     else:
-        sf = np.maximum(np.asarray(depth_te, dtype=np.float64), 1.0) / frozen["mean_depth"]
-        op = NBResidualOperator(
-            counts_f32,
-            size_factors=sf,
-            baseline=frozen["baseline"],
-            dispersion=frozen["dispersion"],
-            depth_bins=db,
-            block_size=frozen["block_size"],
-            device=device,
-            clip=frozen["clip"],
-            residual=frozen["residual"],
+        op_tr_full, fr_u = tl_joint._fit_centred_operator(
+            u_spec["counts"][tr_idx], u_spec["depth"][tr_idx],
+            model=u_spec["model"], residual=u_spec["residual"], clip=u_spec["clip"],
+            depth_bins=u_spec["depth_bins"], block_size=u_spec["block_size"],
+            dispersion=u_spec["dispersion"], device=dev, return_frozen=True,
         )
-    return _pca.CentredOperator(op, mean=frozen["mean"])
+        feat_slice = slice(0, int(u_spec["counts"].shape[1]))
+        tr_slices = None
+        mod_slices = None
+
+    xp = op_tr_full._xp
+    pca_tr = _pca.randomized_pca(
+        op_tr_full, K, oversample=oversample, n_power=n_power, seed=int(seed) + f_idx, xp=xp
+    )
+    P_tr = np.asarray(pca_tr["components"], dtype=np.float64)
+    Z_tr = np.asarray(pca_tr["scores"], dtype=np.float64)
+    del op_tr_full, pca_tr
+    if is_joint:
+        del tr_blocks
+    tl_joint._free_gpu(dev)
+
+    ica_tr = feature_ica(
+        Z_tr,
+        P_tr,
+        contrast=contrast,
+        modality_slices=mod_slices,
+        objective_weights=obj_weights if mod_slices is not None else None,
+        max_sweeps=int(gparams.get("max_sweeps", 600)),
+        threshold=gparams.get("threshold"),
+        schedule_seed=gparams.get("schedule_seed"),
+        seed=int(gparams.get("seed", 0)),
+        max_iter=int(gparams.get("max_iter", 1000)),
+        tol=float(gparams.get("tol", 1e-7)),
+        use_gpu=(dev == "gpu"),
+    )
+    W_tr = P_tr.T @ np.asarray(ica_tr["score_to_activity"], dtype=np.float64)
+    L_tr = np.asarray(ica_tr["loadings"], dtype=np.float64).T
+    act_tr = np.asarray(ica_tr["activities"], dtype=np.float64)
+
+    cj, signs, tr_r = _align_fold_ics(stored_act[tr_idx], act_tr)
+    W_al = W_tr[:, cj] * signs[None, :]
+    L_al_mod = (L_tr[:, cj] * signs[None, :])[feat_slice]
+
+    # Build frozen held-out operator(s) using shared alive-feature slicing (NB + Bernoulli)
+    if is_joint:
+        te_blocks, te_weights, te_names, W_parts = [], [], [], []
+        mask_a_te = None
+        for m, w_m in zip(mod_names, w_list, strict=True):
+            ms = mod_specs[m]
+            op_m, alive_m = tl_joint._build_heldout_operator(
+                ms["counts"][te_idx], ms["depth"][te_idx], frozen_map[m], device=dev
+            )
+            if op_m is None:
+                if m == modality:
+                    raise ValueError(f"CV fold {f_idx}: no training-alive features in {modality!r}")
+                continue
+            te_blocks.append(op_m)
+            te_weights.append(w_m)
+            te_names.append(m)
+            W_parts.append(W_al[tr_slices[m]][alive_m])
+            if m == modality:
+                mask_a_te = mask_a[alive_m]
+        op_te_full = _joint.StackedOperator(te_blocks, te_weights, names=te_names)
+        W_te = np.vstack(W_parts)
+        feat_slice_te = op_te_full.slices[modality]
+    else:
+        op_te_full, alive_u = tl_joint._build_heldout_operator(
+            u_spec["counts"][te_idx], u_spec["depth"][te_idx], fr_u, device=dev
+        )
+        if op_te_full is None:
+            raise ValueError(f"CV fold {f_idx}: no training-alive features remain")
+        W_te = W_al[alive_u]
+        mask_a_te = mask_a[alive_u]
+        feat_slice_te = slice(0, int(alive_u.sum()))
+
+    split_te = _feature_split.feature_split_activities(
+        op_te_full, W_te, mask_a_te, feature_slice=feat_slice_te
+    )
+    del op_te_full
+    tl_joint._free_gpu(dev)
+    return split_te, L_al_mod, tr_r
 
 
 def _run_feature_split_glm_cv(
@@ -945,185 +1071,64 @@ def _run_feature_split_glm_cv(
     target_adata,
     target_rk,
     stored_act,
+    mod_loadings,
     mask_a,
     Y_csc,
     depth,
     samples,
-    fam,
-    lnk,
-    disp,
+    fit_fn,
     min_nuc,
     scope,
     m_union,
     m_glm,
     alpha,
     min_abs_coef,
-    chunk_features,
-    max_iter,
-    tol,
     cv_folds,
     null,
-    null_seed,
     null_max_features,
     seed,
     dev,
 ):
-    """Leak-free K-fold held-out nuclei feature-split GLM evaluation."""
-    from . import joint as tl_joint
-
+    """Held-out nuclei K-fold feature-split GLM evaluation."""
     n_obs, K = stored_act.shape
-    folds = _make_cv_folds(n_obs, cv_folds, samples=samples, seed=seed)
-    contrast = str(gica_spec.get("contrast", "jade"))
-    obj_weights = gica_spec.get("params", {}).get("modality_weights")
+    folds = _joint.stratified_kfold_splits(
+        samples if samples is not None else n_obs, cv_folds, seed=seed
+    )
+    pca_spec = adata.uns.get(use_pca_key, {})
+    pca_params = pca_spec.get("params", {})
 
     is_joint = adatas is not None
     if is_joint:
-        jp = adata.uns[use_pca_key]
+        jp = pca_spec
         mod_names = [str(m) for m in jp["modalities"]]
-        mod_specs = {}
-        for m in mod_names:
-            rk_m = residual_key[m] if isinstance(residual_key, dict) else residual_key
-            mod_specs[m] = tl_joint._resolve_modality_spec(
+        mod_specs = {
+            m: tl_joint._resolve_modality_spec(
                 adatas[m],
-                residual_key=rk_m or "pf_residual",
+                residual_key=residual_key[m] if isinstance(residual_key, dict) else residual_key,
             )
+            for m in mod_names
+        }
+        u_spec = None
     else:
-        u_spec = tl_joint._resolve_modality_spec(
-            target_adata,
-            residual_key=target_rk or "pf_residual",
-        )
+        jp, mod_names, mod_specs = None, None, None
+        u_spec = tl_joint._resolve_modality_spec(target_adata, residual_key=target_rk)
 
-    fold_glms = []
-    fold_null_glms = []
-    fold_r_ab = []
-    fold_r_ab_mod = []
-    fold_train_r = []
-    fold_n_sig = []
-    fold_n_sig_fc = []
-    fold_min_p = []
-    fold_tails = []
-    fold_null_n_sig = []
-    fold_null_n_sig_fc = []
-    fold_null_tails = []
-    fold_n_genome = []
+    tested_union = np.zeros(Y_csc.shape[1], dtype=bool)
+    fold_glms, fold_null_glms = [], []
+    fold_r_ab, fold_r_ab_mod, fold_train_r = [], [], []
+    fold_n_sig, fold_glm_frac = [], []
+    null_seeds = np.random.SeedSequence([int(seed), 1]).spawn(cv_folds)
 
     for f_idx, (tr_idx, te_idx) in enumerate(folds):
-        if is_joint:
-            tr_blocks = {}
-            frozen_map = {}
-            for m in mod_names:
-                ms = mod_specs[m]
-                op_tr, fr_m = tl_joint._fit_centred_operator(
-                    ms["counts"][tr_idx],
-                    ms["depth"][tr_idx],
-                    model=ms["model"],
-                    residual=ms["residual"],
-                    clip=ms["clip"],
-                    depth_bins=ms["depth_bins"],
-                    block_size=ms["block_size"],
-                    dispersion=ms["dispersion"],
-                    device=dev,
-                    return_frozen=True,
-                )
-                tr_blocks[m] = op_tr
-                frozen_map[m] = fr_m
-
-            jp_w = jp.get("w")
-            jp_alpha = jp.get("alpha")
-            if jp_w is not None and len(mod_names) == 2:
-                noise_m, _ = tl_joint._estimate_modality_noise_energies(
-                    tr_blocks,
-                    noise_n_comps=min(60, max(2, tr_idx.size // 4)),
-                    n_noise=48,
-                    seed=int(seed) + f_idx,
-                )
-                w_val = float(jp_w)
-                w_list = [
-                    float(np.sqrt(1.0 - w_val) / np.sqrt(noise_m[mod_names[0]])),
-                    float(np.sqrt(w_val) / np.sqrt(noise_m[mod_names[1]])),
-                ]
-            elif jp_alpha is not None:
-                noise_m, _ = tl_joint._estimate_modality_noise_energies(
-                    tr_blocks,
-                    noise_n_comps=min(60, max(2, tr_idx.size // 4)),
-                    n_noise=48,
-                    seed=int(seed) + f_idx,
-                )
-                a_val = float(jp_alpha)
-                w_list = [float(noise_m[m] ** (-0.5 * a_val)) for m in mod_names]
-            else:
-                w_list = [float(jp["weights"][m]) for m in mod_names]
-
-            op_tr_full = _joint.StackedOperator(
-                [tr_blocks[m] for m in mod_names], w_list, names=mod_names
-            )
-            te_blocks = []
-            for m in mod_names:
-                ms = mod_specs[m]
-                fr_m = frozen_map[m]
-                c_te = ms["counts"][te_idx]
-                if fr_m["model"] == "bernoulli":
-                    c_te = _zero_dead_columns(c_te, np.asarray(fr_m["detection_rate"]) <= 0.0)
-                te_blocks.append(
-                    _make_heldout_operator(c_te, ms["depth"][te_idx], fr_m, device=dev)
-                )
-            op_te_full = _joint.StackedOperator(te_blocks, w_list, names=mod_names)
-            feat_slice = op_tr_full.slices[modality]
-            mod_slices = op_tr_full.slices if obj_weights is not None else None
-        else:
-            op_tr_full, fr_u = tl_joint._fit_centred_operator(
-                u_spec["counts"][tr_idx],
-                u_spec["depth"][tr_idx],
-                model=u_spec["model"],
-                residual=u_spec["residual"],
-                clip=u_spec["clip"],
-                depth_bins=u_spec["depth_bins"],
-                block_size=u_spec["block_size"],
-                dispersion=u_spec["dispersion"],
-                device=dev,
-                return_frozen=True,
-            )
-            c_te = u_spec["counts"][te_idx]
-            if fr_u["model"] == "bernoulli":
-                c_te = _zero_dead_columns(c_te, np.asarray(fr_u["detection_rate"]) <= 0.0)
-            op_te_full = _make_heldout_operator(
-                c_te, u_spec["depth"][te_idx], fr_u, device=dev
-            )
-            feat_slice = slice(0, int(target_adata.n_vars))
-            mod_slices = None
-
-        xp = op_tr_full._xp
-        pca_tr = _pca.randomized_pca(
-            op_tr_full, K, oversample=20, n_power=8, seed=int(seed) + f_idx, xp=xp
+        split_te, L_al_mod, tr_r = _fit_fold_basis(
+            tr_idx=tr_idx, te_idx=te_idx, f_idx=f_idx, is_joint=is_joint, modality=modality,
+            mod_names=mod_names, mod_specs=mod_specs, u_spec=u_spec, jp=jp,
+            pca_params=pca_params, gica_spec=gica_spec, stored_act=stored_act, mask_a=mask_a,
+            samples=samples, seed=seed, dev=dev,
         )
-        P_tr = np.asarray(pca_tr["components"], dtype=np.float64)
-        Z_tr = np.asarray(pca_tr["scores"], dtype=np.float64)
-        ica_tr = feature_ica(
-            Z_tr,
-            P_tr,
-            contrast=contrast,
-            modality_slices=mod_slices,
-            objective_weights=obj_weights if mod_slices is not None else None,
-            use_gpu=(dev == "gpu"),
-        )
-        W_tr = P_tr.T @ np.asarray(ica_tr["score_to_activity"], dtype=np.float64)
-        L_tr = np.asarray(ica_tr["loadings"], dtype=np.float64).T
-        act_tr = np.asarray(ica_tr["activities"], dtype=np.float64)
-
-        cj, signs, tr_r = _align_fold_ics(stored_act[tr_idx], act_tr)
-        W_al = W_tr[:, cj] * signs[None, :]
-        L_al = L_tr[:, cj] * signs[None, :]
-        L_al_mod = L_al[feat_slice]
-
-        split_te = _feature_split.feature_split_activities(
-            op_te_full, W_al, mask_a, feature_slice=feat_slice
-        )
-        del op_tr_full, op_te_full
-        if dev == "gpu":
-            xp_g, _ = _backend("gpu")
-            xp_g.get_default_memory_pool().free_all_blocks()
 
         Y_te = Y_csc[te_idx].tocsc()
+        Y_te.sum_duplicates()
         Y_te.eliminate_zeros()
         det_te = np.diff(Y_te.indptr)
         min_nuc_f = (
@@ -1135,133 +1140,64 @@ def _run_feature_split_glm_cv(
             raise ValueError(
                 f"CV fold {f_idx}: no features pass scaled min_feature_nuclei={min_nuc_f}"
             )
-        fold_n_genome.append(int(tested_f.sum()))
-
-        if scope == "top_union":
-            m_u = min(int(m_union), tested_idx_f.size)
-            L_t = L_al_mod[tested_idx_f]
-            uset: set[int] = set()
-            for k in range(K):
-                lk = L_t[:, k]
-                uset.update(tested_idx_f[np.argsort(-lk)[:m_u]].tolist())
-                uset.update(tested_idx_f[np.argsort(lk)[:m_u]].tolist())
-            f_idx_arr = np.array(sorted(uset), dtype=np.int64)
-        else:
-            f_idx_arr = None
-
+        tested_union |= tested_f
+        f_idx_arr = (
+            _select_top_union(L_al_mod, tested_idx_f, m_union)
+            if scope == "top_union"
+            else None
+        )
         samp_te = samples[te_idx] if samples is not None else None
-        fg = _feature_split.fit_feature_split_glm(
-            Y_te,
-            mask_a,
-            split_te["A"],
-            split_te["B"],
-            depth=depth[te_idx],
-            tested_mask=tested_f,
-            samples=samp_te,
-            family=fam,
-            link=lnk,
-            dispersion=disp,
-            chunk_features=chunk_features,
-            max_iter=max_iter,
-            tol=tol,
-            device=dev,
-            feature_indices=f_idx_arr,
-            n_tested_genome=int(tested_f.sum()),
-            null=False,
+
+        fg = fit_fn(
+            Y_te, mask_a, split_te["A"], split_te["B"],
+            depth=depth[te_idx], tested_mask=tested_f, samples=samp_te,
+            feature_indices=f_idx_arr, n_tested_genome=int(tested_f.sum()), null=False,
         )
         fold_glms.append(fg)
         fold_r_ab.append(np.asarray(split_te["r_ab"], dtype=np.float64))
         fold_r_ab_mod.append(np.asarray(split_te["r_ab_modality"], dtype=np.float64))
         fold_train_r.append(tr_r)
-
-        qf, pf_arr, cf = fg["qvalue"], fg["pvalue"], fg["coef"]
-        sm = np.isfinite(qf) & (qf < float(alpha))
-        fold_n_sig.append(sm.sum(axis=0).astype(np.float64))
-        fold_n_sig_fc.append((sm & (np.abs(cf) >= float(min_abs_coef))).sum(axis=0).astype(float))
-        fold_min_p.append(
-            np.array(
-                [
-                    float(np.nanmin(pf_arr[:, k])) if np.isfinite(pf_arr[:, k]).any() else np.nan
-                    for k in range(K)
-                ],
-                dtype=np.float64,
-            )
-        )
-        fold_tails.append(
+        ns_f, _, _ = _summarize_glm(fg, alpha=alpha, min_abs_coef=min_abs_coef)
+        fold_n_sig.append(ns_f.astype(np.float64))
+        fold_glm_frac.append(
             _tail_glm_metrics(
-                L_al_mod, tested_f, fg, m_glm=m_glm, alpha=float(alpha), min_abs_coef=min_abs_coef
-            )
+                L_al_mod, tested_f, fg, m_glm=m_glm, alpha=alpha, min_abs_coef=min_abs_coef
+            )["glm_frac"]
         )
 
         if null:
-            ng = _feature_split.fit_feature_split_glm(
-                Y_te,
-                mask_a,
-                split_te["A"],
-                split_te["B"],
-                depth=depth[te_idx],
-                tested_mask=tested_f,
-                samples=samp_te,
-                family=fam,
-                link=lnk,
-                dispersion=disp,
-                chunk_features=chunk_features,
-                max_iter=max_iter,
-                tol=tol,
-                device=dev,
-                feature_indices=f_idx_arr,
-                n_tested_genome=int(tested_f.sum()),
-                null=True,
-                null_seed=int(null_seed) + f_idx,
+            ng = fit_fn(
+                Y_te, mask_a, split_te["A"], split_te["B"],
+                depth=depth[te_idx], tested_mask=tested_f, samples=samp_te,
+                feature_indices=f_idx_arr, n_tested_genome=int(tested_f.sum()),
+                null=True, null_seed=int(null_seeds[f_idx].generate_state(1)[0]),
                 null_max_features=null_max_features,
             )
             fold_null_glms.append(ng)
-            qn, cn = ng["qvalue"], ng["coef"]
-            sn = np.isfinite(qn) & (qn < float(alpha))
-            fold_null_n_sig.append(sn.sum(axis=0).astype(np.float64))
-            fold_null_n_sig_fc.append(
-                (sn & (np.abs(cn) >= float(min_abs_coef))).sum(axis=0).astype(np.float64)
-            )
-            fold_null_tails.append(
-                _tail_glm_metrics(
-                    L_al_mod,
-                    tested_f,
-                    ng,
-                    m_glm=m_glm,
-                    alpha=float(alpha),
-                    min_abs_coef=min_abs_coef,
-                )
-            )
 
-    n_genome_mean = int(round(float(np.mean(fold_n_genome))))
-    meta_glm = _meta_combine_fold_glms(fold_glms, K=K, scope=scope, n_genome=n_genome_mean)
-    tail_keys = (
-        "glm_frac_pos",
-        "glm_frac_neg",
-        "glm_frac",
-        "glm_fc_frac_pos",
-        "glm_fc_frac_neg",
-        "med_beta_pos",
-        "med_beta_neg",
+    # Pool across folds using exact union of fold-eligible features as BH denominator
+    n_genome_union = int(tested_union.sum())
+    meta_glm = _meta_combine_fold_glms(
+        fold_glms, K=K, scope=scope, n_genome=n_genome_union, mask_a=mask_a
     )
-    tail_avg = {
-        tk: np.nanmean(np.vstack([ft[tk] for ft in fold_tails]), axis=0) for tk in tail_keys
-    }
-    n_sig_mean = np.mean(np.vstack(fold_n_sig), axis=0)
-    n_sig_fc_mean = np.mean(np.vstack(fold_n_sig_fc), axis=0)
+    n_sig, n_sig_fc, min_p = _summarize_glm(meta_glm, alpha=alpha, min_abs_coef=min_abs_coef)
+    tail_stats = _tail_glm_metrics(
+        mod_loadings, tested_union, meta_glm, m_glm=m_glm, alpha=alpha, min_abs_coef=min_abs_coef
+    )
 
     out = {
         "glm": meta_glm,
+        "tested_mask": tested_union,
         "r_ab": np.nanmean(np.vstack(fold_r_ab), axis=0),
         "r_ab_modality": np.nanmean(np.vstack(fold_r_ab_mod), axis=0),
         "cv_train_r": np.mean(np.vstack(fold_train_r), axis=0),
-        "n_sig": np.rint(n_sig_mean).astype(np.int64),
-        "n_sig_fc": np.rint(n_sig_fc_mean).astype(np.int64),
-        "min_p": np.nanmin(np.vstack(fold_min_p), axis=0),
-        "tail_stats": tail_avg,
+        "n_sig": n_sig,
+        "n_sig_fc": n_sig_fc,
+        "min_p": min_p,
+        "tail_stats": tail_stats,
         "cv_folds_summary": {
             "n_sig": np.vstack(fold_n_sig),
-            "glm_frac": np.vstack([ft["glm_frac"] for ft in fold_tails]),
+            "glm_frac": np.vstack(fold_glm_frac),
             "r_ab": np.vstack(fold_r_ab),
             "r_ab_modality": np.vstack(fold_r_ab_mod),
             "train_r": np.vstack(fold_train_r),
@@ -1269,20 +1205,22 @@ def _run_feature_split_glm_cv(
     }
     if null:
         meta_null = _meta_combine_fold_glms(
-            fold_null_glms, K=K, scope=scope, n_genome=n_genome_mean
+            fold_null_glms, K=K, scope=scope, n_genome=n_genome_union, mask_a=mask_a,
+            force_conservative=(null_max_features is not None),
+        )
+        ns_n, ns_fc_n, _ = _summarize_glm(meta_null, alpha=alpha, min_abs_coef=min_abs_coef)
+        nt = _tail_glm_metrics(
+            mod_loadings, tested_union, meta_null, m_glm=m_glm, alpha=alpha,
+            min_abs_coef=min_abs_coef,
         )
         out["null"] = {
             "features": meta_null["features"],
             "n_features_fitted": int(meta_null["features"].size),
-            "n_sig": np.rint(np.mean(np.vstack(fold_null_n_sig), axis=0)).astype(np.int64),
-            "n_sig_fc": np.rint(np.mean(np.vstack(fold_null_n_sig_fc), axis=0)).astype(np.int64),
-            "glm_frac_pos": np.nanmean(
-                np.vstack([ft["glm_frac_pos"] for ft in fold_null_tails]), axis=0
-            ),
-            "glm_frac_neg": np.nanmean(
-                np.vstack([ft["glm_frac_neg"] for ft in fold_null_tails]), axis=0
-            ),
-            "glm_frac": np.nanmean(np.vstack([ft["glm_frac"] for ft in fold_null_tails]), axis=0),
+            "n_sig": ns_n,
+            "n_sig_fc": ns_fc_n,
+            "glm_frac_pos": nt["glm_frac_pos"],
+            "glm_frac_neg": nt["glm_frac_neg"],
+            "glm_frac": nt["glm_frac"],
         }
     return out
 
@@ -1293,7 +1231,6 @@ def feature_split_glm(
     adatas: dict | None = None,
     modality: str | None = None,
     gica_key: str = "pf_gica",
-    pca_key: str | None = None,
     residual_key: str | dict[str, str] = "pf_residual",
     layer: str | None = None,
     sample_key: str | None = None,
@@ -1315,11 +1252,8 @@ def feature_split_glm(
     m_glm: int = 50,
     alpha: float = 0.05,
     min_abs_coef: float = 0.405,
-    spike_support: float = 100.0,
-    sample_level_share: float = 0.8,
-    cv_folds: int = 0,
+    cv_folds: int = 2,
     null: bool = False,
-    null_seed: int = 0,
     null_max_features: int | None = None,
     seed: int = 0,
     device: str = "auto",
@@ -1328,11 +1262,11 @@ def feature_split_glm(
 ):
     """Feature-Split Joint GLM screen via ``cuglm`` (unimodal or joint).
 
-    Reconstructs each IC's exact linear feature weights ``W`` over the residual
+    Reconstructs each IC's linear feature weights ``W`` over the residual
     operator, partitions the tested modality's features into disjoint 50/50
     halves ``A`` and ``B`` (leaving the partner modality's weights intact in
     joint multi-modal fits), and fits a chunked joint within-sample GLM of each
-    half's features against the activities built strictly from the opposite half:
+    half's features against the activities built from the opposite half:
 
     .. math::
 
@@ -1351,42 +1285,45 @@ def feature_split_glm(
           conservative genome-wide BH (scaled by ``n_tested_genome``) and
           per-tail ``glm_frac`` confirmation over the top ``m_glm`` features.
         - ``"all"``: full-genome feature membership testing every feature with
-          ``n_detected >= min_feature_nuclei`` (per-half BH adjustment).
+          ``n_detected >= min_feature_nuclei`` (pooled genome-wide BH).
     split_mode : ``"auto"``, ``"random"``, or ``"alternating_blocks"``
         ``"auto"`` uses random 50/50 features for NB/RNA and alternating genomic
         blocks (``peak_block_bp``) for Bernoulli/ATAC when coordinates exist.
     family : ``"auto"``, ``"nb"``, or ``"binomial"``
         ``"auto"`` selects NB (``dispersion="glmgampoi"``) for NB nulls and
         ``binomial`` (``link="cloglog"``) for Bernoulli nulls.
-    cv_folds : int, default ``0``
-        - ``0`` (same-cell locked-IC mode): projects the full-cohort ``W`` on
-          the same cells used for PCA/gICA. Suitable for post-selection feature
-          membership on already rank-selected components, but **not** leak-free
-          for rank selection or screening weak noise ICs (in-sample SVD aligns
-          both halves with the same noise cell vector).
-        - ``>= 2`` (leak-free held-out nuclei CV, e.g. ``cv_folds=2``): refits
-          nulls, PCA, and gICA strictly on each training fold, aligns fold ICs
-          to the full-cohort slots on training cells only, projects held-out
-          nuclei through the frozen training ``W``, and fits ``cuglm`` strictly
-          on held-out nuclei. Eliminates SVD post-selection leakage completely
-          while preserving 100% UMI depth and native binarized ATAC support.
+    cv_folds : int, default ``2``
+        - ``>= 2`` (default, held-out nuclei CV): refits nulls, PCA, and gICA
+          strictly on each training fold, projects unseen held-out nuclei
+          through the frozen training ``W``, and fits ``cuglm`` strictly on
+          held-out nuclei. Per-fold two-sided tests are strictly out-of-sample;
+          fold ICs are aligned to the stored full-cohort slots on training rows
+          only for exploratory inverse-variance pooling across folds.
+        - ``0`` (same-cell locked-IC mode): projects full-cohort ``W`` on the
+          same cells used for PCA/gICA. Suitable for fast post-selection
+          feature membership on already rank-selected components, but not
+          leak-free for weak noise ICs.
     null : bool
-        If True, also runs a within-sample shuffled-IC null fit (optionally
-        capped at ``null_max_features`` split evenly across halves).
+        If True, also runs a matched row-wise within-sample shuffled-IC GLM
+        calibration check (optionally capped at ``null_max_features``).
 
     Notes
     -----
-    Stores results in ``adata.uns[gica_key][subkey]`` (where ``subkey`` defaults
-    to ``"feature_split_glm"`` for unimodal fits or
-    ``f"feature_split_glm_{modality}"`` for joint fits). Tabulate with
-    :func:`programfinder.get.feature_split_glm_table` and
+    For default RNA depth (total UMI count across all genes), a tested gene
+    contributes slightly to the cell's depth scaling of the opposite half's
+    residuals. Results are stored in ``adata.uns[gica_key][subkey]`` and
+    tabulated via :func:`programfinder.get.feature_split_glm_table` and
     :func:`programfinder.get.feature_split_glm_features`.
     """
     if scope not in ("top_union", "all"):
         raise ValueError(f"scope must be 'top_union' or 'all', got {scope!r}")
     if int(cv_folds) not in (0,) and int(cv_folds) < 2:
         raise ValueError(f"cv_folds must be 0 (same-cell) or >= 2 (held-out CV), got {cv_folds!r}")
+    if scope == "top_union" and int(m_glm) > int(m_union):
+        raise ValueError(f"m_glm={m_glm} must be <= m_union={m_union} when scope='top_union'")
     cv_folds = int(cv_folds)
+    _screen._import_cuglm()
+
     adata = adata.copy() if copy else adata
     if gica_key not in adata.uns:
         raise KeyError(f"adata.uns[{gica_key!r}] not found; run tl.gica first")
@@ -1394,7 +1331,7 @@ def feature_split_glm(
     started = time.time()
     dev = resolve_device(device)
     gica_spec = adata.uns[gica_key]
-    use_pca_key = pca_key if pca_key is not None else gica_spec["params"]["use_key"]
+    use_pca_key = gica_spec["params"]["use_key"]
     comp_key = f"{use_pca_key}_components"
     if comp_key not in adata.varm:
         raise KeyError(f"PCA components {comp_key!r} not found in adata.varm")
@@ -1403,22 +1340,21 @@ def feature_split_glm(
     loadings_all = np.asarray(adata.varm[f"{gica_key}_loadings"], dtype=np.float64)
     K = stored_act.shape[1]
     V_r = np.asarray(adata.varm[comp_key][:, :K], dtype=np.float64)
-    s2a = np.asarray(gica_spec["score_to_activity"], dtype=np.float64)
-    W = V_r @ s2a
+    W = V_r @ np.asarray(gica_spec["score_to_activity"], dtype=np.float64)
 
     # Build centred operator (unimodal or stacked joint multi-modal)
     if adatas is None:
         if modality is not None:
             raise ValueError("pass adatas={...} when specifying modality")
-        rk = residual_key if isinstance(residual_key, str) else next(iter(residual_key.values()))
-        raw_op = residual_operator(adata, key=rk, device=dev)
+        if not isinstance(residual_key, str):
+            raise ValueError("residual_key must be a string for unimodal fits")
+        raw_op = residual_operator(adata, key=residual_key, device=dev)
         mean_col = f"{use_pca_key}_mean"
         mean_vec = (
             np.asarray(adata.var[mean_col], dtype=np.float32) if mean_col in adata.var else None
         )
         op = _pca.CentredOperator(raw_op, mean=mean_vec)
-        target_adata = adata
-        target_rk = rk
+        target_adata, target_rk = adata, residual_key
         feature_slice = slice(0, int(adata.n_vars))
         mod_loadings = loadings_all
     else:
@@ -1435,14 +1371,22 @@ def feature_split_glm(
         jp = adata.uns[use_pca_key]
         mod_names = [str(m) for m in jp["modalities"]]
         ref_obs = np.asarray(adata.obs_names, dtype=str)
-        blocks = []
-        block_weights = []
+        has_fnames = "feature_name" in adata.var
+        blocks, block_weights = [], []
         for m in mod_names:
             if m not in adatas:
                 raise KeyError(f"modality {m!r} missing from adatas")
             ad_m = adatas[m]
             if not np.array_equal(np.asarray(ad_m.obs_names, dtype=str), ref_obs):
                 raise ValueError(f"modality {m!r} obs_names do not match joint adata")
+            lo, hi = jp["feature_offsets"][m]
+            if has_fnames:
+                expected = np.asarray(adata.var["feature_name"].iloc[int(lo):int(hi)], dtype=str)
+                got = np.asarray(ad_m.var_names, dtype=str)
+                if not np.array_equal(got, expected):
+                    raise ValueError(
+                        f"modality {m!r} var_names do not match joint adata feature order"
+                    )
             rk_m = residual_key[m] if isinstance(residual_key, dict) else residual_key
             blocks.append(_pca.CentredOperator(residual_operator(ad_m, key=rk_m, device=dev)))
             block_weights.append(float(jp["weights"][m]))
@@ -1453,47 +1397,45 @@ def feature_split_glm(
         feature_slice = slice(int(lo), int(hi))
         mod_loadings = loadings_all[feature_slice]
 
-    res_spec = target_adata.uns.get(target_rk) if target_rk is not None else None
-    model = res_spec.get("model", "nb") if res_spec is not None else "nb"
-
+    res_spec = target_adata.uns[target_rk]
+    model = str(res_spec["model"])
     mask_a, used_split_mode = _resolve_split_mask(
-        target_adata,
-        model=model,
-        split_mode=split_mode,
-        half_a=half_a,
-        peak_block_bp=peak_block_bp,
-        chrom_key=chrom_key,
-        pos_key=pos_key,
-        seed=seed,
+        target_adata, model=model, split_mode=split_mode, half_a=half_a,
+        peak_block_bp=peak_block_bp, chrom_key=chrom_key, pos_key=pos_key, seed=seed,
     )
 
-    split_act = _feature_split.feature_split_activities(
-        op,
-        W,
-        mask_a,
-        feature_slice=feature_slice,
-        stored_activities=stored_act,
-    )
+    if cv_folds >= 2:
+        xp, _ = _backend(dev)
+        Af = np.asarray(
+            to_host(op.matmat(np.ascontiguousarray(W, dtype=np.float32)), xp), np.float64
+        )
+        rebuilt_r = np.abs(_feature_split.col_corr(Af, stored_act))
+        split_act = None
+    else:
+        split_act = _feature_split.feature_split_activities(
+            op, W, mask_a, feature_slice=feature_slice, stored_activities=stored_act,
+        )
+        Af = split_act["full"]
+        rebuilt_r = split_act["rebuilt_r"]
     del op
-    if dev == "gpu":
-        xp, _ = _backend("gpu")
-        xp.get_default_memory_pool().free_all_blocks()
+    tl_joint._free_gpu(dev)
 
     # Resolve GLM inputs (counts, detection filter, depth, samples, family)
-    use_layer = (
-        layer if layer is not None else (res_spec.get("layer") if res_spec is not None else None)
-    )
-    Y = _counts(target_adata, use_layer)
-    Y_csc = sparse.csc_matrix(Y, dtype=np.float32)
+    use_layer = layer if layer is not None else res_spec.get("layer")
+    Y_csc = sparse.csc_matrix(_counts(target_adata, use_layer), dtype=np.float32)
+    Y_csc.sum_duplicates()
     Y_csc.eliminate_zeros()
     detected = np.diff(Y_csc.indptr)
 
     fam = ("binomial" if model == "bernoulli" else "nb") if family == "auto" else family
     lnk = ("cloglog" if fam == "binomial" else None) if link is None else link
-    if dispersion == "auto":
-        disp = "glmgampoi" if fam == "nb" else None
+    is_auto_disp = isinstance(dispersion, str) and dispersion == "auto"
+    if fam != "nb":
+        disp = None
+    elif is_auto_disp:
+        disp = "glmgampoi"
     else:
-        disp = dispersion if fam == "nb" else None
+        disp = dispersion
 
     min_nuc = (100 if fam == "nb" else 0) if min_feature_nuclei is None else int(min_feature_nuclei)
     tested_mask = detected >= min_nuc
@@ -1504,13 +1446,13 @@ def feature_split_glm(
             f"no features pass min_feature_nuclei={min_nuc} (max detected={max_det})"
         )
 
-    spec_depth_key = res_spec.get("depth_key") if res_spec is not None else None
+    spec_depth_key = res_spec.get("depth_key")
     if depth_key is not None:
         depth_src = target_adata.obs if depth_key in target_adata.obs else adata.obs
         depth = np.asarray(depth_src[depth_key], dtype=np.float64)
     elif spec_depth_key is not None and spec_depth_key in target_adata.obs:
         depth = np.asarray(target_adata.obs[spec_depth_key], dtype=np.float64)
-    elif target_rk is not None and f"{target_rk}_depth" in target_adata.obs:
+    elif f"{target_rk}_depth" in target_adata.obs:
         depth = np.asarray(target_adata.obs[f"{target_rk}_depth"], dtype=np.float64)
     else:
         depth = np.maximum(np.asarray(Y_csc.sum(axis=1)).ravel().astype(np.float64), 1.0)
@@ -1524,128 +1466,66 @@ def feature_split_glm(
         else:
             raise KeyError(f"sample_key {sample_key!r} not found in adata.obs")
 
-    # Per-IC cohort-level descriptors (effective support, spike, sample share)
-    Af = split_act["full"]
-    Ac = Af - Af.mean(axis=0, keepdims=True)
-    m2 = np.maximum((Ac ** 2).mean(axis=0), 1e-24)
-    m4 = np.maximum((Ac ** 4).mean(axis=0), 1e-24)
-    eff_support = Af.shape[0] / (m4 / (m2 ** 2))
-    spike = eff_support < float(spike_support)
-
+    eff_support = _stability.effective_support(Af)
     bshare = (
         _feature_split.between_sample_share(Af, samples)
         if samples is not None
         else np.full(K, np.nan, dtype=np.float64)
     )
-    is_sample_level = (
-        (bshare >= float(sample_level_share))
-        if samples is not None
-        else np.zeros(K, dtype=bool)
+
+    fit_fn = partial(
+        _feature_split.fit_feature_split_glm,
+        family=fam,
+        link=lnk,
+        dispersion=disp,
+        chunk_features=chunk_features,
+        max_iter=max_iter,
+        tol=tol,
+        device=dev,
     )
 
     if cv_folds >= 2:
         cv_out = _run_feature_split_glm_cv(
-            adata=adata,
-            adatas=adatas,
-            modality=modality,
-            gica_spec=gica_spec,
-            use_pca_key=use_pca_key,
-            residual_key=residual_key,
-            target_adata=target_adata,
-            target_rk=target_rk,
-            stored_act=stored_act,
-            mask_a=mask_a,
-            Y_csc=Y_csc,
-            depth=depth,
-            samples=samples,
-            fam=fam,
-            lnk=lnk,
-            disp=disp,
-            min_nuc=min_nuc,
-            scope=scope,
-            m_union=m_union,
-            m_glm=m_glm,
-            alpha=float(alpha),
-            min_abs_coef=float(min_abs_coef),
-            chunk_features=chunk_features,
-            max_iter=max_iter,
-            tol=tol,
-            cv_folds=cv_folds,
-            null=null,
-            null_seed=null_seed,
-            null_max_features=null_max_features,
-            seed=seed,
-            dev=dev,
+            adata=adata, adatas=adatas, modality=modality, gica_spec=gica_spec,
+            use_pca_key=use_pca_key, residual_key=residual_key, target_adata=target_adata,
+            target_rk=target_rk, stored_act=stored_act, mod_loadings=mod_loadings,
+            mask_a=mask_a, Y_csc=Y_csc, depth=depth, samples=samples, fit_fn=fit_fn,
+            min_nuc=min_nuc, scope=scope, m_union=m_union, m_glm=m_glm,
+            alpha=float(alpha), min_abs_coef=float(min_abs_coef), cv_folds=cv_folds,
+            null=null, null_max_features=null_max_features, seed=seed, dev=dev,
         )
         real_glm = cv_out["glm"]
-        r_ab_out = cv_out["r_ab"]
-        r_ab_mod_out = cv_out["r_ab_modality"]
-        n_sig = cv_out["n_sig"]
-        n_sig_fc = cv_out["n_sig_fc"]
-        min_p = cv_out["min_p"]
+        tested_out = cv_out["tested_mask"]
+        r_ab_out, r_ab_mod_out = cv_out["r_ab"], cv_out["r_ab_modality"]
+        n_sig, n_sig_fc, min_p = cv_out["n_sig"], cv_out["n_sig_fc"], cv_out["min_p"]
         tail_stats = cv_out["tail_stats"]
     else:
-        # Feature subset for scope="top_union" vs full genome for scope="all"
-        if scope == "top_union":
-            m_u = min(int(m_union), tested_idx.size)
-            L_t = mod_loadings[tested_idx]
-            union_set: set[int] = set()
-            for k in range(K):
-                lk = L_t[:, k]
-                union_set.update(tested_idx[np.argsort(-lk)[:m_u]].tolist())
-                union_set.update(tested_idx[np.argsort(lk)[:m_u]].tolist())
-            feat_indices = np.array(sorted(union_set), dtype=np.int64)
-        else:
-            feat_indices = None
-
-        real_glm = _feature_split.fit_feature_split_glm(
-            Y_csc,
-            mask_a,
-            split_act["A"],
-            split_act["B"],
-            depth=depth,
-            tested_mask=tested_mask,
-            samples=samples,
-            family=fam,
-            link=lnk,
-            dispersion=disp,
-            chunk_features=chunk_features,
-            max_iter=max_iter,
-            tol=tol,
-            device=dev,
-            feature_indices=feat_indices,
-            n_tested_genome=int(tested_mask.sum()),
-            null=False,
+        feat_indices = (
+            _select_top_union(mod_loadings, tested_idx, m_union) if scope == "top_union" else None
         )
-        r_ab_out = split_act["r_ab"]
-        r_ab_mod_out = split_act["r_ab_modality"]
-
-        q_real = real_glm["qvalue"]
-        p_real = real_glm["pvalue"]
-        c_real = real_glm["coef"]
-        sig_mask = np.isfinite(q_real) & (q_real < float(alpha))
-        sig_fc_mask = sig_mask & (np.abs(c_real) >= float(min_abs_coef))
-        n_sig = sig_mask.sum(axis=0).astype(np.int64)
-        n_sig_fc = sig_fc_mask.sum(axis=0).astype(np.int64)
-        min_p = np.array(
-            [
-                float(np.nanmin(p_real[:, k])) if np.isfinite(p_real[:, k]).any() else np.nan
-                for k in range(K)
-            ],
-            dtype=np.float64,
+        real_glm = fit_fn(
+            Y_csc, mask_a, split_act["A"], split_act["B"],
+            depth=depth, tested_mask=tested_mask, samples=samples,
+            feature_indices=feat_indices, n_tested_genome=int(tested_mask.sum()), null=False,
+        )
+        tested_out = tested_mask
+        r_ab_out, r_ab_mod_out = split_act["r_ab"], split_act["r_ab_modality"]
+        n_sig, n_sig_fc, min_p = _summarize_glm(
+            real_glm, alpha=float(alpha), min_abs_coef=float(min_abs_coef)
         )
         tail_stats = _tail_glm_metrics(
-            mod_loadings,
-            tested_mask,
-            real_glm,
-            m_glm=m_glm,
-            alpha=float(alpha),
-            min_abs_coef=float(min_abs_coef),
+            mod_loadings, tested_mask, real_glm, m_glm=m_glm,
+            alpha=float(alpha), min_abs_coef=float(min_abs_coef),
         )
 
+    if disp is None or isinstance(disp, str):
+        disp_param = disp
+    elif isinstance(disp, numbers.Real) and not isinstance(disp, (bool, np.bool_)):
+        disp_param = float(disp)
+    else:
+        disp_param = "array"
+
     result = {
-        "scope": scope,
-        "modality": modality,
         "feature_names": np.asarray(target_adata.var_names[real_glm["features"]], dtype=str),
         "features": real_glm["features"],
         "coef": real_glm["coef"],
@@ -1655,16 +1535,14 @@ def feature_split_glm(
         "status": real_glm["status"],
         "built_half": real_glm["built_half"],
         "half_a": mask_a,
-        "tested_mask": tested_mask,
+        "tested_mask": tested_out,
         "n_tested_genome": int(real_glm["n_tested_genome"]),
         "n_features_fitted": int(real_glm["features"].size),
         "effective_support": eff_support,
-        "spike": spike,
-        "rebuilt_r": split_act["rebuilt_r"],
+        "rebuilt_r": rebuilt_r,
         "r_ab": r_ab_out,
         "r_ab_modality": r_ab_mod_out,
         "between_sample_share": bshare,
-        "sample_level": is_sample_level,
         "n_sig": n_sig,
         "n_sig_fc": n_sig_fc,
         "min_p": min_p,
@@ -1677,7 +1555,7 @@ def feature_split_glm(
             "split_mode": used_split_mode,
             "family": fam,
             "link": lnk,
-            "dispersion": disp if isinstance(disp, str) or disp is None else "array",
+            "dispersion": disp_param,
             "min_feature_nuclei": int(min_nuc),
             "chunk_features": int(chunk_features),
             "max_iter": int(max_iter),
@@ -1685,8 +1563,6 @@ def feature_split_glm(
             "m_glm": int(m_glm),
             "alpha": float(alpha),
             "min_abs_coef": float(min_abs_coef),
-            "spike_support": float(spike_support),
-            "sample_level_share": float(sample_level_share),
             "sample_key": sample_key,
             "cv_folds": int(cv_folds),
             "null": bool(null),
@@ -1700,46 +1576,26 @@ def feature_split_glm(
         result["cv_folds_summary"] = cv_out["cv_folds_summary"]
         if "null" in cv_out:
             result["null"] = cv_out["null"]
-
-    if null and cv_folds == 0:
-        null_glm = _feature_split.fit_feature_split_glm(
-            Y_csc,
-            mask_a,
-            split_act["A"],
-            split_act["B"],
-            depth=depth,
-            tested_mask=tested_mask,
-            samples=samples,
-            family=fam,
-            link=lnk,
-            dispersion=disp,
-            chunk_features=chunk_features,
-            max_iter=max_iter,
-            tol=tol,
-            device=dev,
-            feature_indices=feat_indices,
-            n_tested_genome=int(tested_mask.sum()),
-            null=True,
-            null_seed=null_seed,
-            null_max_features=null_max_features,
+    elif null:
+        null_seed_0 = int(np.random.SeedSequence([int(seed), 1]).generate_state(1)[0])
+        null_glm = fit_fn(
+            Y_csc, mask_a, split_act["A"], split_act["B"],
+            depth=depth, tested_mask=tested_mask, samples=samples,
+            feature_indices=feat_indices, n_tested_genome=int(tested_mask.sum()),
+            null=True, null_seed=null_seed_0, null_max_features=null_max_features,
         )
-        qn = null_glm["qvalue"]
-        cn = null_glm["coef"]
-        sig_n = np.isfinite(qn) & (qn < float(alpha))
-        sig_n_fc = sig_n & (np.abs(cn) >= float(min_abs_coef))
+        ns_n, ns_fc_n, _ = _summarize_glm(
+            null_glm, alpha=float(alpha), min_abs_coef=float(min_abs_coef)
+        )
         null_tail = _tail_glm_metrics(
-            mod_loadings,
-            tested_mask,
-            null_glm,
-            m_glm=m_glm,
-            alpha=float(alpha),
-            min_abs_coef=float(min_abs_coef),
+            mod_loadings, tested_mask, null_glm, m_glm=m_glm,
+            alpha=float(alpha), min_abs_coef=float(min_abs_coef),
         )
         result["null"] = {
             "features": null_glm["features"],
             "n_features_fitted": int(null_glm["features"].size),
-            "n_sig": sig_n.sum(axis=0).astype(np.int64),
-            "n_sig_fc": sig_n_fc.sum(axis=0).astype(np.int64),
+            "n_sig": ns_n,
+            "n_sig_fc": ns_fc_n,
             "glm_frac_pos": null_tail["glm_frac_pos"],
             "glm_frac_neg": null_tail["glm_frac_neg"],
             "glm_frac": null_tail["glm_frac"],
