@@ -1,0 +1,22 @@
+# Read the Docs: build the Sphinx docs with uv (no GPU needed). The docs group
+# alone is installed: ProgramFinder depends on cuglm through a local path, and
+# conf.py imports programfinder from src with GPU/optional packages mocked.
+version: 2
+submodules:
+  include: all
+build:
+  os: ubuntu-24.04
+  tools:
+    python: "3.13"
+  jobs:
+    pre_create_environment:
+      - asdf plugin add uv
+      - asdf install uv latest
+      - asdf global uv latest
+    create_environment:
+      - uv venv "${READTHEDOCS_VIRTUALENV_PATH}"
+    install:
+      - UV_PROJECT_ENVIRONMENT="${READTHEDOCS_VIRTUALENV_PATH}" uv sync --no-default-groups --only-group docs
+sphinx:
+  configuration: docs/conf.py
+  fail_on_warning: true

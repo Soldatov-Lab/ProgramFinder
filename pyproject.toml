@@ -24,6 +24,20 @@ picard = ["python-picard"]
 plot = ["matplotlib>=3.5"]
 test = ["pytest>=7"]
 
+[dependency-groups]
+docs = [
+    "anndata>=0.10",
+    "matplotlib>=3.5",
+    "myst-nb>=1.2",
+    "numpy>=2",
+    "pandas>=2",
+    "scipy>=1.13",
+    "scverse-doc[theme]>=0.5.1 ; python_full_version >= '3.12'",
+    "sphinx>=8.2",
+    "sphinx-copybutton>=0.5.2",
+    "sphinx-design>=0.8",
+]
+
 [tool.hatch.metadata]
 allow-direct-references = true
 
