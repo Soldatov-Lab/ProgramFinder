@@ -179,7 +179,7 @@ def test_residual_clip_is_recorded_and_rebuilt(tmp_path):
     np.testing.assert_allclose(adata.var["pf_pca_mean"], expected.mean(0), rtol=1e-4, atol=1e-5)
     provenance = adata.uns["pf_pca"]["provenance"]
     assert provenance["block_probe_worst_relative_error"] < 1e-4
-    # sketch inexactness at n_power=7, the same with and without the clip (~0.008)
+    # sketch inexactness stays tiny under default Block Krylov with or without clip
     assert provenance["score_invariant_frobenius_relative_error"] < 0.02
 
 

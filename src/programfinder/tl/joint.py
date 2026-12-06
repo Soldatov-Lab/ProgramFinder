@@ -442,15 +442,23 @@ def joint_pca(
 
     Stacks centred residual operators (e.g. clipped NB RNA and Bernoulli ATAC)
     as ``[w_1 * X_1, w_2 * X_2, ...]`` via :class:`programfinder.StackedOperator`
-    and decomposes the stack with :func:`programfinder.randomized_pca`.
-    Returns a lightweight joint :class:`anndata.AnnData` (no dense ``.X``)
-    whose ``obsm[f"X_{key_added}"]``, ``varm[f"{key_added}_components"]``,
+    and decomposes the stack with :func:`programfinder.randomized_pca` using
+    Randomized Block Krylov (``method="krylov"``, default) or subspace power
+    iteration (``method="power"``). Records per-PC Ritz residuals
+    (``ritz_residual_per_pc``, ``ritz_residual_max``, and
+    ``ritz_residual_tail_median`` over the trailing quarter of returned PCs) in
+    ``uns[key_added]["provenance"]`` and emits a ``UserWarning`` when
+    ``ritz_residual_max > ritz_warn_tol`` (set ``ritz_warn_tol=None`` to
+    disable). Returns a lightweight joint :class:`anndata.AnnData` (no dense
+    ``.X``) whose ``obsm[f"X_{key_added}"]``, ``varm[f"{key_added}_components"]``,
     ``var["modality"]``, and ``uns[key_added]`` plug directly into
     :func:`programfinder.tl.gica` (including ``modality_weights="balanced"``).
     """
     names, n_obs = _validate_aligned_adatas(adatas)
     if not _is_int(n_comps) or int(n_comps) < 1:
         raise ValueError(f"n_comps must be an integer >= 1, got {n_comps!r}")
+    _pca.validate_method(method)
+    _pca.validate_ritz_warn_tol(ritz_warn_tol)
     n_comps = int(n_comps)
     started = time.time()
     dev = resolve_device(device)
@@ -518,6 +526,7 @@ def joint_pca(
         )
         provenance["independent_sketch_agreement"] = {
             "check_seed": int(check_seed),
+            "method": other["method"],
             **_pca.subspace_agreement(fit["scores"], other["scores"]),
         }
         del other
@@ -572,7 +581,7 @@ def joint_pca(
         "modality_variance_nu": modality_var_nu,
         "provenance": provenance,
         "params": {
-            "n_comps": n_comps,
+            "n_comps": int(scores.shape[1]),
             "weight_mode": (
                 "weights" if weights is not None else (
                     "w" if w is not None else ("alpha" if alpha is not None else "default")
@@ -689,9 +698,11 @@ def mcv_weight_sweep(
     ``Delta R^2_m(w)`` relative to each modality's unimodal endpoint (``w=0``
     for RNA, ``w=1`` for ATAC) and selects ``recommended_w`` as the Pareto
     Utopia knee minimizing Euclidean distance to ``(100%, 100%)``.
+    Uses ``pca_method`` (``"krylov"`` default or ``"power"``) for each PCA fit.
     """
     if mode not in MCV_MODES:
         raise ValueError(f"mode must be one of {MCV_MODES}, got {mode!r}")
+    _pca.validate_method(pca_method, name="pca_method")
     _, n_obs = _validate_aligned_adatas({"rna": rna, "atac": atac})
 
     w_grid = sorted({float(v) for v in weights})
@@ -764,11 +775,16 @@ def mcv_weight_sweep(
 
     # 1. Fit unimodal endpoints first (indexed numerically by grid position to avoid key collisions)
     bases: dict[int | str, np.ndarray] = {}
+    weight_pca_methods: list[str] = [""] * len(w_grid)
     for idx_end, op_end in ((0, rna_tr_op), (len(w_grid) - 1, atac_tr_op)):
         p = _pca.randomized_pca(
             op_end, n_comps, oversample=oversample, n_power=n_power,
             seed=pca_seed, xp=xp, method=pca_method,
         )
+        _pca.require_rank(
+            p["scores"].shape[1], n_comps, f"mcv_weight_sweep weight={w_grid[idx_end]}"
+        )
+        weight_pca_methods[idx_end] = p["method"]
         sv = np.asarray(p["singular_values"], dtype=np.float64)
         Q = np.asarray(p["scores"], dtype=np.float64) / np.maximum(sv[None, :], 1e-12)
         bases[idx_end] = np.ascontiguousarray(Q, dtype=np.float32)
@@ -802,6 +818,8 @@ def mcv_weight_sweep(
             stacked, n_comps, oversample=oversample, n_power=n_power,
             seed=pca_seed, xp=xp, method=pca_method,
         )
+        _pca.require_rank(p["scores"].shape[1], n_comps, f"mcv_weight_sweep weight={w_val}")
+        weight_pca_methods[idx] = p["method"]
         sv = np.asarray(p["singular_values"], dtype=np.float64)
         Q = np.asarray(p["scores"], dtype=np.float64) / np.maximum(sv[None, :], 1e-12)
         bases[idx] = np.ascontiguousarray(Q, dtype=np.float32)
@@ -1017,7 +1035,11 @@ def mcv_weight_sweep(
             "noise_n_comps": int(nc_avoid),
             "oversample": int(oversample),
             "n_power": int(n_power),
-            "pca_method": pca_method,
+            "pca_method": (
+                weight_pca_methods[0] if len(set(weight_pca_methods)) == 1 else "mixed"
+            ),
+            "pca_method_requested": pca_method,
+            "pca_methods_by_weight": weight_pca_methods,
             "seed": int(seed),
             "pca_seed": int(pca_seed),
             "device": dev,
@@ -1091,6 +1113,7 @@ def _run_rank_scan(
         raise ValueError(
             f"selection_scope={selection_scope!r} must be included in scopes={scopes_t!r}"
         )
+    _pca.validate_method(pca_method, name="pca_method")
 
     dev = resolve_device(device)
     xp, _ = _backend(dev)
@@ -1117,6 +1140,7 @@ def _run_rank_scan(
     count_rows = []
     spectra_rows = []
     fold_singular_values = []
+    fold_pca_methods = []
 
     for fold, (train, test) in enumerate(splits):
         tr_ops = []
@@ -1144,6 +1168,8 @@ def _run_rank_scan(
             seed=pca_seed, xp=xp, method=pca_method,
         )
         V = np.asarray(pca["components"], dtype=np.float64).T
+        _pca.require_rank(V.shape[1], max_rank, f"rank_scan fold {fold}")
+        fold_pca_methods.append(pca["method"])
         fold_singular_values.append(np.asarray(pca["singular_values"], dtype=np.float64))
         del tr_ops, pca_op, pca
         _free_gpu(dev)
@@ -1248,7 +1274,11 @@ def _run_rank_scan(
             "plateau_gain": float(plateau_gain),
             "oversample": int(oversample),
             "n_power": int(n_power),
-            "pca_method": pca_method,
+            "pca_method": (
+                fold_pca_methods[0] if len(set(fold_pca_methods)) == 1 else "mixed"
+            ),
+            "pca_method_requested": pca_method,
+            "pca_methods_by_fold": fold_pca_methods,
             "seed": int(seed),
             "pca_seed": int(pca_seed),
             "device": dev,
@@ -1304,9 +1334,11 @@ def joint_rank_scan(
 ) -> dict:
     """Select joint PCA rank via held-out feature-half prefix CCA vs. permutation null.
 
-    Note: when ``noise_energy`` is omitted, fixed modality weights are estimated
-    once on the full cohort before fold cross-validation.
+    Uses ``pca_method`` (``"krylov"`` default or ``"power"``) for noise-energy
+    and per-fold PCA fits. When ``noise_energy`` is omitted, fixed modality
+    weights are estimated once on the full cohort before fold cross-validation.
     """
+    _pca.validate_method(pca_method, name="pca_method")
     _, n_obs = _validate_aligned_adatas({"rna": rna, "atac": atac})
     started = time.time()
     dev = resolve_device(device)
@@ -1425,6 +1457,7 @@ def rank_scan(
 ) -> dict:
     """Select unimodal PCA rank via held-out feature-half prefix CCA vs. permutation null.
 
+    Uses ``pca_method`` (``"krylov"`` default or ``"power"``) for per-fold PCA fits.
     Stores the result dictionary in ``adata.uns[key_added]`` and returns it.
     """
     if split_mode not in ("auto", "random", "alternating_blocks"):

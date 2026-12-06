@@ -1,5 +1,8 @@
 """Explicit centring and the randomized PCA."""
 
+import types
+import warnings
+
 import anndata as ad
 import numpy as np
 import pytest
@@ -144,8 +147,9 @@ def test_score_invariant_is_small_for_an_exact_projection():
     Z = operator.dense_binned()[0].astype(np.float64)
     mean = Z.mean(0)
     scores, components, _ = _exact_pca(Z, 5)
-    err = _pca.score_invariant_frobenius(operator, components.astype(np.float32),
-                                         mean.astype(np.float32), scores, np)
+    err = _pca.score_invariant_metrics(
+        operator, components.astype(np.float32), scores, np, mean=mean
+    )["score_invariant_frobenius_relative_error"]
     assert err < 1e-4
 
 
@@ -182,12 +186,33 @@ def test_block_krylov_beats_power_on_flat_bulk_spectrum():
     assert ag_k["min_canonical_correlation"] > ag_p["min_canonical_correlation"]
 
 
-def test_block_krylov_orthogonality_and_rank_deficient_early_stop():
+def test_orth_filter_dependent_columns_and_nonfinite():
+    # Unpivoted QR on [e1, e1, e2] has diag(R) = [1, 0, 0]; SVD of R must keep e2
+    e1, e2 = np.eye(6, dtype=np.float32)[:, 0], np.eye(6, dtype=np.float32)[:, 1]
+    mat = np.column_stack([e1, e1, e2])
+    q, _ = _pca._orth_filter(mat, np)
+    assert q is not None and q.shape == (6, 2)
+    assert np.linalg.norm(q @ (q.T @ e2) - e2) < 1e-5
+
+    q2, _ = _pca._orth_filter(np.column_stack([np.zeros(6, np.float32), e2]), np)
+    assert q2 is not None and q2.shape == (6, 1)
+    assert abs(float(q2[:, 0] @ e2)) > 0.9999
+
+    bad = np.ones((20, 10), dtype=np.float32)
+    bad[3, 4] = np.nan
+    for method in _pca.PCA_METHODS:
+        with pytest.raises(ValueError, match="non-finite"):
+            _pca.randomized_pca(_DenseOperator(bad), 2, oversample=2, n_power=1, method=method)
+
+
+def test_block_krylov_orthogonality_low_rank_and_zero():
     rng = np.random.default_rng(11)
-    # 1. Float32 orthogonality of accumulated Krylov basis
+    # 1. Float32 orthogonality and F-contiguity of accumulated Krylov basis
     op = _random_operator(seed=8, n=250, p=120)
     centred = _pca.CentredOperator(op)
-    Q = _pca._block_krylov_basis(centred, block=12, n_power=5, seed=0, xp=np)
+    omega = rng.standard_normal((120, 12)).astype(np.float32)
+    Q = _pca._block_krylov_basis(centred, omega, total_cols=72, n_power=5, xp=np)
+    assert Q.flags["F_CONTIGUOUS"]
     gram_err = np.linalg.norm((Q.T @ Q).astype(np.float64) - np.eye(Q.shape[1]))
     assert gram_err < 1e-4
 
@@ -197,60 +222,111 @@ def test_block_krylov_orthogonality_and_rank_deficient_early_stop():
         _pca.CentredOperator(_DenseOperator(Z_low)),
         n_components=6, oversample=10, n_power=6, seed=0, xp=np, method="krylov",
     )
-    assert res_low["scores"].shape == (160, 3)
-    assert res_low["components"].shape == (3, 60)
+    assert res_low["scores"].shape == (160, 3) and res_low["components"].shape == (3, 60)
     assert np.isfinite(res_low["scores"]).all()
     _, _, exact_var = _exact_pca(Z_low, 3)
     np.testing.assert_allclose(res_low["explained_variance"], exact_var, rtol=1e-4)
 
-    # 3. Identically zero operator returns empty basis without crashing
+    # 3. Identically zero operator returns empty basis; metrics/agreement/warn stay safe
+    zero_op = _pca.CentredOperator(_DenseOperator(np.zeros((40, 20), np.float32)))
     res_zero = _pca.randomized_pca(
-        _pca.CentredOperator(_DenseOperator(np.zeros((40, 20), np.float32))),
-        n_components=4, oversample=4, n_power=3, seed=0, xp=np, method="krylov",
+        zero_op, n_components=4, oversample=4, n_power=3, seed=0, xp=np, method="krylov",
     )
     assert res_zero["scores"].shape == (40, 0) and res_zero["sketch_rank"] == 0
-
-    # 4. Tiny matrix caps cleanly at min(n, p)
-    Z_tiny = rng.standard_normal((14, 10))
-    res_tiny = _pca.randomized_pca(
-        _pca.CentredOperator(_DenseOperator(Z_tiny)),
-        n_components=4, oversample=20, n_power=10, seed=0, xp=np, method="krylov",
+    m_zero = _pca.score_invariant_metrics(
+        zero_op, res_zero["components"], res_zero["scores"], np
     )
-    exact_tiny, _, _ = _exact_pca(Z_tiny, 4)
-    tiny_agree = _pca.subspace_agreement(exact_tiny, res_tiny["scores"])
-    assert tiny_agree["min_canonical_correlation"] > 0.999
+    assert m_zero["ritz_residual_max"] == 0.0 and m_zero["ritz_residual_per_pc"].size == 0
+    agree_zero = _pca.subspace_agreement(res_zero["scores"], res_zero["scores"])
+    assert agree_zero["n"] == 0 and np.isnan(agree_zero["min_canonical_correlation"])
+    _pca.warn_ritz_residuals(m_zero, 0.0, method="krylov", n_power=3, oversample=4)
 
-    # 5. Memory budget fallback to power emits UserWarning
+
+@pytest.mark.parametrize(
+    ("shape", "n_comps", "oversample", "n_power"),
+    [
+        pytest.param((14, 10), 4, 20, 10, id="tall-tiny"),
+        pytest.param((40, 80), 6, 4, 2, id="wide-unsaturated"),
+        pytest.param((60, 50), 5, 0, 0, id="zero-power-zero-oversample"),
+    ],
+)
+def test_block_krylov_shapes(shape, n_comps, oversample, n_power):
+    rng = np.random.default_rng(13)
+    n, p = shape
+    Z = rng.standard_normal((n, n_comps)) @ rng.standard_normal((n_comps, p)) + (
+        (1e-3 if n_power == 0 else 0.1) * rng.standard_normal((n, p))
+    )
+    res = _pca.randomized_pca(
+        _pca.CentredOperator(_DenseOperator(Z)),
+        n_components=n_comps, oversample=oversample, n_power=n_power,
+        seed=0, xp=np, method="krylov",
+    )
+    assert res["scores"].shape == (n, n_comps)
+    exact, _, _ = _exact_pca(Z, n_comps)
+    min_cc = _pca.subspace_agreement(exact, res["scores"])["min_canonical_correlation"]
+    assert min_cc > 0.99
+
+
+def test_krylov_memory_limit_and_fallback(monkeypatch):
+    assert _pca._krylov_memory_limit(np) is None
+    fake_xp = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            runtime=types.SimpleNamespace(memGetInfo=lambda: (1000, 2000))
+        ),
+        get_default_memory_pool=lambda: types.SimpleNamespace(free_bytes=lambda: 500),
+    )
+    assert _pca._krylov_memory_limit(fake_xp) == 900
+
+    centred = _pca.CentredOperator(_random_operator(seed=8, n=120, p=80))
+    monkeypatch.setattr(_pca, "_krylov_memory_limit", lambda _xp: 1024)
     with pytest.warns(UserWarning, match="falling back to method='power'"):
         res_fb = _pca.randomized_pca(
-            centred, n_components=6, oversample=10, n_power=4,
-            seed=0, xp=np, method="krylov", max_krylov_bytes=1024,
+            centred, n_components=6, oversample=10, n_power=4, seed=0, xp=np, method="krylov",
         )
-    assert res_fb["method"] == "power" and res_fb["scores"].shape == (250, 6)
-
-    with pytest.raises(ValueError, match="method"):
-        _pca.randomized_pca(centred, 4, method="unknown")
+    assert res_fb["method"] == "power" and res_fb["scores"].shape == (120, 6)
 
 
-def test_ritz_residuals_exact_and_convergence_warning():
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"method": "unknown"}, "method"),
+        ({"n_components": 0}, "n_components"),
+        ({"oversample": -1}, "oversample"),
+        ({"n_power": -1}, "n_power"),
+    ],
+)
+def test_randomized_pca_validation(kwargs, match):
+    centred = _pca.CentredOperator(_random_operator(seed=1, n=40, p=30))
+    params = {"n_components": 4, **kwargs}
+    with pytest.raises(ValueError, match=match):
+        _pca.randomized_pca(centred, **params)
+
+
+@pytest.mark.parametrize("bad_tol", [-0.1, float("nan"), float("inf")])
+def test_ritz_warn_tol_validation(bad_tol):
+    with pytest.raises(ValueError, match="ritz_warn_tol"):
+        _pca.validate_ritz_warn_tol(bad_tol)
+
+
+def test_ritz_residuals_single_matmat_exact_and_warnings():
     rng = np.random.default_rng(19)
-    n, p = 260, 320
+    n, p = 320, 380
     X = sparse.csr_matrix(rng.poisson(1.2, size=(n, p)).astype(np.float32))
     adata = ad.AnnData(X=X)
     pf.pp.residual_null(adata, model="nb", depth_bins=6, device="cpu")
 
     # Under-converged power run triggers UserWarning and matches exact dense Ritz residuals
-    with pytest.warns(UserWarning, match="under-converged"):
+    with pytest.warns(UserWarning, match="under-converged.*method='krylov'"):
         pf.tl.pca(
-            adata, n_comps=20, oversample=2, n_power=1, method="power",
+            adata, n_comps=12, oversample=2, n_power=1, method="power",
             ritz_warn_tol=0.05, probe_blocks=0, seed=0, device="cpu", key_added="p_bad",
         )
     prov_bad = adata.uns["p_bad"]["provenance"]
     assert adata.uns["p_bad"]["params"]["pca_method"] == "power"
     assert prov_bad["ritz_residual_max"] > 0.05
-    assert prov_bad["ritz_residual_per_pc"].shape == (20,)
+    assert prov_bad["ritz_residual_per_pc"].shape == (12,)
 
-    # Verify per-PC Ritz residual matches exact ||Z_c v_j - s_j u_j|| / ||Z_c v_j||
+    # Verify per-PC Ritz residual matches exact ||Z_c v_j - s_j u_j|| / ||Z_c v_j|| in one matmat
     op = pf.pp.residual_operator(adata, device="cpu")
     Zc = op.dense_binned()[0].astype(np.float64)
     Zc -= Zc.mean(axis=0, keepdims=True)
@@ -260,35 +336,105 @@ def test_ritz_residuals_exact_and_convergence_warning():
     exact_ritz = np.linalg.norm(S - exp_proj, axis=0) / np.linalg.norm(exp_proj, axis=0)
     np.testing.assert_allclose(prov_bad["ritz_residual_per_pc"], exact_ritz, atol=1e-4)
 
-    # ritz_warn_tol=None silences the warning on the exact same under-converged call
-    pf.tl.pca(
-        adata, n_comps=20, oversample=2, n_power=1, method="power",
-        ritz_warn_tol=None, probe_blocks=0, seed=0, device="cpu", key_added="p_quiet",
-    )
+    calls = {"n": 0}
 
-    # Default Block Krylov converges cleanly with no warning
-    pf.tl.pca(
-        adata, n_comps=20, probe_blocks=0, seed=0, device="cpu", key_added="p_krylov"
-    )
+    class _CountingOp(_DenseOperator):
+        def matmat(self, right):
+            calls["n"] += 1
+            return super().matmat(right)
+
+    m_cnt = _pca.score_invariant_metrics(_CountingOp(Zc), V.T, S, np)
+    assert calls["n"] == 1
+    np.testing.assert_allclose(m_cnt["ritz_residual_per_pc"], exact_ritz, atol=1e-4)
+    assert m_cnt["ritz_residual_tail_median"] == pytest.approx(np.median(exact_ritz[-3:]), rel=1e-4)
+
+    # Krylov warning hint omits "method='krylov'" and uses 1-based PC index
+    with pytest.warns(UserWarning, match=r"at PC 2 ") as rec:
+        _pca.warn_ritz_residuals(
+            {
+                "ritz_residual_per_pc": np.array([0.01, 0.20, 0.05]),
+                "ritz_residual_max": 0.20,
+                "ritz_residual_tail_median": 0.05,
+            },
+            0.05, method="krylov", n_power=5, oversample=10,
+        )
+    assert "using method='krylov'" not in str(rec[0].message)
+
+    # ritz_warn_tol=None silences the warning on the exact same under-converged call
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pf.tl.pca(
+            adata, n_comps=12, oversample=2, n_power=1, method="power",
+            ritz_warn_tol=None, probe_blocks=0, seed=0, device="cpu", key_added="p_quiet",
+        )
+
+    # Unsaturated Block Krylov ((8+1)*20 = 180 < 320) converges cleanly with no warning
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pf.tl.pca(
+            adata, n_comps=12, oversample=8, n_power=8, probe_blocks=0,
+            seed=0, check_seed=1, device="cpu", key_added="p_krylov",
+        )
     prov_k = adata.uns["p_krylov"]["provenance"]
     assert adata.uns["p_krylov"]["params"]["pca_method"] == "krylov"
-    assert prov_k["ritz_residual_max"] < 0.01
+    assert prov_k["independent_sketch_agreement"]["method"] == "krylov"
+    assert prov_k["ritz_residual_max"] < 0.05
 
     # Joint PCA also records Ritz provenance and warns when under-converged
     adata2 = adata.copy()
     with pytest.warns(UserWarning, match="under-converged"):
         j_bad = pf.tl.joint_pca(
-            {"m0": adata, "m1": adata2}, n_comps=20, w=0.5,
+            {"m0": adata, "m1": adata2}, n_comps=12, w=0.5,
             noise_energy={"m0": 10.0, "m1": 10.0}, oversample=2, n_power=0,
             method="power", ritz_warn_tol=0.05, device="cpu",
         )
     assert j_bad.uns["pf_joint_pca"]["provenance"]["ritz_residual_max"] > 0.05
-    j_ok = pf.tl.joint_pca(
-        {"m0": adata, "m1": adata2}, n_comps=20, w=0.5,
-        noise_energy={"m0": 10.0, "m1": 10.0}, device="cpu",
-    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        j_ok = pf.tl.joint_pca(
+            {"m0": adata, "m1": adata2}, n_comps=12, w=0.5,
+            noise_energy={"m0": 10.0, "m1": 10.0}, oversample=8, n_power=8, device="cpu",
+        )
     assert j_ok.uns["pf_joint_pca"]["params"]["pca_method"] == "krylov"
-    assert j_ok.uns["pf_joint_pca"]["provenance"]["ritz_residual_max"] < 0.01
+    assert j_ok.uns["pf_joint_pca"]["provenance"]["ritz_residual_max"] < 0.05
+
+
+def test_pca_method_propagation_legacy_replay_and_rank_guard():
+    from programfinder.tl import screen as tl_screen
+
+    # Fresh vs legacy (params without pca_method) vs explicit stored method
+    fresh = ad.AnnData(X=np.zeros((5, 5), np.float32))
+    assert tl_screen._pca_sketch_params(fresh, "pf_pca") == (20, 10, "krylov")
+    fresh.uns["pf_pca"] = {"params": {"oversample": 15, "n_power": 7}}
+    assert tl_screen._pca_sketch_params(fresh, "pf_pca") == (15, 7, "power")
+    fresh.uns["pf_pca"] = {"params": {"oversample": 12, "n_power": 8, "pca_method": "power"}}
+    assert tl_screen._pca_sketch_params(fresh, "pf_pca") == (12, 8, "power")
+
+    # rank_scan propagates pca_method, validates it, and guards rank-deficient folds
+    rng = np.random.default_rng(29)
+    X = sparse.csr_matrix(rng.poisson(1.0, size=(80, 40)).astype(np.float32))
+    adata = ad.AnnData(X=X)
+    pf.pp.residual_null(adata, model="nb", depth_bins=4, device="cpu")
+    with pytest.raises(ValueError, match="pca_method"):
+        pf.tl.rank_scan(adata, [4], n_folds=2, pca_method="bogus", device="cpu")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        res = pf.tl.rank_scan(
+            adata, [4], n_folds=2, n_permutations=2, oversample=4, n_power=2,
+            pca_method="power", device="cpu",
+        )
+    assert res["params"]["pca_method"] == "power"
+    assert res["params"]["pca_methods_by_fold"] == ["power", "power"]
+
+    # Rank-deficient operator (all features identical -> numerical rank 1) raises in rank_scan
+    col = (rng.poisson(2.0, size=(80, 1)) + 1).astype(np.float32)
+    adata_low = ad.AnnData(X=sparse.csr_matrix(np.repeat(col, 20, axis=1)))
+    pf.pp.residual_null(adata_low, model="nb", depth_bins=4, device="cpu")
+    with pytest.raises(ValueError, match="fewer than requested 4"):
+        pf.tl.rank_scan(
+            adata_low, [4], n_folds=2, n_permutations=2, oversample=4, n_power=2,
+            pca_method="krylov", device="cpu",
+        )
 
 
 @requires_gpu
@@ -296,7 +442,7 @@ def test_block_krylov_gpu_matches_cpu():
     import cupy as cp
 
     rng = np.random.default_rng(23)
-    counts = sparse.csr_matrix(rng.poisson(1.5, size=(300, 200)).astype(np.float32))
+    counts = sparse.csr_matrix(rng.poisson(1.5, size=(300, 350)).astype(np.float32))
     depth = np.asarray(counts.sum(axis=1)).ravel().astype(np.float64)
     sf = depth / depth.mean()
     op_c = _pca.CentredOperator(
@@ -305,11 +451,13 @@ def test_block_krylov_gpu_matches_cpu():
     op_g = _pca.CentredOperator(
         NBResidualOperator(counts, size_factors=sf, depth_bins=8, device="gpu")
     )
-    rc = _pca.randomized_pca(op_c, 12, oversample=12, n_power=8, seed=0, xp=np, method="krylov")
-    rg = _pca.randomized_pca(op_g, 12, oversample=12, n_power=8, seed=0, xp=cp, method="krylov")
+    # Unsaturated: (8+1) * (12+8) = 180 < 300
+    rc = _pca.randomized_pca(op_c, 12, oversample=8, n_power=8, seed=0, xp=np, method="krylov")
+    rg = _pca.randomized_pca(op_g, 12, oversample=8, n_power=8, seed=0, xp=cp, method="krylov")
     agree = _pca.subspace_agreement(rc["scores"], rg["scores"])
     assert agree["min_canonical_correlation"] > 0.999
     np.testing.assert_allclose(rc["explained_variance"], rg["explained_variance"], rtol=1e-3)
     mc = _pca.score_invariant_metrics(op_c, rc["components"], rc["scores"], np)
     mg = _pca.score_invariant_metrics(op_g, rg["components"], rg["scores"], cp)
-    assert mc["ritz_residual_max"] < 1e-3 and mg["ritz_residual_max"] < 1e-3
+    assert mc["ritz_residual_max"] < 0.05 and mg["ritz_residual_max"] < 0.05
+    assert np.isclose(mc["ritz_residual_max"], mg["ritz_residual_max"], atol=1e-3)

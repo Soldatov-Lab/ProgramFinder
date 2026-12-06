@@ -48,26 +48,34 @@ clips only ~0.07% of non-zero entries.
 **Randomized Block Krylov** (`method="krylov"`, `oversample=20`, `n_power=10`,
 Musco & Musco 2015) with CGS2 block re-orthogonalization instead of subspace
 power iteration (`method="power"`, retained for comparison and automatic GPU
-memory fallback):
+memory fallback). The same default propagates to {func}`~programfinder.tl.rank_scan`,
+{func}`~programfinder.tl.joint_rank_scan`, {func}`~programfinder.tl.mcv_weight_sweep`,
+{func}`~programfinder.tl.rank_screen`, and {func}`~programfinder.tl.feature_split_glm`
+CV refits (replaying stored `pca_method` on refits, defaulting legacy objects
+without `pca_method` to `"power"`):
 
-- Rather than discarding intermediate iterates, Block Krylov accumulates all
+- Rather than discarding intermediate iterates, Block Krylov accumulates up to
   $q + 1$ orthonormalized blocks
   $[Z_c \Omega,\; (Z_c Z_c^\top) Z_c \Omega,\; \dots,\; (Z_c Z_c^\top)^q Z_c \Omega]$
-  with double classical Gram–Schmidt re-orthogonalization and rank-deficiency
-  early stopping, converging much faster on large flat-bulk spectra.
-- On GPU, if the Krylov basis and projection exceed 60% of free VRAM,
-  {func}`~programfinder.randomized_pca` falls back automatically to
-  `method="power"` with a `UserWarning`.
+  with double classical Gram–Schmidt re-orthogonalization and rank-revealing
+  thin-QR + small-SVD filtering (early stopping on exact range exhaustion,
+  returning up to `n_comps` PCs), converging much faster on large flat-bulk
+  spectra.
+- On GPU, if the estimated Krylov basis and projected-SVD buffers exceed 60% of
+  available VRAM (including CuPy memory-pool free blocks), `randomized_pca`
+  falls back automatically to `method="power"` with a `UserWarning`. CPU runs
+  have no automatic byte cap.
 - Because $Z_c^\top u_j = s_j v_j$ is exact for any Rayleigh–Ritz SVD of
   $Q^\top Z_c$, the per-component Ritz residual
 
-$$r_j = \frac{\|Z_c v_j - s_j u_j\|_2}{\|Z_c v_j\|_2}$$
+  $$r_j = \frac{\|Z_c v_j - s_j u_j\|_2}{\|Z_c v_j\|_2}$$
 
   measures exact out-of-sketch leakage for each PC in a single `matmat` pass.
   Both `tl.pca` and `tl.joint_pca` record `ritz_residual_per_pc`,
-  `ritz_residual_max`, and `ritz_residual_tail_median` under
-  `uns[key]["provenance"]` and emit a `UserWarning` if
-  `ritz_residual_max > ritz_warn_tol` (default `0.05`).
+  `ritz_residual_max`, and `ritz_residual_tail_median` (median over the trailing
+  quarter of returned PCs) under `uns[key]["provenance"]` and emit a
+  `UserWarning` if `ritz_residual_max > ritz_warn_tol` (default `0.05`; pass
+  `ritz_warn_tol=None` to disable).
 
 ## Rank selection: GLM plateau & cell-split cross-projection ICA
 
