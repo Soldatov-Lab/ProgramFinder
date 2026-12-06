@@ -4,8 +4,8 @@ import sys
 from importlib import metadata
 from pathlib import Path
 
-# Read the Docs installs the docs group alone: ProgramFinder depends on cuglm
-# through a local path, and the API pages only need the sources.
+# Read the Docs installs the docs group alone: the `glm` extra (cuglm) is a
+# private git repo, and the API pages only need the sources.
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 project = "ProgramFinder"
