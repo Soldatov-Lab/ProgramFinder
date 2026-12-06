@@ -31,6 +31,7 @@ import warnings
 from typing import TYPE_CHECKING
 
 import numpy as np
+from scipy import sparse
 
 from .. import _genome, _joint, _pca, _screen
 from .._backend import _backend, resolve_device, to_host
@@ -121,15 +122,15 @@ def _resolve_modality_spec(
     use_bins = spec.get("depth_bins", 256) if depth_bins is None else depth_bins
     use_block = int(spec.get("block_size", 512) if block_size is None else block_size)
 
-    # Preserve original sparse dtype so binomial_count_split sees exact integers (>2^24 safe)
-    counts = _counts(adata, use_layer).tocsr()
+    # Normalize to csr_matrix (supports csr_array inputs) while preserving exact count dtype
+    counts = sparse.csr_matrix(_counts(adata, use_layer))
 
     depth_col = f"{residual_key}_depth"
     spec_depth_key = spec.get("depth_key")
     if model == "bernoulli":
         depth = np.asarray(adata.obs[depth_col], dtype=np.float64)
     elif spec_depth_key is not None and spec_depth_key in adata.obs:
-        depth = np.maximum(np.asarray(adata.obs[spec_depth_key], dtype=np.float64), 1.0)
+        depth = np.maximum(np.asarray(adata.obs[spec_depth_key], dtype=np.float64), 1e-12)
     else:
         depth = _depth_from_counts(counts)
 
@@ -174,7 +175,7 @@ def _fit_centred_operator(
     n_obs = counts_f32.shape[0]
     db = None if depth_bins is None else min(int(depth_bins), n_obs)
     if model == "nb":
-        d = np.maximum(np.asarray(depth, dtype=np.float64), 1.0)
+        d = np.maximum(np.asarray(depth, dtype=np.float64), 1e-12)
         mean_depth = float(d.mean())
         op = NBResidualOperator(
             counts_f32,
@@ -191,6 +192,7 @@ def _fit_centred_operator(
             return cop
         frozen = {
             "model": "nb",
+            "alive": np.asarray(counts_f32.sum(axis=0)).ravel() > 0.0,
             "baseline": op.baseline.copy(),
             "dispersion": op.dispersion.copy(),
             "mean_depth": mean_depth,
@@ -238,9 +240,10 @@ def _project_heldout_halves(
 ) -> np.ndarray:
     """Project held-out cells through disjoint feature halves using frozen training null/means.
 
-    For Bernoulli models, drops features with training ``detection_rate <= 0``
-    from both the test count slice and the loading rows so rare peaks first
-    detected in held-out cells never abort ``BernoulliResidualOperator``.
+    Drops features absent in the training fold (``detection_rate <= 0`` for
+    Bernoulli; zero training counts for NB) from both the test count slice and
+    the loading rows so rare features first observed in held-out cells never
+    abort ``BernoulliResidualOperator`` or trigger unclipped ``1e5`` NB spikes.
     """
     counts_sub = counts_te
     vals = V_mod.astype(np.float32)
@@ -273,16 +276,32 @@ def _project_heldout_halves(
             residual=frozen["residual"],
         )
     else:
+        baseline = np.asarray(frozen["baseline"], dtype=np.float64)
+        dispersion = np.asarray(frozen["dispersion"], dtype=np.float64)
+        alive = (
+            np.asarray(frozen["alive"], dtype=bool)
+            if "alive" in frozen
+            else np.ones(vals.shape[0], dtype=bool)
+        )
+        if not alive.any():
+            return np.zeros((counts_sub.shape[0], 2 * vals.shape[1]), dtype=np.float64)
+        if not alive.all():
+            counts_sub = counts_sub[:, alive].tocsr()
+            vals = vals[alive]
+            mask_sub = mask_sub[alive]
+            baseline = baseline[alive]
+            dispersion = dispersion[alive]
+            mean_sub = mean_sub[alive]
         counts_f32 = counts_sub if counts_sub.dtype == np.float32 else counts_sub.astype(np.float32)
         db = None if frozen["depth_bins"] is None else min(
             int(frozen["depth_bins"]), counts_f32.shape[0]
         )
-        sf = np.maximum(np.asarray(depth_te, dtype=np.float64), 1.0) / frozen["mean_depth"]
+        sf = np.maximum(np.asarray(depth_te, dtype=np.float64), 1e-12) / frozen["mean_depth"]
         op = NBResidualOperator(
             counts_f32,
             size_factors=sf,
-            baseline=frozen["baseline"],
-            dispersion=frozen["dispersion"],
+            baseline=baseline,
+            dispersion=dispersion,
             depth_bins=db,
             block_size=frozen["block_size"],
             device=device,
@@ -380,7 +399,11 @@ def _resolve_feature_mask(
     for ch in np.unique(chrom):
         idx = np.flatnonzero(chrom == ch)
         if idx.size >= 2 and (mask[idx].all() or (~mask[idx]).all()):
-            mask[idx] = (np.arange(idx.size) % 2) == 0
+            uniq_bins, inv = np.unique(pos[idx] // block_bp, return_inverse=True)
+            if uniq_bins.size >= 2:
+                mask[idx] = (inv % 2) == 0
+            else:
+                mask[idx] = (np.arange(idx.size) % 2) == 0
     if mask.all() or (~mask).all():
         return None
     return mask
@@ -782,6 +805,11 @@ def mcv_weight_sweep(
     # 3. Build TEST operators strictly on held-out split
     keep_rna_te = X_rna_te.getnnz(axis=0) >= int(min_test_gene_cells)
     keep_atac_te = X_atac_te.getnnz(axis=0) >= 1
+    if not keep_rna_te.any() or not keep_atac_te.any():
+        raise ValueError(
+            f"no expressed held-out test features remain "
+            f"(rna={int(keep_rna_te.sum())}, atac={int(keep_atac_te.sum())})"
+        )
     rna_te_op = _fit_centred_operator(
         X_rna_te[:, keep_rna_te].tocsr(), d_rna_te,
         model=rna_spec["model"], residual=rna_spec["residual"], clip=rna_spec["clip"],
@@ -920,7 +948,15 @@ def mcv_weight_sweep(
             )
 
     primary_scope = "within_sample" if has_samples else "pooled"
-    rec_w = float(knees[primary_scope][str(pk)]["w_utopia"])
+    primary_knee = knees[primary_scope][str(pk)]
+    if primary_knee.get("used_minmax_fallback"):
+        warnings.warn(
+            f"non-positive unimodal excess variance at primary_k={pk} ({primary_scope}); "
+            "recommended_w fell back to min-max Utopia scaling and retention percentages are NaN.",
+            UserWarning,
+            stacklevel=2,
+        )
+    rec_w = float(primary_knee["w_utopia"])
     rec_alpha = _joint.weight_to_alpha(rec_w, noise_rna_tr, noise_atac_tr)
 
     out = {
@@ -972,6 +1008,16 @@ def mcv_weight_sweep(
 # 3. Shared PCA rank-scan engine (unimodal rank_scan + multi-modal joint_rank_scan)
 # --------------------------------------------------------------------------
 
+def _validate_rank_candidates(candidates) -> list[int]:
+    cand_raw = list(candidates)
+    if not cand_raw or not all(_is_int(k) for k in cand_raw):
+        raise ValueError(f"candidates must be integers >= 2, got {candidates!r}")
+    cand_list = sorted({int(k) for k in cand_raw})
+    if cand_list[0] < 2:
+        raise ValueError(f"candidates must be integers >= 2, got {candidates!r}")
+    return cand_list
+
+
 def _run_rank_scan(
     modalities: list[dict],
     candidates,
@@ -997,12 +1043,7 @@ def _run_rank_scan(
     ``weight``, and ``geo_mask`` (either a boolean array or ``None`` for a
     per-fold random 50/50 split).
     """
-    cand_raw = list(candidates)
-    if not cand_raw or not all(_is_int(k) for k in cand_raw):
-        raise ValueError(f"candidates must be integers >= 2, got {candidates!r}")
-    cand_list = sorted({int(k) for k in cand_raw})
-    if cand_list[0] < 2:
-        raise ValueError(f"candidates must be integers >= 2, got {candidates!r}")
+    cand_list = _validate_rank_candidates(candidates)
     max_rank = cand_list[-1]
 
     if not _is_int(n_folds) or int(n_folds) < 2:
@@ -1247,7 +1288,12 @@ def joint_rank_scan(
 
     rna_spec = _resolve_modality_spec(rna, residual_key=rna_residual_key)
     atac_spec = _resolve_modality_spec(atac, residual_key=atac_residual_key)
-    max_cand = max(int(k) for k in candidates) if candidates else 2
+    cand_list = _validate_rank_candidates(candidates)
+    atac_geo_mask = _resolve_feature_mask(
+        atac, peak_block_bp=peak_block_bp, chrom_key=chrom_key, pos_key=pos_key
+    )
+    atac_split_mode = "alternating_blocks" if atac_geo_mask is not None else "random"
+    max_cand = cand_list[-1]
 
     if noise_energy is None:
         rna_full = _pca.CentredOperator(residual_operator(rna, key=rna_residual_key, device=dev))
@@ -1268,10 +1314,6 @@ def joint_rank_scan(
         noise_sd = {"rna": np.nan, "atac": np.nan}
 
     resolved = _joint.resolve_joint_weights(noise_mean, w=w, alpha=alpha, weights=weights)
-    atac_geo_mask = _resolve_feature_mask(
-        atac, peak_block_bp=peak_block_bp, chrom_key=chrom_key, pos_key=pos_key
-    )
-    atac_split_mode = "alternating_blocks" if atac_geo_mask is not None else "random"
 
     core = _run_rank_scan(
         [
@@ -1284,7 +1326,7 @@ def joint_rank_scan(
                 "weight": resolved["block_weights"]["atac"], "geo_mask": atac_geo_mask,
             },
         ],
-        candidates,
+        cand_list,
         n_obs=n_obs,
         n_folds=n_folds,
         library=library,

@@ -369,29 +369,44 @@ def find_pareto_knee(w: np.ndarray, val_0: np.ndarray, val_1: np.ndarray) -> dic
     pct_0 = v0 / max_0 if max_0 > 1e-12 else np.full_like(v0, np.nan)
     pct_1 = v1 / max_1 if max_1 > 1e-12 else np.full_like(v1, np.nan)
 
-    if np.isfinite(pct_0).all() and np.isfinite(pct_1).all():
+    has_valid_endpoints = bool(np.isfinite(pct_0).all() and np.isfinite(pct_1).all())
+    if has_valid_endpoints:
         dist_utopia = np.sqrt((1.0 - pct_0) ** 2 + (1.0 - pct_1) ** 2)
     else:
         mm_0 = (v0 - v0.min()) / max(float(v0.max() - v0.min()), 1e-12)
         mm_1 = (v1 - v1.min()) / max(float(v1.max() - v1.min()), 1e-12)
         dist_utopia = np.sqrt((1.0 - mm_0) ** 2 + (1.0 - mm_1) ** 2)
 
-    geom_mean = np.sqrt(np.maximum(pct_0, 0.0) * np.maximum(pct_1, 0.0))
-    min_retention = np.minimum(pct_0, pct_1)
-
     i_utopia = int(np.argmin(dist_utopia))
-    i_geom = int(np.argmax(np.nan_to_num(geom_mean, nan=-np.inf)))
-    i_min = int(np.argmax(np.nan_to_num(min_retention, nan=-np.inf)))
+    if has_valid_endpoints:
+        geom_mean = np.sqrt(np.maximum(pct_0, 0.0) * np.maximum(pct_1, 0.0))
+        min_retention = np.minimum(pct_0, pct_1)
+        i_geom = int(np.argmax(geom_mean))
+        i_min = int(np.argmax(min_retention))
+        w_geom = float(w[i_geom])
+        rna_pct_geom = float(100.0 * pct_0[i_geom])
+        atac_pct_geom = float(100.0 * pct_1[i_geom])
+        w_min = float(w[i_min])
+        rna_pct_min = float(100.0 * pct_0[i_min])
+        atac_pct_min = float(100.0 * pct_1[i_min])
+    else:
+        w_geom = np.nan
+        rna_pct_geom = np.nan
+        atac_pct_geom = np.nan
+        w_min = np.nan
+        rna_pct_min = np.nan
+        atac_pct_min = np.nan
     return {
         "w_utopia": float(w[i_utopia]),
         "rna_pct_at_utopia": float(100.0 * pct_0[i_utopia]),
         "atac_pct_at_utopia": float(100.0 * pct_1[i_utopia]),
-        "w_geom": float(w[i_geom]),
-        "rna_pct_at_geom": float(100.0 * pct_0[i_geom]),
-        "atac_pct_at_geom": float(100.0 * pct_1[i_geom]),
-        "w_min_retention": float(w[i_min]),
-        "rna_pct_at_min": float(100.0 * pct_0[i_min]),
-        "atac_pct_at_min": float(100.0 * pct_1[i_min]),
+        "w_geom": w_geom,
+        "rna_pct_at_geom": rna_pct_geom,
+        "atac_pct_at_geom": atac_pct_geom,
+        "w_min_retention": w_min,
+        "rna_pct_at_min": rna_pct_min,
+        "atac_pct_at_min": atac_pct_min,
+        "used_minmax_fallback": not has_valid_endpoints,
         "rna_unimodal_val": max_0,
         "atac_unimodal_val": max_1,
         "rna_peak_w": float(w[int(np.argmax(v0))]),

@@ -170,9 +170,22 @@ def feature_bootstrap_stability(scores, components, *, n_bootstraps=10, seed=0,
                                 modality_slices=None, objective_weights=None):
     """Worst matched |r| of each component over feature-resampled refits.
 
-    Refit ``b`` draws feature columns with replacement from
+    Refit ``b`` draws ``rng.integers(0, N, N)`` feature columns from
     ``np.random.default_rng(seed)`` (stratified per modality when
-    ``modality_slices`` is provided, preserving the balanced-JADE objective).
+    ``modality_slices`` is provided, preserving the balanced-JADE objective),
+    so ``n_bootstraps`` refits are the first ``n_bootstraps`` of one fixed
+    sequence and a longer run extends a shorter one.
+
+    ``reference`` (n, r) is what refits are matched against; by default the
+    base fit on all features (same columns as ``tl.gica``). Pass the stored
+    activities to match against them.
+
+    ``return_activities`` also returns ``refit_activities`` (B, n, r) float32:
+    refit ``b``'s column matched to reference column ``k`` sits at ``[b, :, k]``,
+    standardised to unit SD and signed to correlate positively with it. ``out``
+    (a path, or a writable (B, n, r) array) receives them instead of RAM; a
+    path is opened as a ``.npy`` memmap. Also returned: ``matched_abs_r``
+    (B, r) and ``matched_column`` (B, r), the refit column placed at slot ``k``.
     """
     P = np.asarray(components, np.float64)
     Zc = np.asarray(scores, np.float64)
@@ -319,19 +332,45 @@ def _best_of_schedules(z_half, schedules, use_gpu, max_sweeps, threshold,
 
 def split_half_stability(scores, components, mask, *, schedules=(None, 1, 2), use_gpu=True,
                          max_sweeps=600, threshold=None, modality_slices=None,
-                         objective_weights=None):
-    """Per-axis agreement of two half-feature fits with the full fit."""
+                         objective_weights=None, reference_W=None, reference_K=None,
+                         reference_mean=None):
+    """Per-axis agreement of two half-feature fits with the full fit.
+
+    Whitening is fixed from all features (or from ``reference_K`` /
+    ``reference_mean`` when matching against a stored fit), so the halves live
+    in the same coordinates as the base fit and the source correlation between
+    two fits is exactly ``W_a @ W_b.T``. Each half is fitted under several
+    schedules (using the modality-balanced objective when ``modality_slices``
+    is provided) and the fit with the largest JADE criterion is kept. Returned
+    per base axis: the matched |cos| against half A, against half B, and their
+    minimum; plus the direct A-vs-B agreement. Pass ``reference_W`` alongside
+    ``reference_K`` / ``reference_mean`` to anchor alignment to the exact
+    stored rotation (preserving component ordering across non-default
+    schedules and feature reorderings).
+    """
     mask = np.asarray(mask, bool)
     P = np.asarray(components, np.float64)
     n_features = P.shape[1]
     if mask.shape != (n_features,):
         raise ValueError("mask needs one boolean per feature")
-    white = whiten_loadings(P)
-    z = white["K"] @ white["x"]
-    W0, _, _ = _jade_with_objective(
-        z, modality_slices=modality_slices, objective_weights=objective_weights,
-        use_gpu=use_gpu, max_sweeps=max_sweeps, threshold=threshold,
-    )
+    if reference_K is not None:
+        K = np.asarray(reference_K, np.float64)
+        mean = (
+            np.asarray(reference_mean, np.float64)
+            if reference_mean is not None
+            else P.mean(1)
+        )
+        z = K @ (P - mean[:, None])
+    else:
+        white = whiten_loadings(P)
+        z = white["K"] @ white["x"]
+    if reference_W is not None:
+        W0 = np.asarray(reference_W, np.float64)
+    else:
+        W0, _, _ = _jade_with_objective(
+            z, modality_slices=modality_slices, objective_weights=objective_weights,
+            use_gpu=use_gpu, max_sweeps=max_sweeps, threshold=threshold,
+        )
     mod_masks = None
     if modality_slices is not None:
         mod_masks = {}

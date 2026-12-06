@@ -333,7 +333,8 @@ def gica_stability(adata, *, key="pf_gica", schedules=(1, 2, 3, 4, 5), bootstrap
     if split_mask is not None:
         out["split_half"] = _stability.split_half_stability(
             scores, components, split_mask, schedules=tuple(split_schedules),
-            **common, **bal_kw)
+            reference_W=spec.get("W"), reference_K=spec.get("K"),
+            reference_mean=spec.get("feature_mean"), **common, **bal_kw)
     out["stable"] = stable
     adata.uns[key]["stability"] = out
     return adata if copy else None

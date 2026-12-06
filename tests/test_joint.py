@@ -159,7 +159,9 @@ def test_weight_parameterization_pareto_knee_and_nested_qr():
 
     # Non-positive endpoint falls back cleanly without flipping retention signs
     knee_neg = _joint.find_pareto_knee(w_arr, np.array([-0.1, 0.0, 0.1, 0.2, 0.3]), v1)
+    assert knee_neg["used_minmax_fallback"] is True
     assert np.isnan(knee_neg["rna_pct_at_utopia"]) and 0.0 <= knee_neg["w_utopia"] <= 1.0
+    assert np.isnan(knee_neg["w_geom"]) and np.isnan(knee_neg["w_min_retention"])
 
     # Nested incremental QR matches project_out_and_orth energy across prefixes
     rng = np.random.default_rng(5)
@@ -304,6 +306,15 @@ def test_mcv_weight_sweep_hybrid_feature_split_and_close_weights(paired_multiome
     )
     assert mcv_fs["primary_scope"] == "pooled"
 
+    # SciPy csr_array inputs must work cleanly in MCV (no matrix-only getnnz crash)
+    atac_arr = atac.copy()
+    atac_arr.X = sparse.csr_array(atac_arr.X)
+    mcv_arr = pf.tl.mcv_weight_sweep(
+        rna, atac_arr, weights=[0.0, 1.0], eval_ks=[4], mode="hybrid",
+        n_noise=16, noise_n_comps=4, oversample=6, n_power=3, seed=2, device="cpu",
+    )
+    assert np.isfinite(mcv_arr["recommended_w"])
+
     h5 = tmp_path / "mcv.h5ad"
     rna.write_h5ad(h5)
     reloaded = ad.read_h5ad(h5)
@@ -325,7 +336,7 @@ def test_joint_and_unimodal_rank_scans_including_rare_heldout_peak(paired_multio
     scan = pf.tl.joint_rank_scan(
         rna,
         atac_rare,
-        candidates=[4, 6, 8, 10],
+        candidates=np.array([4, 6, 8, 10]),
         w=0.5,
         n_folds=2,
         library_key="library",
@@ -342,6 +353,14 @@ def test_joint_and_unimodal_rank_scans_including_rare_heldout_peak(paired_multio
     )
     assert scan["params"]["atac_split_mode"] == "alternating_blocks"
     assert 4 <= scan["selected_rank"] <= 8
+
+    # Generator candidates must not be exhausted before _run_rank_scan
+    scan_gen = pf.tl.joint_rank_scan(
+        rna, atac, candidates=(k for k in (4, 6)), w=0.5,
+        noise_energy={"rna": 10.0, "atac": 10.0}, n_folds=2, n_permutations=10,
+        oversample=6, n_power=3, seed=0, device="cpu",
+    )
+    assert scan_gen["candidates"].tolist() == [4, 6]
     agg_multi = pf.get.joint_rank_scan_table(scan)
     assert agg_multi.index.names == ["scope", "pca_rank"]
     raw_df = pf.get.joint_rank_scan_table(scan, scope="pooled", aggregate=False)
@@ -349,13 +368,23 @@ def test_joint_and_unimodal_rank_scans_including_rare_heldout_peak(paired_multio
     sp = pf.get.joint_rank_spectra_table(scan, scope="pooled", pca_rank=6)
     assert len(sp) == 2 * 6
 
-    # Unimodal RNA + fixed Pearson dispersion=0.0 propagation check
+    # Unimodal RNA: fixed dispersion=0.0, pre-normalized mean-1 size factors, and
+    # held-out zero-train-count gene with clip=None (must not spike to ~1e5)
     rna_p = rna.copy()
+    sf_norm = np.asarray(rna_p.X.sum(axis=1)).ravel().astype(np.float64)
+    rna_p.obs["norm_sf"] = sf_norm / sf_norm.mean()
+    X_rna_mod = rna_p.X.tolil()
+    X_rna_mod[:, 0] = 0.0
+    X_rna_mod[0, 0] = 3.0
+    rna_p.X = X_rna_mod.tocsr()
     pf.pp.residual_null(
-        rna_p, model="nb", residual="pearson", dispersion=0.0, depth_bins=8, device="cpu"
+        rna_p, model="nb", residual="pearson", dispersion=0.0,
+        depth_key="norm_sf", clip=None, depth_bins=8, device="cpu",
     )
     spec_p = pf.tl.joint._resolve_modality_spec(rna_p, residual_key="pf_residual")
     assert spec_p["dispersion"] == pytest.approx(0.0)
+    assert spec_p["depth"].min() < 1.0  # mean-1 size factors preserved (not clamped to 1.0)
+    np.testing.assert_allclose(spec_p["depth"], rna_p.obs["norm_sf"].to_numpy())
 
     rscan = pf.tl.rank_scan(
         rna_p, candidates=[2, 4, 6, 8], n_folds=2, library_key="library",
@@ -364,6 +393,18 @@ def test_joint_and_unimodal_rank_scans_including_rare_heldout_peak(paired_multio
     )
     assert 2 <= rscan["selected_rank"] <= 6
     assert len(pf.get.rank_scan_table(rna_p, scope="pooled")) == 4
+
+    # Same-parity occupied bins (bins 0 and 2 on one chrom) keep whole bins intact
+    ad_bins = ad.AnnData(X=sparse.csr_matrix(np.ones((4, 6), dtype=np.float32)))
+    ad_bins.var_names = [
+        "chr1:100-200", "chr1:300-400", "chr1:500-600",
+        "chr1:2000100-2000200", "chr1:2000300-2000400", "chr1:2000500-2000600",
+    ]
+    bmask = pf.tl.joint._resolve_feature_mask(
+        ad_bins, peak_block_bp=1_000_000, chrom_key="pf_chrom", pos_key="pf_mid"
+    )
+    assert bmask is not None
+    assert bmask[:3].all() and (~bmask[3:]).all()
 
     # Pure-noise warning when selected_rank == 0
     rng = np.random.default_rng(77)
@@ -404,16 +445,34 @@ def test_balanced_jade_reordering_h5ad_and_stability_propagation(paired_multiome
     )
 
     # Stability propagation (schedules + bootstraps + split-half) uses balanced objective
+    # and anchors split-half to the stored fit (even with non-default schedule_seed + reordering)
+    pf.tl.gica(
+        joint_perm, n_comps=6, use_key="pf_joint_pca", key_added="bal_sched",
+        modality_weights="balanced", schedule_seed=7, device="cpu",
+    )
     split_mask = (np.arange(joint_perm.n_vars) % 2) == 0
     pf.tl.gica_stability(
-        joint_perm, key="bal_perm", schedules=(1, 2), bootstraps=3,
+        joint_perm, key="bal_sched", schedules=(1, 2), bootstraps=3,
         split_mask=split_mask, split_schedules=(None, 1), device="cpu",
     )
-    stab = joint_perm.uns["bal_perm"]["stability"]
+    stab = joint_perm.uns["bal_sched"]["stability"]
     assert stab["schedule"]["base_criterion"] == pytest.approx(diag["criterion"], rel=1e-4)
     assert stab["schedule"]["worst_abs_r"].min() > 0.95
     assert stab["feature_bootstrap"]["worst_abs_r"].shape == (6,)
     assert stab["split_half"]["abs_cos_min"].shape == (6,)
+    # Permute stored W rows on a copy to verify split_half follows stored component order
+    joint_rot = joint_perm.copy()
+    row_perm = np.array([5, 4, 3, 2, 1, 0])
+    joint_rot.uns["bal_sched"]["W"] = joint_rot.uns["bal_sched"]["W"][row_perm]
+    pf.tl.gica_stability(
+        joint_rot, key="bal_sched", schedules=(), bootstraps=0,
+        split_mask=split_mask, split_schedules=(None, 1), device="cpu",
+    )
+    np.testing.assert_allclose(
+        joint_rot.uns["bal_sched"]["stability"]["split_half"]["abs_cos_min"],
+        stab["split_half"]["abs_cos_min"][row_perm],
+        atol=1e-12,
+    )
 
     # Reload balanced fit from h5ad and re-run gica cleanly
     h5 = tmp_path / "bal.h5ad"
