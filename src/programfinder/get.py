@@ -7,8 +7,9 @@ import numpy as np
 from .pp import residual_operator as operator  # noqa: F401  (re-exported)
 
 __all__ = [
-    "activities", "copy_number_table", "loadings", "operator", "pcs",
-    "rank_screen_table", "screen_table", "stability_table",
+    "activities", "copy_number_table", "joint_rank_scan_table",
+    "joint_rank_spectra_table", "loadings", "mcv_weight_table",
+    "operator", "pcs", "rank_scan_table", "rank_screen_table", "screen_table", "stability_table",
 ]
 
 
@@ -210,3 +211,89 @@ def rank_screen_table(adata, key="pf_rank_screen", *, scope="both"):
     return pd.DataFrame(
         {k: np.asarray(summary[k]) for k in ordered}, index=pd.Index(ranks, name="rank")
     )
+
+
+def _unwrap_joint_spec(obj, key, expected_field, hint):
+    if isinstance(obj, dict) and expected_field in obj:
+        return obj
+    uns = getattr(obj, "uns", None)
+    if uns is not None and key in uns and expected_field in uns[key]:
+        return uns[key]
+    raise KeyError(f"no {hint} result found (expected dict or adata.uns[{key!r}])")
+
+
+def mcv_weight_table(obj, key="pf_mcv_weight_sweep", *, k=None, include_random=True):
+    """Held-out MCV modality-weight sweep metrics as a tidy DataFrame.
+
+    Accepts either the dictionary returned by :func:`programfinder.tl.mcv_weight_sweep`
+    or an :class:`anndata.AnnData` with results stored under ``adata.uns[key]``.
+    """
+    import pandas as pd
+
+    spec = _unwrap_joint_spec(obj, key, "table", "tl.mcv_weight_sweep")
+    df = pd.DataFrame(spec["table"])
+    if k is not None:
+        df = df[df["k"] == int(k)]
+    if not include_random:
+        df = df[df["key"] != "rand"]
+    return df.reset_index(drop=True)
+
+
+def joint_rank_scan_table(obj, key="pf_joint_rank_scan", *, scope=None, aggregate=True):
+    """Per-rank (or per-fold) summary of :func:`programfinder.tl.joint_rank_scan`.
+
+    When ``aggregate=True`` (default), averages across CV folds per
+    ``(scope, pca_rank)`` and adds ``gain_to_next`` for plateau inspection.
+    When ``aggregate=False``, returns the fold-level DataFrame.
+    """
+    import pandas as pd
+
+    spec = _unwrap_joint_spec(obj, key, "counts", "tl.joint_rank_scan")
+    df = pd.DataFrame(spec["counts"])
+    if scope is not None:
+        if scope not in set(df["scope"].unique()):
+            raise KeyError(
+                f"scope {scope!r} not in joint_rank_scan; available: {sorted(df['scope'].unique())}"
+            )
+        df = df[df["scope"] == scope]
+    if not aggregate:
+        return df.reset_index(drop=True)
+
+    parts = []
+    for sc, sub in df.groupby("scope", sort=False):
+        agg = (
+            sub.groupby("pca_rank", as_index=True)
+            .agg(
+                mean_reproducible=("reproducible", "mean"),
+                std_reproducible=("reproducible", "std"),
+                mean_null_max_r=("null_max_r", "mean"),
+                mean_min_passing_r=("min_passing_r", "mean"),
+            )
+            .sort_index()
+        )
+        agg["std_reproducible"] = agg["std_reproducible"].fillna(0.0)
+        agg["gain_to_next"] = agg["mean_reproducible"].shift(-1) - agg["mean_reproducible"]
+        agg.insert(0, "scope", sc)
+        parts.append(agg)
+    out = pd.concat(parts, axis=0)
+    if scope is not None or len(parts) == 1:
+        return out.drop(columns=["scope"])
+    return out.reset_index().set_index(["scope", "pca_rank"])
+
+
+def rank_scan_table(obj, key="pf_rank_scan", *, scope=None, aggregate=True):
+    """Per-rank (or per-fold) summary of unimodal :func:`programfinder.tl.rank_scan`."""
+    return joint_rank_scan_table(obj, key=key, scope=scope, aggregate=aggregate)
+
+
+def joint_rank_spectra_table(obj, key="pf_joint_rank_scan", *, scope=None, pca_rank=None):
+    """Per-direction canonical correlation spectrum from ``tl.joint_rank_scan``."""
+    import pandas as pd
+
+    spec = _unwrap_joint_spec(obj, key, "spectra", "tl.joint_rank_scan")
+    df = pd.DataFrame(spec["spectra"])
+    if scope is not None:
+        df = df[df["scope"] == scope]
+    if pca_rank is not None:
+        df = df[df["pca_rank"] == int(pca_rank)]
+    return df.reset_index(drop=True)

@@ -33,7 +33,12 @@ from __future__ import annotations
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-from ._basis import diagonal_criterion, jade_rotation, picard_rotation, whiten_loadings
+from ._basis import (
+    balanced_cumulant_stack,
+    jade_rotation,
+    picard_rotation,
+    whiten_loadings,
+)
 from ._backend import array_module
 
 __all__ = ["matched_columns", "effective_support", "schedule_stability",
@@ -63,22 +68,50 @@ def _activities(scores_c, K_inv, W):
     return scores_c @ K_inv @ W.T
 
 
+def _jade_with_objective(z, *, modality_slices=None, objective_weights=None, stack=None,
+                         use_gpu=True, max_sweeps=600, threshold=None, schedule_seed=None):
+    if stack is None and modality_slices is not None:
+        xp, _ = array_module(use_gpu)
+        stack, _, _ = balanced_cumulant_stack(z, modality_slices, objective_weights, xp=xp)
+    return jade_rotation(
+        z, stack=stack, schedule_seed=schedule_seed, use_gpu=use_gpu,
+        max_sweeps=max_sweeps, threshold=threshold,
+    )
+
+
+def _selector_indices(sel, n_features):
+    if isinstance(sel, slice):
+        return np.arange(*sel.indices(n_features), dtype=np.int64)
+    arr = np.asarray(sel)
+    if arr.dtype == bool:
+        return np.flatnonzero(arr)
+    return arr.astype(np.int64)
+
+
 def schedule_stability(scores, components, *, seeds=(1, 2, 3, 4, 5), use_gpu=True,
-                       max_sweeps=600, threshold=None):
+                       max_sweeps=600, threshold=None, modality_slices=None,
+                       objective_weights=None, reference=None):
     """Worst matched |r| of each base component over permuted Jacobi schedules.
 
-    The cumulant stack is built once; each schedule only re-runs the Jacobi
-    stage. Matching is on cell activities, which is what downstream analyses
-    consume.
+    The cumulant stack is built once (using the modality-balanced objective
+    when ``modality_slices`` is provided); each schedule only re-runs the
+    Jacobi stage. Matching is on cell activities, which is what downstream
+    analyses consume.
     """
     P = np.asarray(components, np.float64)
     Zc = np.asarray(scores, np.float64)
     Zc = Zc - Zc.mean(0)
     white = whiten_loadings(P)
     z = white["K"] @ white["x"]
-    W0, base_diag, stack = jade_rotation(z, use_gpu=use_gpu, max_sweeps=max_sweeps,
-                                         threshold=threshold)
-    base = _activities(Zc, white["K_inv"], W0)
+    W0, base_diag, stack = _jade_with_objective(
+        z, modality_slices=modality_slices, objective_weights=objective_weights,
+        use_gpu=use_gpu, max_sweeps=max_sweeps, threshold=threshold,
+    )
+    base = (
+        np.asarray(reference, np.float64)
+        if reference is not None
+        else _activities(Zc, white["K_inv"], W0)
+    )
     r = P.shape[0]
     worst = np.full(r, np.inf)
     records = []
@@ -133,12 +166,15 @@ def restart_stability(scores, components, *, seeds=(1, 2, 3, 4), base_seed=0,
 
 def feature_bootstrap_stability(scores, components, *, n_bootstraps=10, seed=0,
                                 use_gpu=True, max_sweeps=600, threshold=None,
-                                reference=None, return_activities=False, out=None):
+                                reference=None, return_activities=False, out=None,
+                                modality_slices=None, objective_weights=None):
     """Worst matched |r| of each component over feature-resampled refits.
 
     Refit ``b`` draws ``rng.integers(0, N, N)`` feature columns from
-    ``np.random.default_rng(seed)``, so ``n_bootstraps`` refits are the first
-    ``n_bootstraps`` of one fixed sequence and a longer run extends a shorter one.
+    ``np.random.default_rng(seed)`` (stratified per modality when
+    ``modality_slices`` is provided, preserving the balanced-JADE objective),
+    so ``n_bootstraps`` refits are the first ``n_bootstraps`` of one fixed
+    sequence and a longer run extends a shorter one.
 
     ``reference`` (n, r) is what refits are matched against; by default the
     base fit on all features (same columns as ``tl.gica``). Pass the stored
@@ -156,11 +192,23 @@ def feature_bootstrap_stability(scores, components, *, n_bootstraps=10, seed=0,
     Zc = Zc - Zc.mean(0)
     if reference is None:
         white = whiten_loadings(P)
-        W0, _, _ = jade_rotation(white["K"] @ white["x"], use_gpu=use_gpu,
-                                 max_sweeps=max_sweeps, threshold=threshold)
+        W0, _, _ = _jade_with_objective(
+            white["K"] @ white["x"], modality_slices=modality_slices,
+            objective_weights=objective_weights, use_gpu=use_gpu,
+            max_sweeps=max_sweeps, threshold=threshold,
+        )
         reference = _activities(Zc, white["K_inv"], W0)
     reference = np.asarray(reference, np.float64)
     r, n_features = P.shape
+    mod_idx = None
+    boot_slices = None
+    if modality_slices is not None:
+        mod_idx = {m: _selector_indices(sel, n_features) for m, sel in modality_slices.items()}
+        boot_slices = {}
+        offset = 0
+        for m, idx in mod_idx.items():
+            boot_slices[m] = slice(offset, offset + idx.size)
+            offset += idx.size
     keep = return_activities or out is not None
     store = None
     if keep:
@@ -178,10 +226,18 @@ def feature_bootstrap_stability(scores, components, *, n_bootstraps=10, seed=0,
     worst = np.full(r, np.inf)
     medians, matched_r, matched_col = [], [], []
     for b in range(n_bootstraps):
-        cols = rng.integers(0, n_features, n_features)
+        if mod_idx is not None:
+            cols = np.concatenate([
+                idx[rng.integers(0, idx.size, idx.size)] for idx in mod_idx.values()
+            ])
+        else:
+            cols = rng.integers(0, n_features, n_features)
         w = whiten_loadings(P[:, cols])
-        W, _, _ = jade_rotation(w["K"] @ w["x"], use_gpu=use_gpu, max_sweeps=max_sweeps,
-                                threshold=threshold)
+        W, _, _ = _jade_with_objective(
+            w["K"] @ w["x"], modality_slices=boot_slices,
+            objective_weights=objective_weights, use_gpu=use_gpu,
+            max_sweeps=max_sweeps, threshold=threshold,
+        )
         alt = _activities(Zc, w["K_inv"], W)
         i, j, corr = matched_columns(reference, alt)
         worst[i] = np.minimum(worst[i], corr)
@@ -258,41 +314,80 @@ def alternating_blocks(position, block_size, group=None):
     return ((position // int(block_size)) + code) % 2 == 0
 
 
-def _best_of_schedules(z_half, schedules, use_gpu, max_sweeps, threshold):
+def _best_of_schedules(z_half, schedules, use_gpu, max_sweeps, threshold,
+                       modality_slices=None, objective_weights=None):
     """Fit one feature half under several schedules; keep the best criterion."""
     stack = None
     best_W, best_crit = None, -np.inf
     for seed in schedules:
-        W, diag, stack = jade_rotation(z_half, schedule_seed=seed, use_gpu=use_gpu,
-                                       max_sweeps=max_sweeps, threshold=threshold,
-                                       stack=stack)
+        W, diag, stack = _jade_with_objective(
+            z_half, modality_slices=modality_slices, objective_weights=objective_weights,
+            schedule_seed=seed, use_gpu=use_gpu, max_sweeps=max_sweeps,
+            threshold=threshold, stack=stack,
+        )
         if diag["criterion"] > best_crit:
             best_W, best_crit = W, diag["criterion"]
     return best_W, best_crit
 
 
 def split_half_stability(scores, components, mask, *, schedules=(None, 1, 2), use_gpu=True,
-                         max_sweeps=600, threshold=None):
+                         max_sweeps=600, threshold=None, modality_slices=None,
+                         objective_weights=None, reference_W=None, reference_K=None,
+                         reference_mean=None):
     """Per-axis agreement of two half-feature fits with the full fit.
 
-    Whitening is fixed from all features, so the halves live in the same
-    coordinates as the base fit and the source correlation between two fits is
-    exactly ``W_a @ W_b.T``. Each half is fitted under several schedules and
-    the fit with the largest JADE criterion is kept. Returned per base axis:
-    the matched |cos| against half A, against half B, and their minimum; plus
-    the direct A-vs-B agreement.
+    Whitening is fixed from all features (or from ``reference_K`` /
+    ``reference_mean`` when matching against a stored fit), so the halves live
+    in the same coordinates as the base fit and the source correlation between
+    two fits is exactly ``W_a @ W_b.T``. Each half is fitted under several
+    schedules (using the modality-balanced objective when ``modality_slices``
+    is provided) and the fit with the largest JADE criterion is kept. Returned
+    per base axis: the matched |cos| against half A, against half B, and their
+    minimum; plus the direct A-vs-B agreement. Pass ``reference_W`` alongside
+    ``reference_K`` / ``reference_mean`` to anchor alignment to the exact
+    stored rotation (preserving component ordering across non-default
+    schedules and feature reorderings).
     """
     mask = np.asarray(mask, bool)
     P = np.asarray(components, np.float64)
-    if mask.shape != (P.shape[1],):
+    n_features = P.shape[1]
+    if mask.shape != (n_features,):
         raise ValueError("mask needs one boolean per feature")
-    white = whiten_loadings(P)
-    z = white["K"] @ white["x"]
-    W0, _, _ = jade_rotation(z, use_gpu=use_gpu, max_sweeps=max_sweeps, threshold=threshold)
+    if reference_K is not None:
+        K = np.asarray(reference_K, np.float64)
+        mean = (
+            np.asarray(reference_mean, np.float64)
+            if reference_mean is not None
+            else P.mean(1)
+        )
+        z = K @ (P - mean[:, None])
+    else:
+        white = whiten_loadings(P)
+        z = white["K"] @ white["x"]
+    if reference_W is not None:
+        W0 = np.asarray(reference_W, np.float64)
+    else:
+        W0, _, _ = _jade_with_objective(
+            z, modality_slices=modality_slices, objective_weights=objective_weights,
+            use_gpu=use_gpu, max_sweeps=max_sweeps, threshold=threshold,
+        )
+    mod_masks = None
+    if modality_slices is not None:
+        mod_masks = {}
+        for m, sel in modality_slices.items():
+            mm = np.zeros(n_features, dtype=bool)
+            mm[_selector_indices(sel, n_features)] = True
+            mod_masks[m] = mm
     out = {"n_half_a": int(mask.sum()), "n_half_b": int((~mask).sum())}
     halves = {}
     for name, half in (("a", mask), ("b", ~mask)):
-        W, crit = _best_of_schedules(z[:, half], schedules, use_gpu, max_sweeps, threshold)
+        half_slices = (
+            {m: mm[half] for m, mm in mod_masks.items()} if mod_masks is not None else None
+        )
+        W, crit = _best_of_schedules(
+            z[:, half], schedules, use_gpu, max_sweeps, threshold,
+            modality_slices=half_slices, objective_weights=objective_weights,
+        )
         Q = np.abs(W0 @ W.T)                       # base sources x half sources
         i, j = linear_sum_assignment(-Q)
         cos = np.empty(P.shape[0])

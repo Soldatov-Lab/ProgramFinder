@@ -43,8 +43,11 @@ from scipy.stats import kurtosis, skew
 from . import _jade
 from ._backend import array_module, to_host
 
-__all__ = ["whiten_loadings", "feature_ica", "jade_rotation", "picard_rotation",
-           "diagonal_criterion", "display_orientation", "CONTRASTS"]
+__all__ = [
+    "whiten_loadings", "feature_ica", "jade_rotation", "balanced_cumulant_stack",
+    "balanced_jade_rotation", "picard_rotation", "diagonal_criterion",
+    "display_orientation", "CONTRASTS",
+]
 
 CONTRASTS = ("jade", "picard")
 
@@ -125,6 +128,101 @@ def jade_rotation(z, *, threshold=None, max_sweeps=600, schedule_seed=None,
     return W, diagnostics, stack
 
 
+def balanced_cumulant_stack(z, modality_slices, objective_weights=None, xp=np):
+    """Build a single modality-balanced fourth-order cumulant stack in-place.
+
+    Each modality slice/mask in ``modality_slices`` has its centred cumulant
+    stack normalized to unit Frobenius norm and scaled by
+    ``sqrt(objective_weights[m])`` directly into one preallocated stack.
+    """
+    if not isinstance(modality_slices, dict) or len(modality_slices) < 2:
+        raise ValueError("modality_slices must be a dict of at least 2 {name: slice/mask} entries")
+    names = list(modality_slices)
+    if objective_weights is None:
+        weights = {m: 1.0 / len(names) for m in names}
+    else:
+        weights = {m: float(objective_weights[m]) for m in names}
+    if any(not np.isfinite(v) or v <= 0.0 for v in weights.values()):
+        raise ValueError(f"objective_weights must be strictly positive, got {weights!r}")
+    w_sum = sum(weights.values())
+    if not np.isclose(w_sum, 1.0, atol=1e-6):
+        raise ValueError(f"objective_weights must sum to 1, got sum={w_sum:.6g}")
+
+    zd = xp.asarray(z, dtype=xp.float64)
+    m = zd.shape[0]
+    nbcm = m * (m + 1) // 2
+    combined = xp.empty((len(names) * nbcm, m, m), dtype=xp.float64)
+    raw_norms = {}
+    for idx, mod in enumerate(names):
+        sel = modality_slices[mod]
+        if not isinstance(sel, slice):
+            sel = xp.asarray(sel)
+        block = zd[:, sel]
+        if block.shape[1] < 2:
+            raise ValueError(f"modality {mod!r} has too few features ({block.shape[1]})")
+        block = block - block.mean(axis=1, keepdims=True)
+        st = _jade.cumulant_matrices(block, xp)
+        norm_m = float(xp.linalg.norm(st.ravel()))
+        if not np.isfinite(norm_m) or norm_m <= 0.0:
+            raise ValueError(f"invalid cumulant norm ({norm_m}) for modality {mod!r}")
+        raw_norms[mod] = norm_m
+        combined[idx * nbcm : (idx + 1) * nbcm] = st * (np.sqrt(weights[mod]) / norm_m)
+    return combined, weights, raw_norms
+
+
+def balanced_jade_rotation(
+    z,
+    modality_slices,
+    objective_weights=None,
+    *,
+    threshold=None,
+    max_sweeps=600,
+    schedule_seed=None,
+    use_gpu=True,
+    stack=None,
+):
+    """Modality-balanced JADE rotation on a shared whitened joint loading matrix ``z``."""
+    xp, _ = array_module(use_gpu)
+    names = list(modality_slices)
+    raw_norms = None
+    if stack is None:
+        combined, weights, raw_norms = balanced_cumulant_stack(
+            z, modality_slices, objective_weights=objective_weights, xp=xp
+        )
+    else:
+        combined = xp.asarray(stack, dtype=xp.float64)
+        weights = (
+            {m: 1.0 / len(names) for m in names}
+            if objective_weights is None
+            else {m: float(objective_weights[m]) for m in names}
+        )
+
+    W, diagnostics, _ = jade_rotation(
+        z,
+        threshold=threshold,
+        max_sweeps=max_sweeps,
+        schedule_seed=schedule_seed,
+        use_gpu=use_gpu,
+        stack=combined,
+    )
+    m = combined.shape[1]
+    nbcm = m * (m + 1) // 2
+    Wd = xp.asarray(W, dtype=xp.float64)
+    diag_sq = xp.einsum("kii->ki", (Wd[None] @ combined) @ Wd.T) ** 2
+    assay_diag = {
+        mod: float(diag_sq[idx * nbcm : (idx + 1) * nbcm].sum()) / weights[mod]
+        for idx, mod in enumerate(names)
+    }
+    diagnostics.update(
+        objective_weights=weights,
+        assay_diagonal_fraction=assay_diag,
+        assay_weighted_diagonal_fraction=diagnostics["criterion"],
+    )
+    if raw_norms is not None:
+        diagnostics["raw_assay_cumulant_norm"] = raw_norms
+    return W, diagnostics, combined
+
+
 # --------------------------------------------------------------------------
 # Picard-O contrast on the same whitened source matrix
 # --------------------------------------------------------------------------
@@ -194,7 +292,7 @@ def picard_rotation(z, *, seed=0, max_iter=1000, tol=1e-7, w_init=None):
 
 def feature_ica(scores, components, *, contrast="jade", use_gpu=True, max_sweeps=600,
                 threshold=None, schedule_seed=None, seed=0, max_iter=1000, tol=1e-7,
-                w_init=None):
+                w_init=None, modality_slices=None, objective_weights=None):
     """Feature-space ICA of a PCA span; returns activities, loadings and maps.
 
     Parameters
@@ -207,6 +305,12 @@ def feature_ica(scores, components, *, contrast="jade", use_gpu=True, max_sweeps
     max_sweeps, threshold, schedule_seed : JADE controls
     seed, max_iter, tol, w_init : Picard controls (``w_init`` warm-starts the
         optimiser from a rotation orthogonal in this whitening)
+    modality_slices : dict ``{name: slice}``, optional
+        When provided (JADE only), runs modality-balanced JADE normalizing each
+        modality's fourth-order cumulant stack to unit Frobenius norm and
+        weighting by ``objective_weights`` (default equal weight per modality).
+    objective_weights : dict ``{name: float}``, optional
+        Positive per-modality JADE objective weights summing to 1.
 
     Returns a dict with ``activities`` (n, r; unit SD, positive skew),
     ``loadings`` (r, N), ``sources`` (r, N; whitened, row-centred), ``W``,
@@ -217,6 +321,10 @@ def feature_ica(scores, components, *, contrast="jade", use_gpu=True, max_sweeps
     """
     if contrast not in CONTRASTS:
         raise ValueError(f"contrast must be one of {CONTRASTS}, got {contrast!r}")
+    if modality_slices is not None and contrast != "jade":
+        raise ValueError(
+            "modality_slices / modality-balanced ICA is only supported for contrast='jade'"
+        )
     P = np.asarray(components, np.float64)
     Zc = np.asarray(scores, np.float64)
     Zc = Zc - Zc.mean(0)
@@ -227,8 +335,24 @@ def feature_ica(scores, components, *, contrast="jade", use_gpu=True, max_sweeps
     z = white["K"] @ white["x"]
 
     if contrast == "jade":
-        W, diagnostics, _ = jade_rotation(z, threshold=threshold, max_sweeps=max_sweeps,
-                                          schedule_seed=schedule_seed, use_gpu=use_gpu)
+        if modality_slices is not None:
+            W, diagnostics, _ = balanced_jade_rotation(
+                z,
+                modality_slices,
+                objective_weights=objective_weights,
+                threshold=threshold,
+                max_sweeps=max_sweeps,
+                schedule_seed=schedule_seed,
+                use_gpu=use_gpu,
+            )
+        else:
+            W, diagnostics, _ = jade_rotation(
+                z,
+                threshold=threshold,
+                max_sweeps=max_sweeps,
+                schedule_seed=schedule_seed,
+                use_gpu=use_gpu,
+            )
     else:
         W, diagnostics = picard_rotation(z, seed=seed, max_iter=max_iter, tol=tol,
                                          w_init=w_init)
