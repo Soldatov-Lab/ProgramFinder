@@ -43,7 +43,6 @@ chromosome-scale dosage read-outs on `AnnData`.
 
    rank_scan
    rank_screen
-   gica_screen
    feature_split_glm
 ```
 

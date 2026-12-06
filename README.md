@@ -14,7 +14,6 @@ counts (AnnData)
   -> tl.mcv_weight_sweep   zero-prior Molecular Cross-Validation modality weight sweep (RNA + ATAC)
   -> tl.joint_rank_scan    held-out feature-half prefix CCA vs. permutation null for joint PCA rank
   -> tl.joint_pca          matrix-free weighted stacked multi-modal randomized PCA
-  -> tl.gica_screen        GLM hits, merging, splitting and kNN coherence on one already-fitted tl.gica
   -> tl.feature_split_glm  held-out feature-split joint GLM screen via cuglm (unimodal & joint RNA/ATAC)
   -> tl.gica_stability     Jacobi schedules (jade) or restarts (picard), feature bootstraps, split halves
   -> tl.gica_dependence    one-fit residual dependence between components: partners and proposed groups
@@ -64,8 +63,6 @@ pf.get.rank_screen_table(adata, scope="both")            # one row per rank
 pf.get.screen_table(adata, key="pf_rank_screen", rank=50)  # one row per IC at rank 50 (with is_new)
 pf.pl.rank_screen(adata, save="rank_screen.png")
 pf.tl.gica(adata, n_comps=50, contrast="jade")            # or contrast="picard" (CPU, needs .[picard])
-pf.tl.gica_screen(adata)                                  # the same four metrics on a single fit
-pf.get.screen_table(adata)                                # one row per IC
 pf.tl.gica_stability(adata, schedules=range(1, 6), bootstraps=10,
                      split_mask=pf.alternating_blocks(peak_midpoint_bp, 200_000, group=chrom))
 
@@ -98,7 +95,7 @@ Where results land:
 | `obsm["X_pf_pca"]`, `varm["pf_pca_components"]`, `var["pf_pca_mean"]`, `uns["pf_pca"]` | PCA scores, loadings, residual column means, variance and provenance |
 | `obsm["X_pf_gica"]`, `varm["pf_gica_loadings"]`, `uns["pf_gica"]` | activities (unit SD, positive skew), loadings, whitening `K`, rotation `W`, read-out maps, diagnostics |
 | `uns["pf_gica"]["stability"]` | per-component reliability arrays and a combined `stable` mask |
-| `uns["pf_gica"]["screen"]`, `uns["pf_rank_screen"]` | per-IC screening metrics and rank-screen summary across ranks |
+| `uns["pf_rank_screen"]` | per-IC GLM / match-rank cross-split metrics and rank-screen summary |
 | `var["pf_residual_*"]`, `obs["pf_residual_depth"]`, `uns["pf_residual"]` | null parameters, so `pp.residual_operator` rebuilds the operator without refitting |
 
 ## Conventions worth knowing
@@ -178,7 +175,7 @@ number of partners (one or two) from the refits.
 programfinder/
   pp.py            residual_null, residual_operator, feature_coordinates
   tl/decomposition pca, gica, gica_stability, gica_dependence
-  tl/screen        gica_screen, rank_screen
+  tl/screen        rank_screen, feature_split_glm
   tl/genomic       genomic_autocorr, chromosome_effects, genome_profiles
   pl/genomic, pl/screen   the matching figures
   io.py, get.py
