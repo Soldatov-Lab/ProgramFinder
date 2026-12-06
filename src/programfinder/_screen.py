@@ -55,19 +55,28 @@ def _import_cuglm():
 # 1. GLM hits via cuglm
 # --------------------------------------------------------------------------
 
-def bh_adjust(pvalues):
-    """Benjamini-Hochberg FDR adjustment, preserving NaNs."""
+def bh_adjust(pvalues, *, m=None):
+    """Benjamini-Hochberg FDR adjustment, preserving NaNs.
+
+    Pass ``m >= n_finite`` for conservative genome-wide BH when only a subset of
+    hypotheses was evaluated (treating unfitted hypotheses as ``p = 1``).
+    """
     p = np.asarray(pvalues, dtype=np.float64)
     out = np.full(p.shape, np.nan, dtype=np.float64)
     valid = np.isfinite(p)
-    m = int(valid.sum())
-    if m == 0:
+    n_valid = int(valid.sum())
+    if n_valid == 0:
         return out
+    denom = n_valid if m is None else int(m)
+    if denom < n_valid:
+        raise ValueError(
+            f"BH hypothesis count m={denom} < number of finite p-values {n_valid}"
+        )
     pv = np.clip(p[valid], 0.0, 1.0)
     order = np.argsort(pv, kind="mergesort")
-    ranked = pv[order] * (m / np.arange(1, m + 1, dtype=np.float64))
+    ranked = pv[order] * (denom / np.arange(1, n_valid + 1, dtype=np.float64))
     adjusted = np.clip(np.minimum.accumulate(ranked[::-1])[::-1], 0.0, 1.0)
-    res = np.empty(m, dtype=np.float64)
+    res = np.empty(n_valid, dtype=np.float64)
     res[order] = adjusted
     out[valid] = res
     return out

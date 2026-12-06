@@ -228,37 +228,24 @@ def _fit_centred_operator(
     return cop, frozen
 
 
-def _project_heldout_halves(
-    counts_te,
-    depth_te,
-    V_mod: np.ndarray,
-    mask: np.ndarray,
-    frozen: dict,
-    *,
-    device: str,
-    xp,
-) -> np.ndarray:
-    """Project held-out cells through disjoint feature halves using frozen training null/means.
+def _build_heldout_operator(counts_te, depth_te, frozen: dict, *, device: str):
+    """Build a held-out ``CentredOperator`` from frozen training null parameters and means.
 
     Drops features absent in the training fold (``detection_rate <= 0`` for
-    Bernoulli; zero training counts for NB) from both the test count slice and
-    the loading rows so rare features first observed in held-out cells never
-    abort ``BernoulliResidualOperator`` or trigger unclipped ``1e5`` NB spikes.
+    Bernoulli; zero training counts for NB) so rare features first observed in
+    held-out cells never abort ``BernoulliResidualOperator`` or trigger
+    unclipped ``1e5`` NB spikes. Returns ``(operator_or_None, alive_mask)``.
     """
     counts_sub = counts_te
-    vals = V_mod.astype(np.float32)
-    mask_sub = mask
     mean_sub = frozen["mean"]
 
     if frozen["model"] == "bernoulli":
         rate = np.asarray(frozen["detection_rate"], dtype=np.float64)
         alive = rate > 0.0
         if not alive.any():
-            return np.zeros((counts_sub.shape[0], 2 * vals.shape[1]), dtype=np.float64)
+            return None, alive
         if not alive.all():
             counts_sub = counts_sub[:, alive].tocsr()
-            vals = vals[alive]
-            mask_sub = mask_sub[alive]
             rate = rate[alive]
             mean_sub = mean_sub[alive]
         counts_f32 = counts_sub if counts_sub.dtype == np.float32 else counts_sub.astype(np.float32)
@@ -281,14 +268,12 @@ def _project_heldout_halves(
         alive = (
             np.asarray(frozen["alive"], dtype=bool)
             if "alive" in frozen
-            else np.ones(vals.shape[0], dtype=bool)
+            else np.ones(baseline.shape[0], dtype=bool)
         )
         if not alive.any():
-            return np.zeros((counts_sub.shape[0], 2 * vals.shape[1]), dtype=np.float64)
+            return None, alive
         if not alive.all():
             counts_sub = counts_sub[:, alive].tocsr()
-            vals = vals[alive]
-            mask_sub = mask_sub[alive]
             baseline = baseline[alive]
             dispersion = dispersion[alive]
             mean_sub = mean_sub[alive]
@@ -308,13 +293,30 @@ def _project_heldout_halves(
             clip=frozen["clip"],
             residual=frozen["residual"],
         )
+    return _pca.CentredOperator(op, mean=mean_sub), alive
 
-    held_out = _pca.CentredOperator(op, mean=mean_sub)
+
+def _project_heldout_halves(
+    counts_te,
+    depth_te,
+    V_mod: np.ndarray,
+    mask: np.ndarray,
+    frozen: dict,
+    *,
+    device: str,
+    xp,
+) -> np.ndarray:
+    """Project held-out cells through disjoint feature halves using frozen training null/means."""
+    held_out, alive = _build_heldout_operator(counts_te, depth_te, frozen, device=device)
+    if held_out is None:
+        return np.zeros((counts_te.shape[0], 2 * V_mod.shape[1]), dtype=np.float64)
+    vals = V_mod[alive].astype(np.float32) if not alive.all() else V_mod.astype(np.float32)
+    mask_sub = mask[alive] if not alive.all() else mask
     halves = np.ascontiguousarray(
         np.hstack((vals * mask_sub[:, None], vals * (~mask_sub)[:, None])), dtype=np.float32
     )
     out = np.asarray(to_host(held_out.matmat(halves), xp), dtype=np.float64)
-    del held_out, op
+    del held_out
     _free_gpu(device)
     return out
 
@@ -559,6 +561,11 @@ def joint_pca(
         "provenance": provenance,
         "params": {
             "n_comps": n_comps,
+            "weight_mode": (
+                "weights" if weights is not None else (
+                    "w" if w is not None else ("alpha" if alpha is not None else "default")
+                )
+            ),
             "residual_key": rk_map,
             "noise_n_comps": nc_noise,
             "check_seed": check_seed,
