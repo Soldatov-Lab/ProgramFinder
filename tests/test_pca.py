@@ -1,11 +1,16 @@
 """Explicit centring and the randomized PCA."""
 
+import anndata as ad
 import numpy as np
 import pytest
 from scipy import sparse
 
+import programfinder as pf
 from programfinder import NBResidualOperator
 from programfinder import _pca
+from programfinder._backend import gpu_available
+
+requires_gpu = pytest.mark.skipif(not gpu_available(), reason="CUDA / CuPy not available")
 
 
 class _DenseOperator:
@@ -142,3 +147,169 @@ def test_score_invariant_is_small_for_an_exact_projection():
     err = _pca.score_invariant_frobenius(operator, components.astype(np.float32),
                                          mean.astype(np.float32), scores, np)
     assert err < 1e-4
+
+
+def test_block_krylov_beats_power_on_flat_bulk_spectrum():
+    rng = np.random.default_rng(42)
+    n, p, k_true = 450, 600, 20
+    # Spiked Marchenko-Pastur flat bulk where power iteration converges slowly
+    bulk = rng.standard_normal((n, p)) / np.sqrt(p)
+    u = np.linalg.qr(rng.standard_normal((n, k_true)))[0]
+    v = np.linalg.qr(rng.standard_normal((p, k_true)))[0]
+    # Spikes decaying gently down near the MP bulk edge (~1 + sqrt(n/p) ~ 1.87)
+    s_spikes = np.linspace(3.5, 2.05, k_true)
+    Z = bulk + (u * s_spikes) @ v.T
+    op = _DenseOperator(Z)
+    centred = _pca.CentredOperator(op)
+    exact_scores, _, _ = _exact_pca(Z, k_true)
+
+    res_k = _pca.randomized_pca(
+        centred, k_true, oversample=10, n_power=5, seed=0, xp=np, method="krylov"
+    )
+    res_p = _pca.randomized_pca(
+        centred, k_true, oversample=10, n_power=5, seed=0, xp=np, method="power"
+    )
+    assert res_k["method"] == "krylov" and res_p["method"] == "power"
+
+    m_k = _pca.score_invariant_metrics(centred, res_k["components"], res_k["scores"], np)
+    m_p = _pca.score_invariant_metrics(centred, res_p["components"], res_p["scores"], np)
+    ag_k = _pca.subspace_agreement(exact_scores, res_k["scores"])
+    ag_p = _pca.subspace_agreement(exact_scores, res_p["scores"])
+
+    assert m_k["ritz_residual_max"] < 0.01
+    assert m_k["ritz_residual_max"] < 0.25 * m_p["ritz_residual_max"]
+    assert ag_k["min_canonical_correlation"] > 0.99
+    assert ag_k["min_canonical_correlation"] > ag_p["min_canonical_correlation"]
+
+
+def test_block_krylov_orthogonality_and_rank_deficient_early_stop():
+    rng = np.random.default_rng(11)
+    # 1. Float32 orthogonality of accumulated Krylov basis
+    op = _random_operator(seed=8, n=250, p=120)
+    centred = _pca.CentredOperator(op)
+    Q = _pca._block_krylov_basis(centred, block=12, n_power=5, seed=0, xp=np)
+    gram_err = np.linalg.norm((Q.T @ Q).astype(np.float64) - np.eye(Q.shape[1]))
+    assert gram_err < 1e-4
+
+    # 2. Exact low-rank matrix (rank 3, noise=0) stops early cleanly without NaNs
+    Z_low = rng.standard_normal((160, 3)) @ rng.standard_normal((3, 60))
+    res_low = _pca.randomized_pca(
+        _pca.CentredOperator(_DenseOperator(Z_low)),
+        n_components=6, oversample=10, n_power=6, seed=0, xp=np, method="krylov",
+    )
+    assert res_low["scores"].shape == (160, 3)
+    assert res_low["components"].shape == (3, 60)
+    assert np.isfinite(res_low["scores"]).all()
+    _, _, exact_var = _exact_pca(Z_low, 3)
+    np.testing.assert_allclose(res_low["explained_variance"], exact_var, rtol=1e-4)
+
+    # 3. Identically zero operator returns empty basis without crashing
+    res_zero = _pca.randomized_pca(
+        _pca.CentredOperator(_DenseOperator(np.zeros((40, 20), np.float32))),
+        n_components=4, oversample=4, n_power=3, seed=0, xp=np, method="krylov",
+    )
+    assert res_zero["scores"].shape == (40, 0) and res_zero["sketch_rank"] == 0
+
+    # 4. Tiny matrix caps cleanly at min(n, p)
+    Z_tiny = rng.standard_normal((14, 10))
+    res_tiny = _pca.randomized_pca(
+        _pca.CentredOperator(_DenseOperator(Z_tiny)),
+        n_components=4, oversample=20, n_power=10, seed=0, xp=np, method="krylov",
+    )
+    exact_tiny, _, _ = _exact_pca(Z_tiny, 4)
+    tiny_agree = _pca.subspace_agreement(exact_tiny, res_tiny["scores"])
+    assert tiny_agree["min_canonical_correlation"] > 0.999
+
+    # 5. Memory budget fallback to power emits UserWarning
+    with pytest.warns(UserWarning, match="falling back to method='power'"):
+        res_fb = _pca.randomized_pca(
+            centred, n_components=6, oversample=10, n_power=4,
+            seed=0, xp=np, method="krylov", max_krylov_bytes=1024,
+        )
+    assert res_fb["method"] == "power" and res_fb["scores"].shape == (250, 6)
+
+    with pytest.raises(ValueError, match="method"):
+        _pca.randomized_pca(centred, 4, method="unknown")
+
+
+def test_ritz_residuals_exact_and_convergence_warning():
+    rng = np.random.default_rng(19)
+    n, p = 260, 320
+    X = sparse.csr_matrix(rng.poisson(1.2, size=(n, p)).astype(np.float32))
+    adata = ad.AnnData(X=X)
+    pf.pp.residual_null(adata, model="nb", depth_bins=6, device="cpu")
+
+    # Under-converged power run triggers UserWarning and matches exact dense Ritz residuals
+    with pytest.warns(UserWarning, match="under-converged"):
+        pf.tl.pca(
+            adata, n_comps=20, oversample=2, n_power=1, method="power",
+            ritz_warn_tol=0.05, probe_blocks=0, seed=0, device="cpu", key_added="p_bad",
+        )
+    prov_bad = adata.uns["p_bad"]["provenance"]
+    assert adata.uns["p_bad"]["params"]["pca_method"] == "power"
+    assert prov_bad["ritz_residual_max"] > 0.05
+    assert prov_bad["ritz_residual_per_pc"].shape == (20,)
+
+    # Verify per-PC Ritz residual matches exact ||Z_c v_j - s_j u_j|| / ||Z_c v_j||
+    op = pf.pp.residual_operator(adata, device="cpu")
+    Zc = op.dense_binned()[0].astype(np.float64)
+    Zc -= Zc.mean(axis=0, keepdims=True)
+    V = adata.varm["p_bad_components"].astype(np.float64)
+    S = adata.obsm["X_p_bad"].astype(np.float64)
+    exp_proj = Zc @ V
+    exact_ritz = np.linalg.norm(S - exp_proj, axis=0) / np.linalg.norm(exp_proj, axis=0)
+    np.testing.assert_allclose(prov_bad["ritz_residual_per_pc"], exact_ritz, atol=1e-4)
+
+    # ritz_warn_tol=None silences the warning on the exact same under-converged call
+    pf.tl.pca(
+        adata, n_comps=20, oversample=2, n_power=1, method="power",
+        ritz_warn_tol=None, probe_blocks=0, seed=0, device="cpu", key_added="p_quiet",
+    )
+
+    # Default Block Krylov converges cleanly with no warning
+    pf.tl.pca(
+        adata, n_comps=20, probe_blocks=0, seed=0, device="cpu", key_added="p_krylov"
+    )
+    prov_k = adata.uns["p_krylov"]["provenance"]
+    assert adata.uns["p_krylov"]["params"]["pca_method"] == "krylov"
+    assert prov_k["ritz_residual_max"] < 0.01
+
+    # Joint PCA also records Ritz provenance and warns when under-converged
+    adata2 = adata.copy()
+    with pytest.warns(UserWarning, match="under-converged"):
+        j_bad = pf.tl.joint_pca(
+            {"m0": adata, "m1": adata2}, n_comps=20, w=0.5,
+            noise_energy={"m0": 10.0, "m1": 10.0}, oversample=2, n_power=0,
+            method="power", ritz_warn_tol=0.05, device="cpu",
+        )
+    assert j_bad.uns["pf_joint_pca"]["provenance"]["ritz_residual_max"] > 0.05
+    j_ok = pf.tl.joint_pca(
+        {"m0": adata, "m1": adata2}, n_comps=20, w=0.5,
+        noise_energy={"m0": 10.0, "m1": 10.0}, device="cpu",
+    )
+    assert j_ok.uns["pf_joint_pca"]["params"]["pca_method"] == "krylov"
+    assert j_ok.uns["pf_joint_pca"]["provenance"]["ritz_residual_max"] < 0.01
+
+
+@requires_gpu
+def test_block_krylov_gpu_matches_cpu():
+    import cupy as cp
+
+    rng = np.random.default_rng(23)
+    counts = sparse.csr_matrix(rng.poisson(1.5, size=(300, 200)).astype(np.float32))
+    depth = np.asarray(counts.sum(axis=1)).ravel().astype(np.float64)
+    sf = depth / depth.mean()
+    op_c = _pca.CentredOperator(
+        NBResidualOperator(counts, size_factors=sf, depth_bins=8, device="cpu")
+    )
+    op_g = _pca.CentredOperator(
+        NBResidualOperator(counts, size_factors=sf, depth_bins=8, device="gpu")
+    )
+    rc = _pca.randomized_pca(op_c, 12, oversample=12, n_power=8, seed=0, xp=np, method="krylov")
+    rg = _pca.randomized_pca(op_g, 12, oversample=12, n_power=8, seed=0, xp=cp, method="krylov")
+    agree = _pca.subspace_agreement(rc["scores"], rg["scores"])
+    assert agree["min_canonical_correlation"] > 0.999
+    np.testing.assert_allclose(rc["explained_variance"], rg["explained_variance"], rtol=1e-3)
+    mc = _pca.score_invariant_metrics(op_c, rc["components"], rc["scores"], np)
+    mg = _pca.score_invariant_metrics(op_g, rg["components"], rg["scores"], cp)
+    assert mc["ritz_residual_max"] < 1e-3 and mg["ritz_residual_max"] < 1e-3

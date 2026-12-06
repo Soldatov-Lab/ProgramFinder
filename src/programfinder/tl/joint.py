@@ -328,7 +328,8 @@ def _estimate_modality_noise_energies(
     noise_n_comps: int = 100,
     n_noise: int = 64,
     oversample: int = 20,
-    n_power: int = 7,
+    n_power: int = 10,
+    pca_method: str = "krylov",
     seed: int = 0,
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Estimate bulk noise energy per modality outside leading active-operator PCs + samples."""
@@ -348,7 +349,8 @@ def _estimate_modality_noise_energies(
         if k_m < 1:
             continue
         p = _pca.randomized_pca(
-            blocks[m], k_m, oversample=oversample, n_power=n_power, seed=seed, xp=xp
+            blocks[m], k_m, oversample=oversample, n_power=n_power,
+            seed=seed, xp=xp, method=pca_method,
         )
         sv = np.asarray(p["singular_values"], dtype=np.float64)
         avoid_parts.append(np.asarray(p["scores"], dtype=np.float64) / np.maximum(sv, 1e-12))
@@ -428,7 +430,9 @@ def joint_pca(
     n_noise: int = 64,
     noise_n_comps: int | None = None,
     oversample: int = 20,
-    n_power: int = 7,
+    n_power: int = 10,
+    method: str = "krylov",
+    ritz_warn_tol: float | None = 0.05,
     seed: int = 0,
     check_seed: int | None = None,
     device: str = "auto",
@@ -486,6 +490,7 @@ def joint_pca(
             n_noise=n_noise,
             oversample=oversample,
             n_power=n_power,
+            pca_method=method,
             seed=seed,
         )
     else:
@@ -501,19 +506,26 @@ def joint_pca(
         names=names,
     )
     fit = _pca.randomized_pca(
-        stacked, n_comps, oversample=oversample, n_power=n_power, seed=seed, xp=xp
+        stacked, n_comps, oversample=oversample, n_power=n_power,
+        seed=seed, xp=xp, method=method,
     )
 
     provenance: dict = {"centring_residual": centring_residuals}
     if check_seed is not None:
         other = _pca.randomized_pca(
-            stacked, n_comps, oversample=oversample, n_power=n_power, seed=check_seed, xp=xp
+            stacked, n_comps, oversample=oversample, n_power=n_power,
+            seed=check_seed, xp=xp, method=fit["method"],
         )
         provenance["independent_sketch_agreement"] = {
             "check_seed": int(check_seed),
             **_pca.subspace_agreement(fit["scores"], other["scores"]),
         }
         del other
+    ritz = _pca.score_invariant_metrics(stacked, fit["components"], fit["scores"], xp)
+    provenance.update(ritz)
+    _pca.warn_ritz_residuals(
+        ritz, ritz_warn_tol, method=fit["method"], n_power=n_power, oversample=oversample
+    )
 
     scores = np.asarray(fit["scores"], dtype=np.float64)
     sv = np.asarray(fit["singular_values"], dtype=np.float64)
@@ -570,7 +582,9 @@ def joint_pca(
             "noise_n_comps": nc_noise,
             "check_seed": check_seed,
             "oversample": int(oversample),
+            "sketch_rank": fit["sketch_rank"],
             "n_power": int(n_power),
+            "pca_method": fit["method"],
             "seed": int(seed),
             "n_noise": int(n_noise),
             "sample_key": sample_key,
@@ -652,7 +666,8 @@ def mcv_weight_sweep(
     n_noise: int = 64,
     noise_n_comps: int = 100,
     oversample: int = 20,
-    n_power: int = 7,
+    n_power: int = 10,
+    pca_method: str = "krylov",
     seed: int = 42,
     pca_seed: int = 0,
     device: str = "auto",
@@ -751,7 +766,8 @@ def mcv_weight_sweep(
     bases: dict[int | str, np.ndarray] = {}
     for idx_end, op_end in ((0, rna_tr_op), (len(w_grid) - 1, atac_tr_op)):
         p = _pca.randomized_pca(
-            op_end, n_comps, oversample=oversample, n_power=n_power, seed=pca_seed, xp=xp
+            op_end, n_comps, oversample=oversample, n_power=n_power,
+            seed=pca_seed, xp=xp, method=pca_method,
         )
         sv = np.asarray(p["singular_values"], dtype=np.float64)
         Q = np.asarray(p["scores"], dtype=np.float64) / np.maximum(sv[None, :], 1e-12)
@@ -783,7 +799,8 @@ def mcv_weight_sweep(
         w_a = float(np.sqrt(w_val) / np.sqrt(noise_atac_tr))
         stacked = _joint.StackedOperator([rna_tr_op, atac_tr_op], [w_r, w_a], names=("rna", "atac"))
         p = _pca.randomized_pca(
-            stacked, n_comps, oversample=oversample, n_power=n_power, seed=pca_seed, xp=xp
+            stacked, n_comps, oversample=oversample, n_power=n_power,
+            seed=pca_seed, xp=xp, method=pca_method,
         )
         sv = np.asarray(p["singular_values"], dtype=np.float64)
         Q = np.asarray(p["scores"], dtype=np.float64) / np.maximum(sv[None, :], 1e-12)
@@ -1000,6 +1017,7 @@ def mcv_weight_sweep(
             "noise_n_comps": int(nc_avoid),
             "oversample": int(oversample),
             "n_power": int(n_power),
+            "pca_method": pca_method,
             "seed": int(seed),
             "pca_seed": int(pca_seed),
             "device": dev,
@@ -1040,6 +1058,7 @@ def _run_rank_scan(
     plateau_gain: float,
     oversample: int,
     n_power: int,
+    pca_method: str,
     seed: int,
     pca_seed: int,
     device: str,
@@ -1121,7 +1140,8 @@ def _run_rank_scan(
             )
         )
         pca = _pca.randomized_pca(
-            pca_op, max_rank, oversample=oversample, n_power=n_power, seed=pca_seed, xp=xp
+            pca_op, max_rank, oversample=oversample, n_power=n_power,
+            seed=pca_seed, xp=xp, method=pca_method,
         )
         V = np.asarray(pca["components"], dtype=np.float64).T
         fold_singular_values.append(np.asarray(pca["singular_values"], dtype=np.float64))
@@ -1228,6 +1248,7 @@ def _run_rank_scan(
             "plateau_gain": float(plateau_gain),
             "oversample": int(oversample),
             "n_power": int(n_power),
+            "pca_method": pca_method,
             "seed": int(seed),
             "pca_seed": int(pca_seed),
             "device": dev,
@@ -1273,7 +1294,8 @@ def joint_rank_scan(
     n_noise: int = 64,
     noise_n_comps: int = 100,
     oversample: int = 20,
-    n_power: int = 7,
+    n_power: int = 10,
+    pca_method: str = "krylov",
     seed: int = 0,
     pca_seed: int = 0,
     device: str = "auto",
@@ -1312,6 +1334,7 @@ def joint_rank_scan(
             n_noise=n_noise,
             oversample=oversample,
             n_power=n_power,
+            pca_method=pca_method,
             seed=pca_seed,
         )
         del rna_full, atac_full
@@ -1345,6 +1368,7 @@ def joint_rank_scan(
         plateau_gain=plateau_gain,
         oversample=oversample,
         n_power=n_power,
+        pca_method=pca_method,
         seed=seed,
         pca_seed=pca_seed,
         device=dev,
@@ -1392,7 +1416,8 @@ def rank_scan(
     plateau_gain: float = 1.0,
     residual_key: str = "pf_residual",
     oversample: int = 20,
-    n_power: int = 7,
+    n_power: int = 10,
+    pca_method: str = "krylov",
     seed: int = 0,
     pca_seed: int = 0,
     device: str = "auto",
@@ -1441,6 +1466,7 @@ def rank_scan(
         plateau_gain=plateau_gain,
         oversample=oversample,
         n_power=n_power,
+        pca_method=pca_method,
         seed=seed,
         pca_seed=pca_seed,
         device=device,

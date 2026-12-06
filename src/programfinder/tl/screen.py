@@ -75,7 +75,11 @@ def _pca_sketch_params(adata, use_key):
         if use_key in adata.uns and isinstance(adata.uns[use_key], dict)
         else {}
     )
-    return int(pca_params.get("oversample", 20)), int(pca_params.get("n_power", 7))
+    return (
+        int(pca_params.get("oversample", 20)),
+        int(pca_params.get("n_power", 10)),
+        str(pca_params.get("pca_method", "krylov")),
+    )
 
 
 def _resolve_glm_inputs(
@@ -241,7 +245,7 @@ def _run_cross_split_screen(
 
     use_layer = res_spec["layer"] if layer is None else layer
     counts_csr = _counts(adata, use_layer).tocsr()
-    oversample, n_power = _pca_sketch_params(adata, use_key)
+    oversample, n_power, pca_method = _pca_sketch_params(adata, use_key)
     xp, _ = _backend(device)
     ica_kw = {
         "contrast": contrast,
@@ -265,7 +269,8 @@ def _run_cross_split_screen(
             )
         )
         pca = _pca.randomized_pca(
-            op, max_r, oversample=oversample, n_power=n_power, seed=half_seed, xp=xp
+            op, max_r, oversample=oversample, n_power=n_power,
+            seed=half_seed, xp=xp, method=pca_method,
         )
         return (
             op,
@@ -508,7 +513,7 @@ def rank_screen(
                 res_spec=res_spec,
                 device=dev,
             )
-            oversample, n_power = _pca_sketch_params(adata, use_key)
+            oversample, n_power, pca_method = _pca_sketch_params(adata, use_key)
             xp, _ = _backend(dev)
             pca_fit = _pca.randomized_pca(
                 _pca.CentredOperator(op_fit),
@@ -517,6 +522,7 @@ def rank_screen(
                 n_power=n_power,
                 seed=seed,
                 xp=xp,
+                method=pca_method,
             )
             scores_all = np.asarray(pca_fit["scores"], dtype=np.float64)
             comps_all = np.asarray(pca_fit["components"], dtype=np.float64)
@@ -925,7 +931,8 @@ def _fit_fold_basis(
     """Refit null, PCA, and gICA strictly on ``tr_idx`` and project held-out ``te_idx``."""
     K = stored_act.shape[1]
     oversample = int(pca_params.get("oversample", 20))
-    n_power = int(pca_params.get("n_power", 7))
+    n_power = int(pca_params.get("n_power", 10))
+    pca_method = str(pca_params.get("pca_method", "krylov"))
     gparams = gica_spec.get("params", {})
     contrast = str(gica_spec.get("contrast", "jade"))
     obj_weights = gparams.get("modality_weights")
@@ -962,6 +969,7 @@ def _fit_fold_basis(
                 n_noise=n_noise,
                 oversample=oversample,
                 n_power=n_power,
+                pca_method=pca_method,
                 seed=int(seed) + f_idx,
             )
             if w_mode == "alpha" or (w_mode is None and jp.get("w") is None):
@@ -991,7 +999,8 @@ def _fit_fold_basis(
 
     xp = op_tr_full._xp
     pca_tr = _pca.randomized_pca(
-        op_tr_full, K, oversample=oversample, n_power=n_power, seed=int(seed) + f_idx, xp=xp
+        op_tr_full, K, oversample=oversample, n_power=n_power,
+        seed=int(seed) + f_idx, xp=xp, method=pca_method,
     )
     P_tr = np.asarray(pca_tr["components"], dtype=np.float64)
     Z_tr = np.asarray(pca_tr["scores"], dtype=np.float64)

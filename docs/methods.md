@@ -42,6 +42,33 @@ damping rare-gene single-cell bursts while preserving genuine subpopulations of
 $\ge 12$ cells. On PBMC3k ($N = 2{,}700$), `clip="auto"` resolves to `15.0` and
 clips only ~0.07% of non-zero entries.
 
+## Randomized Block Krylov PCA and Ritz residuals
+
+{func}`~programfinder.tl.pca` and {func}`~programfinder.tl.joint_pca` default to
+**Randomized Block Krylov** (`method="krylov"`, `oversample=20`, `n_power=10`,
+Musco & Musco 2015) with CGS2 block re-orthogonalization instead of subspace
+power iteration (`method="power"`, retained for comparison and automatic GPU
+memory fallback):
+
+- Rather than discarding intermediate iterates, Block Krylov accumulates all
+  $q + 1$ orthonormalized blocks
+  $[Z_c \Omega,\; (Z_c Z_c^\top) Z_c \Omega,\; \dots,\; (Z_c Z_c^\top)^q Z_c \Omega]$
+  with double classical Gram–Schmidt re-orthogonalization and rank-deficiency
+  early stopping, converging much faster on large flat-bulk spectra.
+- On GPU, if the Krylov basis and projection exceed 60% of free VRAM,
+  {func}`~programfinder.randomized_pca` falls back automatically to
+  `method="power"` with a `UserWarning`.
+- Because $Z_c^\top u_j = s_j v_j$ is exact for any Rayleigh–Ritz SVD of
+  $Q^\top Z_c$, the per-component Ritz residual
+
+$$r_j = \frac{\|Z_c v_j - s_j u_j\|_2}{\|Z_c v_j\|_2}$$
+
+  measures exact out-of-sketch leakage for each PC in a single `matmat` pass.
+  Both `tl.pca` and `tl.joint_pca` record `ritz_residual_per_pc`,
+  `ritz_residual_max`, and `ritz_residual_tail_median` under
+  `uns[key]["provenance"]` and emit a `UserWarning` if
+  `ritz_residual_max > ritz_warn_tol` (default `0.05`).
+
 ## Rank selection: GLM plateau & cell-split cross-projection ICA
 
 {func}`~programfinder.tl.rank_screen` offers two complementary, leak-free rank
