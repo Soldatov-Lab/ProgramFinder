@@ -163,6 +163,18 @@ def test_core_helpers_covariance_null_bh_and_meta_combine():
     assert meta["status"].tolist() == [0, 0, 1]
     assert np.all(meta["qvalue"][:2, 0] >= meta["pvalue"][:2, 0] - 1e-12)
 
+    # Tail confirmation divides by full requested tail size m_take (not just fitted subset)
+    L_tail = np.arange(10, 0, -1, dtype=np.float64)[:, None]
+    glm_one = {
+        "features": np.array([0], dtype=np.int64),
+        "coef": np.array([[2.0]], dtype=np.float32),
+        "qvalue": np.array([[1e-4]], dtype=np.float64),
+    }
+    tm = tl_screen._tail_glm_metrics(
+        L_tail, np.ones(10, dtype=bool), glm_one, m_glm=10, alpha=0.05, min_abs_coef=0.4
+    )
+    assert tm["glm_frac_pos"][0] == pytest.approx(0.1)
+
 
 def test_feature_split_activities_single_pass_unimodal_and_stacked(planted_multiome):
     rna, atac, _ = planted_multiome
@@ -280,19 +292,26 @@ def test_unimodal_same_cell_cv_scope_all_vector_disp_and_h5ad(planted_nb, tmp_pa
     assert tbl_all.loc[~tbl_all["sample_level"], "n_sig"].min() >= 15
 
     # Scalar float dispersion persisted accurately as float (not "array") + custom half_a
+    # + caller CSC float32 layer with explicit zeros must NOT be mutated in-place
+    ad_csc = adata.copy()
+    csc_orig = ad_csc.X.tocsc().astype(np.float32)
+    csc_orig.data[0] = 0.0
+    ad_csc.layers["raw_csc"] = csc_orig
+    nnz_before = ad_csc.layers["raw_csc"].nnz
     half_custom = (np.arange(adata.n_vars) % 2) == 0
     pf.tl.feature_split_glm(
-        adata, cv_folds=0, dispersion=0.05, half_a=half_custom,
+        ad_csc, layer="raw_csc", cv_folds=0, dispersion=0.05, half_a=half_custom,
         min_feature_nuclei=20, m_union=20, m_glm=15, key_added="fs_scalar", device="cpu",
     )
-    sc_params = adata.uns["pf_gica"]["fs_scalar"]["params"]
+    assert ad_csc.layers["raw_csc"].nnz == nnz_before
+    sc_params = ad_csc.uns["pf_gica"]["fs_scalar"]["params"]
     assert sc_params["dispersion"] == pytest.approx(0.05)
     assert sc_params["link"] is None
     assert sc_params["split_mode"] == "custom"
-    # Explicit link on NB is rejected by cuglm rather than silently ignored
+    # Explicit link on NB fails fast before CV refits
     with pytest.raises(ValueError, match="link"):
         pf.tl.feature_split_glm(
-            adata, cv_folds=0, link="log", min_feature_nuclei=20,
+            adata, cv_folds=2, link="log", min_feature_nuclei=20,
             m_union=20, m_glm=15, key_added="fs_badlink", device="cpu",
         )
 
@@ -326,16 +345,19 @@ def test_joint_multimodal_cv_dead_training_features_and_bernoulli_fallback(plant
         modality_weights="balanced", device="cpu",
     )
 
-    # Joint CV on both RNA (NB + dead gene) and ATAC (binomial + cloglog + dead peak)
+    # Joint CV on RNA (NB + dead gene, sample_key=None still replays joint_pca's sample_key,
+    # and shared CV null_max_features=6 caps pooled null features to <= 6 across all folds)
     pf.tl.feature_split_glm(
         joint_m, adatas={"rna": rna_m, "atac": atac_m}, modality="rna",
-        sample_key="sample", scope="top_union", min_feature_nuclei=20,
-        m_union=30, m_glm=20, cv_folds=2, null=True, device="cpu",
+        sample_key=None, scope="top_union", min_feature_nuclei=20,
+        m_union=30, m_glm=20, cv_folds=2, null=True, null_max_features=6, device="cpu",
     )
     t_rna = pf.get.feature_split_glm_table(joint_m, modality="rna")
     assert t_rna["cv_train_r"].min() > 0.75
     assert t_rna["glm_frac"].min() >= 0.65
     assert t_rna["null_n_sig"].max() <= 3
+    assert joint_m.uns["pf_gica"]["feature_split_glm_rna"]["null"]["n_features_fitted"] <= 6
+    assert joint_m.uns["pf_gica"]["feature_split_glm_rna"]["params"]["null_max_features"] == 6
 
     pf.tl.feature_split_glm(
         joint_m, adatas={"rna": rna_m, "atac": atac_m}, modality="atac",

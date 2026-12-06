@@ -422,4 +422,5 @@ def fit_feature_split_glm(
         "status": status_all,
         "built_half": built_all,
         "n_tested_genome": n_genome,
+        "was_capped": bool(was_capped),
     }
