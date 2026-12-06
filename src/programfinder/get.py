@@ -96,63 +96,65 @@ def _fmt_partner(indices):
     return [f"c{p}" if p >= 0 else "" for p in np.asarray(indices, dtype=np.int64)]
 
 
-def screen_table(adata, key="pf_gica", *, rank=None):
-    """One row per IC with all four rank-screening metrics.
+def screen_table(adata, key="pf_rank_screen", *, rank=None, method=None):
+    """Per-IC GLM table or per-match-rank cross-split table from ``tl.rank_screen``.
 
-    For a single-fit ``tl.gica_screen`` pass ``key="pf_gica"`` (default) and
-    ``rank=None``. For a multi-rank ``tl.rank_screen`` pass
-    ``key="pf_rank_screen"`` and the integer ``rank`` of interest.
+    Parameters
+    ----------
+    adata : AnnData
+        AnnData on which :func:`programfinder.tl.rank_screen` was run.
+    key : str, default ``"pf_rank_screen"``
+        Key under ``adata.uns``.
+    rank : int or None
+        Screened rank to inspect; defaults to ``adata.uns[key]["plateau_rank"]``.
+    method : ``"glm"``, ``"cross_split"``, or ``None``
+        Which screening table to return. ``None`` selects ``"glm"`` when GLM
+        results are present, otherwise ``"cross_split"``. Pass
+        ``method="cross_split"`` to inspect the cross-split match-rank order
+        statistics on a ``method="both"`` run.
     """
     import pandas as pd
 
-    if key not in adata.uns:
-        raise KeyError(f"adata.uns[{key!r}] not found")
+    if key not in adata.uns or "per_rank" not in adata.uns[key]:
+        raise KeyError(f"no rank screen under {key!r}; run tl.rank_screen first")
     spec = adata.uns[key]
-    if rank is not None:
-        if "per_rank" not in spec:
-            raise KeyError(f"no per_rank screen under {key!r}; run tl.rank_screen first")
-        rkey = str(int(rank))
-        if rkey not in spec["per_rank"]:
-            available = sorted(int(k) for k in spec["per_rank"])
-            raise KeyError(f"rank {rank} not in {key!r}; available ranks: {available}")
-        scr = spec["per_rank"][rkey]
-    else:
-        if "screen" not in spec:
-            raise KeyError(f"no screen results under {key!r}; run tl.gica_screen first")
-        scr = spec["screen"]
+    if rank is None:
+        rank = int(spec["plateau_rank"])
+    rkey = str(int(rank))
+    if rkey not in spec["per_rank"]:
+        available = sorted(int(k) for k in spec["per_rank"])
+        raise KeyError(f"rank {rank} not in {key!r}; available ranks: {available}")
+    scr = spec["per_rank"][rkey]
 
-    if "glm_n_hits" in scr:
+    if method is None:
+        method = "glm" if "glm_n_hits" in scr else "cross_split"
+    if method not in ("glm", "cross_split"):
+        raise ValueError(f"method must be 'glm', 'cross_split', or None, got {method!r}")
+
+    if method == "glm":
+        if "glm_n_hits" not in scr:
+            raise KeyError(f"no GLM screen results under {key!r} at rank {rank}")
         cols = {
             "glm_n_hits": np.asarray(scr["glm_n_hits"], dtype=np.int64),
             "glm_pass": np.asarray(scr["glm_pass"], dtype=bool),
+            "is_new": np.asarray(scr["is_new"], dtype=bool),
+            "prev_match": _fmt_partner(scr["prev_match"]),
+            "prev_match_r": np.asarray(scr["prev_match_r"], dtype=np.float64),
+            "prev_max_abs_r": np.asarray(scr["prev_max_abs_r"], dtype=np.float64),
         }
-        if "merge_effective_rank" in scr:
-            for c in ("merge_effective_rank", "merge_mean_abs_corr", "loading_coherence",
-                      "loading_coherence_z"):
-                cols[c] = np.asarray(scr[c], dtype=np.float64)
-            cols["split_partner"] = _fmt_partner(scr["split_partner"])
-            if "split_partner_r" in scr:
-                cols["split_partner_r"] = np.asarray(scr["split_partner_r"], dtype=np.float64)
-            cols["split_max_abs_r"] = np.asarray(scr["split_max_abs_r"], dtype=np.float64)
-            cols["split_mask"] = np.asarray(scr["split_mask"], dtype=bool)
-            cols["knn_coherence"] = np.asarray(scr["knn_coherence"], dtype=np.float64)
-            cols["salt_and_pepper"] = np.asarray(scr["salt_and_pepper"], dtype=bool)
-        if "is_new" in scr:
-            cols["is_new"] = np.asarray(scr["is_new"], dtype=bool)
-            cols["prev_match"] = _fmt_partner(scr["prev_match"])
-            cols["prev_match_r"] = np.asarray(scr["prev_match_r"], dtype=np.float64)
-            cols["prev_max_abs_r"] = np.asarray(scr["prev_max_abs_r"], dtype=np.float64)
         n = len(scr["glm_n_hits"])
-    elif "cross_split_mean_r_sym" in scr:
-        cols = {
-            c: np.asarray(scr[c], dtype=np.float64)
-            for c in ("cross_split_mean_r_sym", "cross_split_std_r_sym", "cross_split_mean_r_min")
-        }
-        cols["cross_split_pass"] = np.asarray(scr["cross_split_pass"], dtype=bool)
-        n = len(scr["cross_split_mean_r_sym"])
-    else:
-        raise KeyError(f"unrecognized screen payload under {key!r}")
-    return pd.DataFrame(cols, index=[f"c{k}" for k in range(n)])
+        return pd.DataFrame(cols, index=pd.Index([f"c{k}" for k in range(n)], name="ic"))
+
+    if "cross_split_mean_r_sym" not in scr:
+        raise KeyError(f"no cross-split screen results under {key!r} at rank {rank}")
+    cols = {
+        c: np.asarray(scr[c], dtype=np.float64)
+        for c in ("cross_split_mean_r_sym", "cross_split_std_r_sym", "cross_split_mean_r_min")
+    }
+    cols["cross_split_pass"] = np.asarray(scr["cross_split_pass"], dtype=bool)
+    n = len(scr["cross_split_mean_r_sym"])
+    index = pd.Index([f"match_{k + 1}" for k in range(n)], name="match_rank")
+    return pd.DataFrame(cols, index=index)
 
 
 _RANK_SCREEN_ALL_COLUMNS = (
@@ -164,19 +166,6 @@ _RANK_SCREEN_ALL_COLUMNS = (
     "frac_cross_split_pass",
     "median_cross_split_r",
     "min_cross_split_r",
-    "mean_merge_effective_rank",
-    "median_merge_effective_rank",
-    "max_merge_effective_rank",
-    "median_loading_coherence",
-    "median_loading_coherence_z",
-    "max_split_abs_r",
-    "median_split_abs_r",
-    "median_split_partner_r",
-    "n_split",
-    "median_knn_coherence",
-    "min_knn_coherence",
-    "n_salt_and_pepper",
-    "n_clean",
 )
 
 _RANK_SCREEN_NEW_COLUMNS = (
@@ -184,19 +173,6 @@ _RANK_SCREEN_NEW_COLUMNS = (
     "new_n_glm_pass",
     "new_frac_glm_pass",
     "new_median_glm_hits",
-    "new_mean_merge_effective_rank",
-    "new_median_merge_effective_rank",
-    "new_max_merge_effective_rank",
-    "new_median_loading_coherence",
-    "new_median_loading_coherence_z",
-    "new_max_split_abs_r",
-    "new_median_split_abs_r",
-    "new_median_split_partner_r",
-    "new_n_split",
-    "new_median_knn_coherence",
-    "new_min_knn_coherence",
-    "new_n_salt_and_pepper",
-    "new_n_clean",
     "new_median_prev_max_r",
     "carried_min_match_r",
 )
