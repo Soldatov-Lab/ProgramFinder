@@ -1,6 +1,8 @@
-# Read the Docs: build the Sphinx docs with uv (no GPU needed). The docs group
-# alone is installed: ProgramFinder depends on cuglm through a local path, and
-# conf.py imports programfinder from src with GPU/optional packages mocked.
+# Read the Docs: build the Sphinx docs with uv (no GPU needed). Only the docs
+# group is installed, with `uv pip install --group` rather than `uv sync`: sync
+# resolves the whole project, including the `glm` extra (cuglm, a private git
+# repo RTD cannot clone). conf.py imports programfinder from src with
+# GPU/optional packages mocked.
 version: 2
 submodules:
   include: all
@@ -16,7 +18,7 @@ build:
     create_environment:
       - uv venv "${READTHEDOCS_VIRTUALENV_PATH}"
     install:
-      - UV_PROJECT_ENVIRONMENT="${READTHEDOCS_VIRTUALENV_PATH}" uv sync --no-default-groups --only-group docs
+      - VIRTUAL_ENV="${READTHEDOCS_VIRTUALENV_PATH}" uv pip install --group docs
 sphinx:
   configuration: docs/conf.py
   fail_on_warning: true
