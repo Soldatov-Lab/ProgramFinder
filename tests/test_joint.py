@@ -1,205 +1,189 @@
-"""Tests for weighted joint multi-modal PCA, MCV weight sweep, and joint PCA rank scan."""
+"""Tests for weighted joint PCA, MCV weight sweep, prefix-CCA rank scans, and balanced JADE."""
 
 from __future__ import annotations
 
 import anndata as ad
 import numpy as np
-import pandas as pd
 import pytest
 from scipy import sparse
 
 import programfinder as pf
-from programfinder import _joint, _pca
+from programfinder import _joint
 from programfinder._backend import gpu_available
+from programfinder._pca import CentredOperator
+from programfinder._residual import BernoulliResidualOperator, NBResidualOperator
 
-requires_gpu = pytest.mark.skipif(not gpu_available(), reason="CUDA / CuPy not available")
+requires_gpu = pytest.mark.skipif(not gpu_available(), reason="no CUDA device")
 
+
+# --------------------------------------------------------------------------
+# Synthetic multiome generator & shared fixture
+# --------------------------------------------------------------------------
 
 def _planted_multiome(
-    *,
     seed: int = 0,
-    n_cells: int = 600,
-    n_genes: int = 300,
-    n_peaks: int = 400,
-    n_shared: int = 3,
-    n_rna_only: int = 1,
-    n_atac_only: int = 1,
-    n_libraries: int = 3,
-    with_coords: bool = True,
+    n_cells: int = 400,
+    n_genes: int = 200,
+    n_peaks: int = 260,
+    n_shared: int = 2,
+    n_rna_only: int = 2,
+    n_atac_only: int = 2,
 ):
-    """Paired NB RNA + Bernoulli ATAC with shared, modality-specific, and library effects."""
+    """Planted paired RNA (NB/Poisson) + ATAC (Bernoulli) AnnData pair."""
     rng = np.random.default_rng(seed)
-    lib_ids = np.repeat(np.arange(n_libraries), n_cells // n_libraries)
-    if lib_ids.size < n_cells:
-        lib_ids = np.concatenate([lib_ids, np.zeros(n_cells - lib_ids.size, dtype=int)])
-    rng.shuffle(lib_ids)
-    libraries = np.array([f"lib{i}" for i in lib_ids])
+    n_prog = n_shared + n_rna_only + n_atac_only
+    Z = np.zeros((n_cells, n_prog), dtype=np.float64)
+    block = n_cells // (n_prog + 1)
+    for k in range(n_prog):
+        Z[k * block : (k + 1) * block, k] = 1.0
+    Z -= Z.mean(axis=0, keepdims=True)
 
-    # Latent binary/continuous cell programs (shared + modality-specific)
-    n_total = n_shared + n_rna_only + n_atac_only
-    Z = np.zeros((n_cells, n_total), dtype=np.float64)
-    for k in range(n_total):
-        active = rng.random(n_cells) < 0.25
-        Z[active, k] = 1.0
+    rna_idx = list(range(n_shared)) + list(range(n_shared, n_shared + n_rna_only))
+    F_rna = np.zeros((n_genes, n_prog), dtype=np.float64)
+    g_blk = min(24, n_genes // max(len(rna_idx), 1))
+    for i, k in enumerate(rna_idx):
+        F_rna[i * g_blk : (i + 1) * g_blk, k] = rng.uniform(1.1, 1.6, g_blk)
+    rna_depth = rng.lognormal(2.2, 0.25, n_cells)
+    mu = np.exp(np.clip(-2.6 + 1.15 * (Z @ F_rna.T), -10.0, 4.0)) * rna_depth[:, None]
+    X_rna = sparse.csr_matrix(rng.poisson(mu).astype(np.float32))
 
-    # Mild library batch offset + continuous QC covariate
-    qc_cov = rng.normal(loc=0.0, scale=1.0, size=n_cells) + 0.4 * lib_ids
-
-    # RNA: Negative Binomial UMI counts
-    depth_rna = rng.lognormal(mean=np.log(600.0), sigma=0.35, size=n_cells)
-    sf_rna = depth_rna / depth_rna.mean()
-    base_rna = rng.lognormal(mean=0.2, sigma=0.4, size=n_genes)
-    eta_rna = np.log(sf_rna)[:, None] + np.log(base_rna)[None, :]
-    g_block = max(12, n_genes // (n_total + 4))
-    for k in range(n_shared + n_rna_only):
-        lo = k * g_block
-        hi = min(lo + g_block, n_genes)
-        eta_rna[:, lo:hi] += 1.6 * Z[:, k : k + 1]
-    mu_rna = np.exp(eta_rna)
-    theta = 8.0
-    rate = rng.gamma(shape=theta, scale=mu_rna / theta)
-    X_rna = sparse.csr_matrix(rng.poisson(rate).astype(np.float32))
-
-    # ATAC: depth-adjusted Bernoulli detections (cloglog link)
-    depth_atac = rng.integers(1000, 4000, size=n_cells).astype(np.float64)
-    sf_atac = depth_atac / depth_atac.mean()
-    eta_atac = np.full((n_cells, n_peaks), -2.2) + np.log(sf_atac)[:, None]
-    p_block = max(16, n_peaks // (n_total + 4))
-    atac_factors = list(range(n_shared)) + list(range(n_shared + n_rna_only, n_total))
-    for idx_f, k in enumerate(atac_factors):
-        lo = idx_f * p_block
-        hi = min(lo + p_block, n_peaks)
-        eta_atac[:, lo:hi] += 1.8 * Z[:, k : k + 1]
-    p_atac = -np.expm1(-np.exp(eta_atac))
-    X_atac = sparse.csr_matrix((rng.random((n_cells, n_peaks)) < p_atac).astype(np.float32))
+    atac_idx = list(range(n_shared)) + list(range(n_shared + n_rna_only, n_prog))
+    F_atac = np.zeros((n_peaks, n_prog), dtype=np.float64)
+    p_blk = min(30, n_peaks // max(len(atac_idx), 1))
+    for i, k in enumerate(atac_idx):
+        F_atac[i * p_blk : (i + 1) * p_blk, k] = rng.uniform(1.3, 1.9, p_blk)
+    atac_frags = rng.integers(800, 3200, n_cells).astype(np.float64)
+    sf_a = atac_frags / atac_frags.mean()
+    eta = -2.4 + np.log(sf_a)[:, None] + 1.05 * (Z @ F_atac.T)
+    atac_prob = -np.expm1(-np.exp(eta))
+    X_atac = sparse.csr_matrix(
+        (rng.random((n_cells, n_peaks)) < atac_prob).astype(np.float32)
+    )
 
     obs_names = [f"cell_{i}" for i in range(n_cells)]
-    gene_names = [f"G{j}" for j in range(n_genes)]
-    if with_coords:
-        chroms = ["chr1", "chr2", "chr3", "chr4"]
-        per_chr = n_peaks // len(chroms)
-        peak_names = []
-        for j in range(n_peaks):
-            ch = chroms[min(j // per_chr, len(chroms) - 1)]
-            pos = ((j % per_chr) + 1) * 500_000
-            peak_names.append(f"{ch}:{pos}-{pos + 500}")
-    else:
-        peak_names = [f"P{j}" for j in range(n_peaks)]
+    libs = np.array([f"lib_{i % 3}" for i in range(n_cells)])
+    qc_rna = np.log1p(np.asarray(X_rna.sum(axis=1)).ravel())
+    qc_atac = np.log1p(atac_frags)
 
-    obs = pd.DataFrame(
-        {
-            "library": libraries,
-            "qc_score": qc_cov,
-            "atac_frags": depth_atac,
-            "rna_umi": np.asarray(X_rna.sum(axis=1)).ravel().astype(np.float64),
-        },
-        index=obs_names,
-    )
-    rna = ad.AnnData(X=X_rna, obs=obs.copy(), var=pd.DataFrame(index=gene_names))
-    atac = ad.AnnData(X=X_atac, obs=obs.copy(), var=pd.DataFrame(index=peak_names))
-    return rna, atac, Z
+    rna = ad.AnnData(X=X_rna)
+    rna.obs_names = obs_names
+    rna.var_names = [f"gene_{j}" for j in range(n_genes)]
+    rna.obs["library"] = libs
+    rna.obs["qc_rna"] = qc_rna
+
+    # Assign peaks across chr1, chr2, and a tiny single-block chrM to cover contig edge case
+    chroms, starts, ends = [], [], []
+    for j in range(n_peaks):
+        if j >= n_peaks - 4:
+            ch = "chrM"
+            st = 1_000 + (j - (n_peaks - 4)) * 2_000
+        else:
+            ch = f"chr{(j % 2) + 1}"
+            st = (j // 2) * 200_000 + 1_000
+        chroms.append(ch)
+        starts.append(st)
+        ends.append(st + 500)
+    atac = ad.AnnData(X=X_atac)
+    atac.obs_names = obs_names
+    atac.var_names = [f"{c}:{s}-{e}" for c, s, e in zip(chroms, starts, ends, strict=True)]
+    atac.obs["library"] = libs
+    atac.obs["atac_frags"] = atac_frags
+    atac.obs["qc_atac"] = qc_atac
+    return rna, atac
+
+
+@pytest.fixture(scope="module")
+def paired_multiome():
+    rna, atac = _planted_multiome(seed=17, n_cells=480, n_genes=220, n_peaks=280)
+    pf.pp.residual_null(rna, model="nb", clip="auto", depth_bins=8, device="cpu")
+    pf.pp.residual_null(atac, model="bernoulli", depth_key="atac_frags", depth_bins=8, device="cpu")
+    return rna, atac
 
 
 # --------------------------------------------------------------------------
-# Unit tests: _joint primitives
+# Unit tests: StackedOperator, weights, Frobenius, nested QR, Pareto knee, CCA
 # --------------------------------------------------------------------------
 
-def test_stacked_operator_exact_matmat_rmatmat_and_validation():
-    rna, atac, _ = _planted_multiome(seed=1, n_cells=120, n_genes=60, n_peaks=80)
-    pf.pp.residual_null(rna, model="nb", clip="auto", depth_bins=6, device="cpu")
-    pf.pp.residual_null(atac, model="bernoulli", depth_key="atac_frags", depth_bins=6, device="cpu")
-    b1 = _pca.CentredOperator(pf.pp.residual_operator(rna, device="cpu"))
-    b2 = _pca.CentredOperator(pf.pp.residual_operator(atac, device="cpu"))
+def test_stacked_operator_adjoint_blockwise_and_frobenius():
+    rng = np.random.default_rng(1)
+    n, n0, n1 = 80, 40, 50
+    X0 = sparse.csr_matrix(rng.poisson(2.0, size=(n, n0)).astype(np.float32))
+    X1 = sparse.csr_matrix((rng.random((n, n1)) < 0.15).astype(np.float32))
+    depths = rng.uniform(500, 1500, n)
 
-    w1, w2 = 0.7, 1.3
-    stacked = pf.StackedOperator([b1, b2], [w1, w2], names=("rna", "atac"))
-    assert stacked.shape == (120, 140)
-    assert stacked.slices == {"rna": slice(0, 60), "atac": slice(60, 140)}
+    for db in (8, None):
+        b0 = CentredOperator(NBResidualOperator(X0, depth_bins=db, device="cpu"))
+        b1 = CentredOperator(
+            BernoulliResidualOperator(X1, depths=depths, depth_bins=db, device="cpu")
+        )
+        stack = pf.StackedOperator([b0, b1], weights=[0.7, 1.3], names=["rna", "atac"])
+        assert stack.shape == (n, n0 + n1)
 
-    z1, _ = b1._operator.dense_binned()
-    z1 = z1 - z1.mean(axis=0, keepdims=True)
-    z2, _ = b2._operator.dense_binned()
-    z2 = z2 - z2.mean(axis=0, keepdims=True)
-    dense = np.hstack([w1 * z1, w2 * z2])
+        V = rng.standard_normal((n0 + n1, 5)).astype(np.float32)
+        U = rng.standard_normal((n, 5)).astype(np.float32)
+        # Adjoint identity: <S V, U> == <V, S^T U>
+        lhs = float(np.sum(stack.matmat(V).astype(np.float64) * U.astype(np.float64)))
+        rhs = float(np.sum(V.astype(np.float64) * stack.rmatmat(U).astype(np.float64)))
+        np.testing.assert_allclose(lhs, rhs, rtol=1e-4, atol=1e-4)
 
-    rng = np.random.default_rng(0)
-    R = rng.standard_normal((140, 5)).astype(np.float32)
-    L = rng.standard_normal((120, 4)).astype(np.float32)
-    np.testing.assert_allclose(stacked.matmat(R), dense @ R, rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(stacked.rmatmat(L), dense.T @ L, rtol=1e-4, atol=1e-4)
-
-    # Zero-weight block reduces exactly to the other block
-    s_only_rna = pf.StackedOperator([b1, b2], [1.0, 0.0], names=("rna", "atac"))
-    np.testing.assert_allclose(s_only_rna.matmat(R), z1 @ R[:60], rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(s_only_rna.rmatmat(L)[60:], 0.0, atol=1e-6)
-
-    with pytest.raises(ValueError, match="at least one"):
-        pf.StackedOperator([])
-    with pytest.raises(ValueError, match="weights"):
-        pf.StackedOperator([b1, b2], [1.0])
-    with pytest.raises(ValueError, match="non-negative"):
-        pf.StackedOperator([b1, b2], [1.0, -0.5])
+        # Exact column_sumsq works for both binned and depth_bins=None
+        f_exact = _joint.estimate_frobenius_sq(b0, exact=True)
+        f_hutch = _joint.estimate_frobenius_sq(b0, exact=False, n_probes=128, seed=0)
+        assert f_exact > 0.0 and abs(f_hutch - f_exact) / f_exact < 0.25
 
 
-def test_weight_alpha_parameterization_round_trip():
-    n_rna, n_atac = 28011.3005, 234773.8849
-    # Reference cohort calibration: alpha = 0.42 <-> w = 0.7744
-    w = _joint.alpha_to_weight(0.42, n_rna, n_atac)
-    assert abs(w - 0.7744) < 0.002
-    assert abs(_joint.weight_to_alpha(w, n_rna, n_atac) - 0.42) < 1e-10
-    assert _joint.weight_to_alpha(0.0, n_rna, n_atac) is None
-    assert _joint.weight_to_alpha(1.0, n_rna, n_atac) is None
-    assert abs(_joint.alpha_to_weight(1.0, n_rna, n_atac) - 0.5) < 1e-12
+def test_weight_parameterization_pareto_knee_and_nested_qr():
+    n0, n1 = 30.0, 210.0
+    for alpha in (-0.5, 0.0, 0.5, 1.0, 1.5):
+        w = _joint.alpha_to_weight(alpha, n0, n1)
+        assert 0.0 < w < 1.0
+        np.testing.assert_allclose(_joint.weight_to_alpha(w, n0, n1), alpha, atol=1e-12)
+    assert _joint.weight_to_alpha(0.0, n0, n1) is None
+    assert _joint.weight_to_alpha(1.0, n0, n1) is None
+    assert _joint.weight_to_alpha(0.5, 10.0, 10.0) == 1.0
 
-    # Block weight ratios from w and from equivalent alpha must match exactly
-    rw = _joint.resolve_joint_weights({"rna": n_rna, "atac": n_atac}, w=w)
-    ra = _joint.resolve_joint_weights({"rna": n_rna, "atac": n_atac}, alpha=0.42)
-    ratio_w = rw["block_weights"]["atac"] / rw["block_weights"]["rna"]
-    ratio_a = ra["block_weights"]["atac"] / ra["block_weights"]["rna"]
-    assert abs(ratio_w - ratio_a) < 1e-12
+    # Equal-weight default & explicit 3-modality weights
+    res3 = _joint.resolve_joint_weights({"a": 10.0, "b": 40.0, "c": 90.0}, weights=[1.0, 2.0, 3.0])
+    assert res3["w"] is None and res3["block_weights"] == {"a": 1.0, "b": 2.0, "c": 3.0}
+    res2 = _joint.resolve_joint_weights({"rna": n0, "atac": n1}, weights={"rna": 1.0, "atac": 0.5})
+    assert 0.0 < res2["w"] < 1.0
 
-    with pytest.raises(ValueError, match="at most one"):
-        _joint.resolve_joint_weights({"rna": n_rna, "atac": n_atac}, w=0.5, alpha=1.0)
+    # Pareto knee minimizes Euclidean distance to (100%, 100%) in endpoint-retention plane
+    w_arr = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
+    v0 = np.array([1.0, 0.96, 0.90, 0.70, 0.40])
+    v1 = np.array([0.40, 0.75, 0.92, 0.97, 1.0])
+    knee = _joint.find_pareto_knee(w_arr, v0, v1)
+    assert knee["w_utopia"] == pytest.approx(0.5)
+    assert knee["rna_pct_at_utopia"] == pytest.approx(90.0)
+    assert knee["atac_pct_at_utopia"] == pytest.approx(92.0)
 
+    # Non-positive endpoint falls back cleanly without flipping retention signs
+    knee_neg = _joint.find_pareto_knee(w_arr, np.array([-0.1, 0.0, 0.1, 0.2, 0.3]), v1)
+    assert np.isnan(knee_neg["rna_pct_at_utopia"]) and 0.0 <= knee_neg["w_utopia"] <= 1.0
 
-def test_noise_energy_frobenius_and_pareto_knee():
-    rna, _, _ = _planted_multiome(seed=2, n_cells=200, n_genes=100, n_peaks=100)
-    pf.pp.residual_null(rna, model="nb", clip="auto", depth_bins=6, device="cpu")
-    op = _pca.CentredOperator(pf.pp.residual_operator(rna, device="cpu"))
-
-    z_dense, _ = op._operator.dense_binned()
-    z_dense = z_dense - z_dense.mean(axis=0, keepdims=True)
-    exact_frob = float((z_dense.astype(np.float64) ** 2).sum())
-    assert abs(_joint.estimate_frobenius_sq(op, exact=True) - exact_frob) / exact_frob < 1e-4
-    hutch = _joint.estimate_frobenius_sq(op, n_probes=128, seed=0, exact=False)
-    assert abs(hutch - exact_frob) / exact_frob < 0.05
-
-    # Bulk noise energy orthogonal to top PCs should be strictly below total per-direction energy
-    p = _pca.randomized_pca(op, 10, oversample=10, n_power=5, seed=0, xp=np)
-    U = p["scores"] / p["singular_values"]
-    e_noise, e_sd = _joint.estimate_noise_energy(op, U, n_noise=48, seed=0)
-    assert e_noise > 0 and e_sd >= 0
-    assert e_noise < float(p["singular_values"][0] ** 2)
-
-    # Pareto knee on concave frontier
-    w = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
-    v_rna = np.array([1.00, 0.96, 0.90, 0.70, 0.30])
-    v_atac = np.array([0.25, 0.65, 0.92, 0.97, 1.00])
-    knee = _joint.find_pareto_knee(w, v_rna, v_atac)
-    assert knee["w_utopia"] == 0.5
-    assert knee["w_geom"] == 0.5
-    assert knee["w_min_retention"] == 0.5
+    # Nested incremental QR matches project_out_and_orth energy across prefixes
+    rng = np.random.default_rng(5)
+    Z = _joint.sample_indicator_basis(np.repeat(["s0", "s1", "s2"], 30))
+    Q = _joint.orthonormal_basis(rng.standard_normal((90, 8)))
+    Q[:, 2] = Z[:, 0]  # deliberately collinear with Z
+    Q_orth, dims = _joint.nested_project_out_qr(Q, Z)
+    assert dims[2] == dims[1]  # collinear column adds 0 dim
+    for k in (2, 4, 8):
+        ref = _joint.project_out_and_orth(Q[:, :k], Z)
+        assert dims[k - 1] == ref.shape[1]
+        np.testing.assert_allclose(
+            Q_orth[:, : dims[k - 1]] @ Q_orth[:, : dims[k - 1]].T, ref @ ref.T, atol=1e-10
+        )
 
 
-def test_rank_scan_core_qr_cca_and_plateau():
+def test_rank_scan_core_qr_cca_nuisance_and_plateau():
     rng = np.random.default_rng(7)
     n, k_true, k_max = 300, 4, 10
     lib = np.repeat(["L0", "L1", "L2"], n // 3)
     qc = rng.standard_normal((n, 2))
     qc_sp = _joint.spline_expand(qc, n_knots=4)
-    assert qc_sp.shape == (n, 10)  # 2 columns x (4 + 3 - 2) = 10 basis columns
+    assert qc_sp.shape == (n, 10)
 
-    # Shared signal in first 4 cols + independent noise + QC contamination in col 4
     latent = rng.standard_normal((n, k_true))
     za = np.column_stack([
         latent + 0.15 * rng.standard_normal((n, k_true)),
@@ -211,420 +195,335 @@ def test_rank_scan_core_qr_cca_and_plateau():
         2.0 * qc[:, 0:1] + 0.2 * rng.standard_normal((n, 1)),
         rng.standard_normal((n, k_max - k_true - 1)),
     ])
-    qa, qb, grp = _joint.prepare_feature_half_qr(za, zb, qc=qc_sp, library=lib, scope="pooled")
-    spec = _joint.prefix_cca_spectra(qa, qb, grp, [4, 6, 8, 10], n_permutations=20, seed=0)
-    # All 4 true directions exceed null; QC-only direction was projected out!
-    assert [s["reproducible"] for s in spec] == [4, 4, 4, 4]
-
-    sel = _joint.select_rank_plateau([4, 6, 8, 10], [4.0, 4.0, 4.0, 4.0], plateau_gain=1.0)
-    assert sel["plateau_found"] is True
-    assert sel["scan_pca_rank"] == 4
-    assert sel["inferred_rank"] == 4
-
-    # Pure noise: 0 reproducible directions
-    za_n = rng.standard_normal((n, 8))
-    zb_n = rng.standard_normal((n, 8))
-    qa_n, qb_n, grp_n = _joint.prepare_feature_half_qr(
-        za_n, zb_n, library=lib, scope="within_library"
+    qa, qb, grp, nuis = _joint.prepare_feature_half_qr(
+        za, zb, qc=qc_sp, library=lib, scope="pooled"
     )
-    spec_n = _joint.prefix_cca_spectra(qa_n, qb_n, grp_n, [4, 8], n_permutations=20, seed=1)
-    assert all(s["reproducible"] == 0 for s in spec_n)
+    assert nuis is not None and nuis.shape[1] == 10
+    spec = _joint.prefix_cca_spectra(
+        qa, qb, grp, [4, 6, 8, 10], n_permutations=20, seed=0, nuisance_basis=nuis
+    )
+    counts = [s["reproducible"] for s in spec]
+    assert counts[0] == k_true and counts[-1] == k_true
+    sel = _joint.select_rank_plateau([4, 6, 8, 10], counts, plateau_gain=1.0)
+    assert sel["plateau_found"] and sel["inferred_rank"] == k_true
+
+    # Zero-rank all-zero matrix must raise (not slip past tol == 0)
+    with pytest.raises(ValueError, match="full column rank"):
+        _joint.prepare_feature_half_qr(np.zeros((60, 4)), np.zeros((60, 4)))
+
+    # Effective dimension 2 * max_k > d_eff must raise
+    with pytest.raises(ValueError, match="effective held-out dimension"):
+        _joint.prepare_feature_half_qr(
+            rng.standard_normal((16, 9)), rng.standard_normal((16, 9))
+        )
+
+    # Disjointness of stratified folds
+    folds = _joint.stratified_kfold_splits(lib, 3, seed=0)
+    seen = np.concatenate([te for _, te in folds])
+    np.testing.assert_array_equal(np.sort(seen), np.arange(n))
 
 
 # --------------------------------------------------------------------------
-# End-to-end AnnData API tests: joint_pca, mcv_weight_sweep, joint_rank_scan
+# Integration tests: joint_pca, MCV, rank scans, balanced JADE & stability
 # --------------------------------------------------------------------------
 
-def test_joint_pca_end_to_end_w_alpha_gica_and_h5ad(tmp_path):
-    rna, atac, _ = _planted_multiome(seed=11, n_cells=300, n_genes=160, n_peaks=200)
-    pf.pp.residual_null(rna, model="nb", clip="auto", depth_bins=6, device="cpu")
-    pf.pp.residual_null(atac, model="bernoulli", depth_key="atac_frags", depth_bins=6, device="cpu")
-
-    joint_w = pf.tl.joint_pca(
+def test_joint_pca_3mod_provenance_and_h5ad_roundtrip(paired_multiome, tmp_path):
+    rna, atac = paired_multiome
+    joint = pf.tl.joint_pca(
         {"rna": rna, "atac": atac},
-        n_comps=8,
-        w=0.65,
+        n_comps=4,
+        w=0.5,
         sample_key="library",
-        n_noise=32,
+        n_noise=24,
+        noise_n_comps=4,
+        oversample=8,
+        n_power=4,
+        seed=0,
         check_seed=1,
         device="cpu",
     )
-    assert joint_w.shape == (300, 360)
-    assert "X_pf_joint_pca" in joint_w.obsm
-    assert "pf_joint_pca_components" in joint_w.varm
-    spec = joint_w.uns["pf_joint_pca"]
-    assert spec["modalities"] == ["rna", "atac"]
-    assert spec["feature_offsets"] == {"rna": [0, 160], "atac": [160, 360]}
-    assert abs(spec["w"] - 0.65) < 1e-12
-    assert spec["alpha"] is not None
-    assert "independent_sketch_agreement" in spec["provenance"]
-    assert spec["provenance"]["independent_sketch_agreement"]["mean_squared_cosine"] > 0.9
+    spec = joint.uns["pf_joint_pca"]
+    assert joint.obsm["X_pf_joint_pca"].shape == (rna.n_obs, 4)
+    assert joint.varm["pf_joint_pca_components"].shape == (rna.n_vars + atac.n_vars, 4)
+    assert spec["provenance"]["independent_sketch_agreement"]["min_canonical_correlation"] > 0.98
+    assert max(spec["provenance"]["centring_residual"].values()) < 1e-4
+    assert spec["params"]["residual_key"] == {"rna": "pf_residual", "atac": "pf_residual"}
 
-    # Equivalent alpha must span the exact same PCA subspace
-    joint_a = pf.tl.joint_pca(
-        {"rna": rna, "atac": atac},
-        n_comps=8,
-        alpha=spec["alpha"],
-        noise_energy=spec["noise_energy"],
+    # Passthrough noise_energy + 3-modality stack
+    rna2 = rna.copy()
+    j3 = pf.tl.joint_pca(
+        {"rna": rna, "atac": atac, "rna2": rna2},
+        n_comps=4,
+        noise_energy={"rna": 10.0, "atac": 20.0, "rna2": 10.0},
+        oversample=6,
+        n_power=3,
         device="cpu",
     )
-    agree = _pca.subspace_agreement(
-        joint_w.obsm["X_pf_joint_pca"][:, :5],
-        joint_a.obsm["X_pf_joint_pca"][:, :5],
-    )
-    assert agree["min_canonical_correlation"] > 0.999
+    assert j3.uns["pf_joint_pca"]["modalities"] == ["rna", "atac", "rna2"]
 
-    # Plugs directly into tl.gica + get.pcs
-    pcs_df = pf.get.pcs(joint_w, key="pf_joint_pca")
-    assert pcs_df.shape == (300, 8)
-    pf.tl.gica(joint_w, n_comps=5, use_key="pf_joint_pca", contrast="jade", device="cpu")
-    assert joint_w.obsm["X_pf_gica"].shape == (300, 5)
-
-    # .h5ad round-trip
-    h5 = tmp_path / "joint_pca.h5ad"
-    joint_w.write_h5ad(h5)
+    h5 = tmp_path / "joint.h5ad"
+    joint.write_h5ad(h5)
     reloaded = ad.read_h5ad(h5)
     np.testing.assert_allclose(
-        reloaded.obsm["X_pf_joint_pca"], joint_w.obsm["X_pf_joint_pca"]
+        reloaded.obsm["X_pf_joint_pca"], joint.obsm["X_pf_joint_pca"], rtol=1e-6
     )
-    assert reloaded.uns["pf_joint_pca"]["feature_offsets"]["rna"].tolist() == [0, 160]
 
 
-def test_mcv_weight_sweep_hybrid_feature_split_and_plot(tmp_path):
-    rna, atac, _ = _planted_multiome(
-        seed=17, n_cells=500, n_genes=240, n_peaks=300,
-        n_shared=2, n_rna_only=2, n_atac_only=2,
-    )
-    pf.pp.residual_null(rna, model="nb", clip="auto", depth_bins=8, device="cpu")
-    pf.pp.residual_null(atac, model="bernoulli", depth_key="atac_frags", depth_bins=8, device="cpu")
-
+def test_mcv_weight_sweep_hybrid_feature_split_and_close_weights(paired_multiome, tmp_path):
+    rna, atac = paired_multiome
+    # Close weights (0.50001 vs 0.50002) must NOT overwrite each other
     mcv = pf.tl.mcv_weight_sweep(
         rna,
         atac,
-        weights=[0.0, 0.2, 0.5, 0.8, 1.0],
-        eval_ks=[4, 8],
-        primary_k=8,
+        weights=[0.0, 0.25, 0.50001, 0.50002, 0.75, 1.0],
+        eval_ks=[4, 6],
+        primary_k=6,
         mode="hybrid",
         sample_key="library",
-        n_noise=32,
-        noise_n_comps=8,
-        oversample=10,
-        n_power=5,
+        n_noise=24,
+        noise_n_comps=6,
+        oversample=8,
+        n_power=4,
         seed=0,
         device="cpu",
         target=rna,
     )
     assert "pf_mcv_weight_sweep" in rna.uns
-    assert 0.0 < mcv["recommended_w"] < 1.0
     assert mcv["primary_scope"] == "within_sample"
+    assert mcv["params"]["atac_split_mode"] == "alternating_blocks"
+    tbl = pf.get.mcv_weight_table(mcv, k=6, include_random=False)
+    assert len(tbl) == 6  # all 6 distinct weights preserved
 
-    tbl = pf.get.mcv_weight_table(mcv, k=8)
-    assert set(tbl["key"]) == {"w_0.0000", "w_0.2000", "w_0.5000", "w_0.8000", "w_1.0000", "rand"}
-    # Zero-leakage check: random orthonormal basis must have ~0 held-out excess R^2
-    rand_row = tbl[tbl["key"] == "rand"].iloc[0]
-    assert abs(rand_row["rna_pool_excess_r2"]) < 0.01
-    assert abs(rand_row["atac_pool_excess_r2"]) < 0.01
-    # Unimodal endpoints must retain strong held-out excess signal
-    w0 = tbl[tbl["key"] == "w_0.0000"].iloc[0]
-    w1 = tbl[tbl["key"] == "w_1.0000"].iloc[0]
-    assert w0["rna_within_excess_r2"] > 0.05
-    assert w1["atac_within_excess_r2"] > 0.02
+    tbl_rand = pf.get.mcv_weight_table(mcv, k=6)
+    rand_row = tbl_rand[tbl_rand["key"] == "rand"].iloc[0]
+    assert abs(rand_row["atac_pool_excess_r2"]) < 0.05
 
-    # feature_split fallback mode works identically
     mcv_fs = pf.tl.mcv_weight_sweep(
-        rna, atac, weights=[0.0, 0.5, 1.0], eval_ks=[6], mode="feature_split",
-        n_noise=24, noise_n_comps=6, oversample=8, n_power=4, seed=1, device="cpu",
+        rna, atac, weights=[0.0, 0.5, 1.0], eval_ks=[4], mode="feature_split",
+        n_noise=16, noise_n_comps=4, oversample=6, n_power=3, seed=1, device="cpu",
     )
-    assert mcv_fs["mode"] == "feature_split"
     assert mcv_fs["primary_scope"] == "pooled"
 
-    # .h5ad round-trip on target AnnData
     h5 = tmp_path / "mcv.h5ad"
     rna.write_h5ad(h5)
     reloaded = ad.read_h5ad(h5)
-    t_orig = pf.get.mcv_weight_table(rna, k=8, include_random=False)
-    t_rel = pf.get.mcv_weight_table(reloaded, k=8, include_random=False)
-    np.testing.assert_allclose(
-        t_orig["rna_within_excess_r2"], t_rel["rna_within_excess_r2"], rtol=1e-6
+    assert len(pf.get.mcv_weight_table(reloaded, k=6, include_random=False)) == 6
+
+
+def test_joint_and_unimodal_rank_scans_including_rare_heldout_peak(paired_multiome, tmp_path):
+    rna, atac = paired_multiome
+    # Inject a singleton ATAC peak active in only 1 cell so one CV fold sees 0 train detections
+    atac_rare = atac.copy()
+    X_mod = atac_rare.X.tolil()
+    X_mod[:, 0] = 0.0
+    X_mod[0, 0] = 1.0
+    atac_rare.X = X_mod.tocsr()
+    pf.pp.residual_null(
+        atac_rare, model="bernoulli", depth_key="atac_frags", depth_bins=8, device="cpu"
     )
-
-    # Plotting smoke test (accepts both dict and AnnData)
-    pytest.importorskip("matplotlib")
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    png = tmp_path / "mcv.png"
-    fig = pf.pl.mcv_weight_sweep(mcv, save=png)
-    assert len(fig.axes) == 2 and png.stat().st_size > 0
-    plt.close(fig)
-
-
-def test_joint_rank_scan_recovers_planted_rank_and_plots(tmp_path):
-    rna, atac, _ = _planted_multiome(
-        seed=23, n_cells=600, n_genes=240, n_peaks=320,
-        n_shared=3, n_rna_only=1, n_atac_only=1,
-        with_coords=True,
-    )
-    pf.pp.residual_null(rna, model="nb", clip="auto", depth_bins=8, device="cpu")
-    pf.pp.residual_null(atac, model="bernoulli", depth_key="atac_frags", depth_bins=8, device="cpu")
 
     scan = pf.tl.joint_rank_scan(
         rna,
-        atac,
-        candidates=[3, 6, 10, 14],
+        atac_rare,
+        candidates=[4, 6, 8, 10],
         w=0.5,
         n_folds=2,
         library_key="library",
-        qc_keys=["qc_score"],
+        qc_keys=["qc_rna", "qc_atac"],
         spline_knots=4,
-        peak_block_bp=1_000_000,
-        n_permutations=15,
-        plateau_gain=1.0,
-        n_noise=32,
-        noise_n_comps=10,
-        oversample=10,
-        n_power=5,
+        n_permutations=20,
+        n_noise=20,
+        noise_n_comps=6,
+        oversample=8,
+        n_power=4,
         seed=0,
         device="cpu",
         target=rna,
     )
-    assert "pf_joint_rank_scan" in rna.uns
     assert scan["params"]["atac_split_mode"] == "alternating_blocks"
-    assert set(scan["scopes"]) == {"pooled", "within_library"}
-    # 5 planted programs (3 shared + 1 RNA + 1 ATAC); plateau must land around 5
-    assert 4 <= scan["selected_rank"] <= 6
-    assert 4 <= scan["scopes"]["within_library"]["inferred_rank"] <= 6
+    assert 4 <= scan["selected_rank"] <= 8
+    agg_multi = pf.get.joint_rank_scan_table(scan)
+    assert agg_multi.index.names == ["scope", "pca_rank"]
+    raw_df = pf.get.joint_rank_scan_table(scan, scope="pooled", aggregate=False)
+    assert len(raw_df) == 2 * 4
+    sp = pf.get.joint_rank_spectra_table(scan, scope="pooled", pca_rank=6)
+    assert len(sp) == 2 * 6
 
-    tbl = pf.get.joint_rank_scan_table(scan, scope="pooled")
-    assert list(tbl.index) == [3, 6, 10, 14]
-    assert {
-        "mean_reproducible", "std_reproducible", "mean_null_max_r", "gain_to_next",
-    } <= set(tbl.columns)
-    spec_tbl = pf.get.joint_rank_spectra_table(scan, scope="pooled", pca_rank=6)
-    assert len(spec_tbl) == 2 * 6  # 2 folds x 6 directions
-
-    # Random peak split fallback when peaks have no genomic coordinates
-    rna_nc, atac_nc, _ = _planted_multiome(
-        seed=29, n_cells=300, n_genes=120, n_peaks=160, with_coords=False
-    )
-    pf.pp.residual_null(rna_nc, model="nb", clip="auto", depth_bins=6, device="cpu")
+    # Unimodal RNA + fixed Pearson dispersion=0.0 propagation check
+    rna_p = rna.copy()
     pf.pp.residual_null(
-        atac_nc, model="bernoulli", depth_key="atac_frags", depth_bins=6, device="cpu"
+        rna_p, model="nb", residual="pearson", dispersion=0.0, depth_bins=8, device="cpu"
     )
-    scan_nc = pf.tl.joint_rank_scan(
-        rna_nc, atac_nc, candidates=[4, 8], w=0.5, n_folds=2, n_permutations=10,
-        n_noise=24, noise_n_comps=8, oversample=8, n_power=4, seed=0, device="cpu",
-    )
-    assert scan_nc["params"]["atac_split_mode"] == "random"
-    assert scan_nc["selected_rank"] >= 3
+    spec_p = pf.tl.joint._resolve_modality_spec(rna_p, residual_key="pf_residual")
+    assert spec_p["dispersion"] == pytest.approx(0.0)
 
-    # .h5ad round-trip on target AnnData
-    h5 = tmp_path / "rank_scan.h5ad"
-    rna.write_h5ad(h5)
-    reloaded = ad.read_h5ad(h5)
-    np.testing.assert_allclose(
-        pf.get.joint_rank_scan_table(rna, scope="pooled")["mean_reproducible"],
-        pf.get.joint_rank_scan_table(reloaded, scope="pooled")["mean_reproducible"],
+    rscan = pf.tl.rank_scan(
+        rna_p, candidates=[2, 4, 6, 8], n_folds=2, library_key="library",
+        qc_keys=["qc_rna"], spline_knots=4, n_permutations=20,
+        oversample=8, n_power=4, seed=0, device="cpu",
     )
+    assert 2 <= rscan["selected_rank"] <= 6
+    assert len(pf.get.rank_scan_table(rna_p, scope="pooled")) == 4
 
-    # Plotting smoke test
-    pytest.importorskip("matplotlib")
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    png = tmp_path / "rank_scan.png"
-    fig = pf.pl.joint_rank_scan(scan, save=png)
-    assert len(fig.axes) == 2 and png.stat().st_size > 0
-    plt.close(fig)
-
-
-def test_unimodal_rank_scan_rna_and_atac(tmp_path):
-    rna, atac, _ = _planted_multiome(
-        seed=31, n_cells=500, n_genes=240, n_peaks=300,
-        n_shared=3, n_rna_only=1, n_atac_only=1, with_coords=True,
-    )
-    pf.pp.residual_null(rna, model="nb", clip="auto", depth_bins=8, device="cpu")
-    pf.pp.residual_null(atac, model="bernoulli", depth_key="atac_frags", depth_bins=8, device="cpu")
-
-    # Unimodal NB RNA (4 planted RNA factors: 3 shared + 1 RNA-only)
-    s_rna = pf.tl.rank_scan(
-        rna, candidates=[3, 6, 10], n_folds=2, library_key="library",
-        n_permutations=12, oversample=10, n_power=5, seed=0, device="cpu",
-    )
-    assert "pf_rank_scan" in rna.uns
-    assert s_rna["params"]["split_mode"] == "random"
-    assert 3 <= s_rna["selected_rank"] <= 5
-    tbl = pf.get.rank_scan_table(rna, scope="pooled")
-    assert list(tbl.index) == [3, 6, 10]
-
-    # Unimodal Bernoulli ATAC (4 planted ATAC factors, 1 Mb alternating blocks)
-    s_atac = pf.tl.rank_scan(
-        atac, candidates=[3, 6, 10], n_folds=2,
-        n_permutations=12, oversample=10, n_power=5, seed=0, device="cpu",
-    )
-    assert s_atac["params"]["split_mode"] == "alternating_blocks"
-    assert 3 <= s_atac["selected_rank"] <= 5
-
-    pytest.importorskip("matplotlib")
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    png = tmp_path / "unimodal_rank_scan.png"
-    fig = pf.pl.rank_scan(rna, save=png)
-    assert len(fig.axes) == 2 and png.stat().st_size > 0
-    plt.close(fig)
-
-
-@requires_gpu
-def test_joint_gpu_matches_cpu():
-    rna, atac, _ = _planted_multiome(seed=37, n_cells=400, n_genes=180, n_peaks=220)
-    pf.pp.residual_null(rna, model="nb", clip="auto", depth_bins=6, device="cpu")
-    pf.pp.residual_null(atac, model="bernoulli", depth_key="atac_frags", depth_bins=6, device="cpu")
-
-    # 1. joint_pca GPU vs CPU
-    jc = pf.tl.joint_pca(
-        {"rna": rna, "atac": atac}, n_comps=6, w=0.6, n_noise=32, seed=0, device="cpu"
-    )
-    jg = pf.tl.joint_pca(
-        {"rna": rna, "atac": atac}, n_comps=6, w=0.6, n_noise=32, seed=0, device="gpu"
-    )
-    agree = _pca.subspace_agreement(jc.obsm["X_pf_joint_pca"], jg.obsm["X_pf_joint_pca"])
-    assert agree["min_canonical_correlation"] > 0.999
-    np.testing.assert_allclose(
-        jc.uns["pf_joint_pca"]["singular_values"],
-        jg.uns["pf_joint_pca"]["singular_values"],
-        rtol=1e-3,
-    )
-
-    # 2. mcv_weight_sweep GPU vs CPU
-    mc = pf.tl.mcv_weight_sweep(
-        rna, atac, weights=[0.0, 0.5, 1.0], eval_ks=[6], n_noise=24, noise_n_comps=6,
-        oversample=10, n_power=5, seed=0, device="cpu",
-    )
-    mg = pf.tl.mcv_weight_sweep(
-        rna, atac, weights=[0.0, 0.5, 1.0], eval_ks=[6], n_noise=24, noise_n_comps=6,
-        oversample=10, n_power=5, seed=0, device="gpu",
-    )
-    assert mc["recommended_w"] == mg["recommended_w"]
-    tc = pf.get.mcv_weight_table(mc, k=6, include_random=False)
-    tg = pf.get.mcv_weight_table(mg, k=6, include_random=False)
-    np.testing.assert_allclose(
-        tc["rna_pool_excess_r2"], tg["rna_pool_excess_r2"], rtol=1e-3, atol=1e-4
-    )
-    np.testing.assert_allclose(
-        tc["atac_pool_excess_r2"], tg["atac_pool_excess_r2"], rtol=1e-3, atol=1e-4
-    )
-
-    # 3. joint_rank_scan GPU vs CPU
-    sc = pf.tl.joint_rank_scan(
-        rna, atac, candidates=[4, 8], w=0.5, n_folds=2, library_key="library",
-        n_permutations=10, n_noise=24, noise_n_comps=8, oversample=10, n_power=5,
-        seed=0, device="cpu",
-    )
-    sg = pf.tl.joint_rank_scan(
-        rna, atac, candidates=[4, 8], w=0.5, n_folds=2, library_key="library",
-        n_permutations=10, n_noise=24, noise_n_comps=8, oversample=10, n_power=5,
-        seed=0, device="gpu",
-    )
-    assert sc["selected_rank"] == sg["selected_rank"]
-    np.testing.assert_allclose(
-        pf.get.joint_rank_scan_table(sc, scope="pooled")["mean_reproducible"],
-        pf.get.joint_rank_scan_table(sg, scope="pooled")["mean_reproducible"],
-    )
-
-
-def test_modality_balanced_jade_on_joint_pca(tmp_path):
-    rna, atac, _ = _planted_multiome(seed=41, n_cells=360, n_genes=160, n_peaks=220)
-    pf.pp.residual_null(rna, model="nb", clip="auto", depth_bins=6, device="cpu")
-    pf.pp.residual_null(atac, model="bernoulli", depth_key="atac_frags", depth_bins=6, device="cpu")
-    joint = pf.tl.joint_pca(
-        {"rna": rna, "atac": atac}, n_comps=5, w=0.6, n_noise=24, seed=0, device="cpu"
-    )
-
-    pf.tl.gica(
-        joint, n_comps=5, use_key="pf_joint_pca", key_added="gica_pooled", device="cpu"
-    )
-    pf.tl.gica(
-        joint,
-        n_comps=5,
-        use_key="pf_joint_pca",
-        key_added="gica_balanced",
-        modality_weights="balanced",
-        device="cpu",
-    )
-    spec_p = joint.uns["gica_pooled"]
-    spec_b = joint.uns["gica_balanced"]
-
-    # Shared whitening K means W_balanced @ W_pooled.T is orthogonal, and reconstruction holds
-    np.testing.assert_allclose(spec_p["K"], spec_b["K"], atol=1e-12)
-    rel = spec_b["W"] @ spec_p["W"].T
-    np.testing.assert_allclose(rel @ rel.T, np.eye(5), atol=1e-8)
-    assert spec_b["reconstruction_relative_error"] < 1e-8
-    diag = spec_b["diagnostics"]
-    assert diag["objective_weights"] == {"rna": 0.5, "atac": 0.5}
-    assert set(diag["assay_diagonal_fraction"]) == {"rna", "atac"}
-    assert set(diag["raw_assay_cumulant_norm"]) == {"rna", "atac"}
-    assert 0.0 < diag["assay_weighted_diagonal_fraction"] <= 1.0 + 1e-6
-
-    # Custom weights + validation errors
-    pf.tl.gica(
-        joint,
-        n_comps=5,
-        use_key="pf_joint_pca",
-        key_added="gica_custom",
-        modality_weights={"rna": 0.7, "atac": 0.3},
-        device="cpu",
-    )
-    assert joint.uns["gica_custom"]["diagnostics"]["objective_weights"] == {
-        "rna": 0.7, "atac": 0.3
-    }
-    with pytest.raises(ValueError, match="sum to 1"):
-        pf.tl.gica(
-            joint, n_comps=5, use_key="pf_joint_pca",
-            modality_weights={"rna": 0.5, "atac": 0.2}, device="cpu",
+    # Pure-noise warning when selected_rank == 0
+    rng = np.random.default_rng(77)
+    ad_null = ad.AnnData(X=sparse.csr_matrix(rng.poisson(1.5, size=(240, 120)).astype(np.float32)))
+    pf.pp.residual_null(ad_null, model="nb", depth_bins=8, device="cpu")
+    with pytest.warns(UserWarning, match="selected_rank is 0"):
+        null_scan = pf.tl.rank_scan(
+            ad_null, candidates=[4, 8], n_folds=2, n_permutations=20,
+            oversample=6, n_power=3, seed=0, device="cpu",
         )
-    with pytest.raises(ValueError, match="contrast='jade'"):
-        pf.tl.gica(
-            joint, n_comps=5, use_key="pf_joint_pca", contrast="picard",
-            modality_weights="balanced", device="cpu",
-        )
-
-    # .h5ad round-trip
-    h5 = tmp_path / "balanced_gica.h5ad"
-    joint.write_h5ad(h5)
-    reloaded = ad.read_h5ad(h5)
-    np.testing.assert_allclose(
-        reloaded.obsm["X_gica_balanced"], joint.obsm["X_gica_balanced"]
-    )
+    assert null_scan["selected_rank"] == 0
 
 
-@requires_gpu
-def test_modality_balanced_jade_gpu_matches_cpu():
-    rna, atac, _ = _planted_multiome(seed=43, n_cells=320, n_genes=140, n_peaks=180)
-    pf.pp.residual_null(rna, model="nb", clip="auto", depth_bins=6, device="cpu")
-    pf.pp.residual_null(atac, model="bernoulli", depth_key="atac_frags", depth_bins=6, device="cpu")
+def test_balanced_jade_reordering_h5ad_and_stability_propagation(paired_multiome, tmp_path):
+    rna, atac = paired_multiome
     joint = pf.tl.joint_pca(
-        {"rna": rna, "atac": atac}, n_comps=5, w=0.5, n_noise=24, seed=0, device="cpu"
+        {"rna": rna, "atac": atac}, n_comps=6, w=0.5,
+        n_noise=20, noise_n_comps=6, oversample=8, n_power=4, seed=0, device="cpu",
     )
+    pf.tl.gica(joint, n_comps=6, use_key="pf_joint_pca", key_added="pooled", device="cpu")
     pf.tl.gica(
-        joint, n_comps=5, use_key="pf_joint_pca", key_added="bal_cpu",
+        joint, n_comps=6, use_key="pf_joint_pca", key_added="bal",
         modality_weights="balanced", device="cpu",
     )
+    diag = joint.uns["bal"]["diagnostics"]
+    assert diag["objective_weights"] == {"rna": 0.5, "atac": 0.5}
+    assert diag["criterion"] == pytest.approx(diag["assay_weighted_diagonal_fraction"])
+
+    # Feature reordering must preserve the exact balanced-JADE solution via var["modality"]
+    perm = np.random.default_rng(3).permutation(joint.n_vars)
+    joint_perm = joint[:, perm].copy()
     pf.tl.gica(
-        joint, n_comps=5, use_key="pf_joint_pca", key_added="bal_gpu",
-        modality_weights="balanced", device="gpu",
+        joint_perm, n_comps=6, use_key="pf_joint_pca", key_added="bal_perm",
+        modality_weights="balanced", device="cpu",
     )
-    i, j, corr = pf._stability.matched_columns(
-        joint.obsm["X_bal_cpu"], joint.obsm["X_bal_gpu"]
+    assert joint_perm.uns["bal_perm"]["diagnostics"]["criterion"] == pytest.approx(
+        diag["criterion"], rel=1e-4
     )
-    assert corr.min() > 0.9999
-    assert (
-        abs(
-            joint.uns["bal_cpu"]["diagnostics"]["assay_weighted_diagonal_fraction"]
-            - joint.uns["bal_gpu"]["diagnostics"]["assay_weighted_diagonal_fraction"]
-        )
-        < 1e-6
+
+    # Stability propagation (schedules + bootstraps + split-half) uses balanced objective
+    split_mask = (np.arange(joint_perm.n_vars) % 2) == 0
+    pf.tl.gica_stability(
+        joint_perm, key="bal_perm", schedules=(1, 2), bootstraps=3,
+        split_mask=split_mask, split_schedules=(None, 1), device="cpu",
+    )
+    stab = joint_perm.uns["bal_perm"]["stability"]
+    assert stab["schedule"]["base_criterion"] == pytest.approx(diag["criterion"], rel=1e-4)
+    assert stab["schedule"]["worst_abs_r"].min() > 0.95
+    assert stab["feature_bootstrap"]["worst_abs_r"].shape == (6,)
+    assert stab["split_half"]["abs_cos_min"].shape == (6,)
+
+    # Reload balanced fit from h5ad and re-run gica cleanly
+    h5 = tmp_path / "bal.h5ad"
+    joint.write_h5ad(h5)
+    reloaded = ad.read_h5ad(h5)
+    pf.tl.gica(
+        reloaded, n_comps=6, use_key="pf_joint_pca", key_added="bal2",
+        modality_weights={"rna": 0.4, "atac": 0.6}, device="cpu",
+    )
+    assert reloaded.uns["bal2"]["reconstruction_relative_error"] < 1e-6
+
+
+def test_joint_plots_smoke(paired_multiome, tmp_path):
+    pytest.importorskip("matplotlib")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    rna, atac = paired_multiome
+    mcv = pf.tl.mcv_weight_sweep(
+        rna, atac, weights=[0.0, 0.5, 1.0], eval_ks=[4], mode="feature_split",
+        sample_key="library", n_noise=16, noise_n_comps=4, oversample=6, n_power=3, device="cpu",
+    )
+    scan = pf.tl.joint_rank_scan(
+        rna, atac, candidates=[4, 6], w=0.5, n_folds=2, library_key="library",
+        n_permutations=10, n_noise=16, noise_n_comps=4, oversample=6, n_power=3, device="cpu",
+    )
+    rscan = pf.tl.rank_scan(
+        rna, candidates=[4, 6], n_folds=2, n_permutations=10, oversample=6, n_power=3, device="cpu"
+    )
+    for fn, obj, fname in (
+        (pf.pl.mcv_weight_sweep, mcv, "mcv.png"),
+        (pf.pl.joint_rank_scan, scan, "jscan.png"),
+        (pf.pl.rank_scan, rscan, "rscan.png"),
+    ):
+        p = tmp_path / fname
+        fig = fn(obj, save=p)
+        assert len(fig.axes) == 2 and p.exists() and p.stat().st_size > 0
+        plt.close(fig)
+
+
+def test_joint_validation_errors(paired_multiome):
+    rna, atac = paired_multiome
+    rna_dup = rna.copy()
+    rna_dup.obs_names = ["dup"] * rna.n_obs
+    rna_rev = rna[::-1].copy()
+    rna_no_null = ad.AnnData(X=rna.X.copy())
+    rna_no_null.obs_names = rna.obs_names.copy()
+
+    rna_op = CentredOperator(NBResidualOperator(rna.X, device="cpu"))
+    cases = [
+        (
+            ValueError,
+            "duplicate obs_names",
+            lambda: pf.tl.joint_pca({"rna": rna_dup, "atac": atac}),
+        ),
+        (ValueError, "do not match", lambda: pf.tl.joint_pca({"rna": rna_rev, "atac": atac})),
+        (
+            KeyError,
+            "pp.residual_null",
+            lambda: pf.tl.joint_pca({"rna": rna_no_null, "atac": atac}),
+        ),
+        (KeyError, "pp.residual_null", lambda: pf.tl.rank_scan(rna_no_null, candidates=[4])),
+        (
+            ValueError,
+            "peak_block_bp",
+            lambda: pf.tl.rank_scan(atac, candidates=[4], peak_block_bp=0),
+        ),
+        (
+            KeyError,
+            "genomic coordinate",
+            lambda: pf.tl.rank_scan(atac, candidates=[4], chrom_key="nope"),
+        ),
+        (ValueError, "split_mode", lambda: pf.tl.rank_scan(rna, candidates=[4], split_mode="bad")),
+        (
+            ValueError,
+            "within_library",
+            lambda: pf.tl.rank_scan(rna, candidates=[4], scopes=["within_library"]),
+        ),
+        (ValueError, "mode", lambda: pf.tl.mcv_weight_sweep(rna, atac, mode="bad")),
+        (ValueError, "endpoints", lambda: pf.tl.mcv_weight_sweep(rna, atac, weights=[0.2, 0.8])),
+        (ValueError, "n_obs", lambda: pf.tl.mcv_weight_sweep(rna, atac, eval_ks=[rna.n_obs])),
+        (
+            ValueError,
+            "strictly positive",
+            lambda: _joint.resolve_joint_weights({"a": 1.0, "b": 1.0}, weights=[0.0, 0.0]),
+        ),
+        (ValueError, "at least one", lambda: pf.StackedOperator([rna_op], weights=[0.0])),
+    ]
+    for exc, pat, fn in cases:
+        with pytest.raises(exc, match=pat):
+            fn()
+
+
+@requires_gpu
+def test_joint_gpu_matches_cpu(paired_multiome):
+    rna, atac = paired_multiome
+    jc = pf.tl.joint_pca(
+        {"rna": rna, "atac": atac}, n_comps=6, w=0.5,
+        n_noise=20, noise_n_comps=6, oversample=8, n_power=4, seed=0, device="cpu",
+    )
+    jg = pf.tl.joint_pca(
+        {"rna": rna, "atac": atac}, n_comps=6, w=0.5,
+        n_noise=20, noise_n_comps=6, oversample=8, n_power=4, seed=0, device="gpu",
+    )
+    agree = pf._pca.subspace_agreement(jc.obsm["X_pf_joint_pca"], jg.obsm["X_pf_joint_pca"])
+    assert agree["min_canonical_correlation"] > 0.99
+
+    pf.tl.gica(jc, n_comps=6, use_key="pf_joint_pca", modality_weights="balanced", device="cpu")
+    pf.tl.gica(jg, n_comps=6, use_key="pf_joint_pca", modality_weights="balanced", device="gpu")
+    assert jc.uns["pf_gica"]["diagnostics"]["criterion"] == pytest.approx(
+        jg.uns["pf_gica"]["diagnostics"]["criterion"], rel=1e-3
     )

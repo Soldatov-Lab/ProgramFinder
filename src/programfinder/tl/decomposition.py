@@ -129,13 +129,32 @@ def _span(adata, use_key, n_comps):
 def _resolve_modality_slices(adata, use_key, modality_weights):
     if modality_weights is None:
         return None, None
-    if use_key not in adata.uns or "feature_offsets" not in adata.uns[use_key]:
+    if use_key not in adata.uns:
         raise KeyError(
-            f"modality_weights requires feature_offsets under adata.uns[{use_key!r}]; "
-            "run tl.joint_pca first"
+            f"modality_weights requires adata.uns[{use_key!r}]; run tl.joint_pca first"
         )
-    offsets = adata.uns[use_key]["feature_offsets"]
-    slices = {str(m): slice(int(bounds[0]), int(bounds[1])) for m, bounds in offsets.items()}
+    jp = adata.uns[use_key]
+    if "modality" in adata.var:
+        mods = np.asarray(adata.var["modality"], dtype=str)
+        names = (
+            [str(m) for m in jp["modalities"]]
+            if "modalities" in jp
+            else list(dict.fromkeys(mods.tolist()))
+        )
+        slices = {m: mods == m for m in names}
+        unknown = set(mods.tolist()) - set(names)
+        if unknown:
+            raise ValueError(
+                f"adata.var['modality'] contains unexpected modalities {sorted(unknown)!r}"
+            )
+    elif "feature_offsets" in jp:
+        offsets = jp["feature_offsets"]
+        slices = {str(m): slice(int(bounds[0]), int(bounds[1])) for m, bounds in offsets.items()}
+    else:
+        raise KeyError(
+            f"modality_weights requires var['modality'] or feature_offsets under "
+            f"adata.uns[{use_key!r}]; run tl.joint_pca first"
+        )
     if modality_weights == "balanced":
         obj_w = {m: 1.0 / len(slices) for m in slices}
     elif isinstance(modality_weights, dict):
@@ -266,8 +285,12 @@ def gica_stability(adata, *, key="pf_gica", schedules=(1, 2, 3, 4, 5), bootstrap
     use_gpu = device == "gpu"
     params = spec["params"]
     scores, components = _span(adata, params["use_key"], params["n_comps"])
+    mod_slices, obj_weights = _resolve_modality_slices(
+        adata, params["use_key"], params.get("modality_weights")
+    )
     common = dict(use_gpu=use_gpu, max_sweeps=int(params["max_sweeps"]),
                   threshold=params["threshold"])
+    bal_kw = dict(modality_slices=mod_slices, objective_weights=obj_weights)
     activities = np.asarray(adata.obsm[f"X_{key}"], np.float64)
     out = {"effective_support": _stability.effective_support(activities),
            "min_support": int(min_support), "stable_r": float(stable_r),
@@ -275,8 +298,10 @@ def gica_stability(adata, *, key="pf_gica", schedules=(1, 2, 3, 4, 5), bootstrap
     stable = out["effective_support"] >= min_support
     if schedules:
         if contrast == "jade":
-            sched = _stability.schedule_stability(scores, components,
-                                                  seeds=tuple(schedules), **common)
+            sched = _stability.schedule_stability(
+                scores, components, seeds=tuple(schedules),
+                reference=activities, **common, **bal_kw,
+            )
             out["schedule"] = sched
         else:
             sched = _stability.restart_stability(
@@ -295,7 +320,7 @@ def gica_stability(adata, *, key="pf_gica", schedules=(1, 2, 3, 4, 5), bootstrap
         boot = _stability.feature_bootstrap_stability(
             scores, components, n_bootstraps=int(bootstraps), seed=seed,
             reference=activities, return_activities=groups is not None,
-            out=keep_refits, **common)
+            out=keep_refits, **common, **bal_kw)
         refits = boot.pop("refit_activities", None)
         if keep_refits is not None:
             boot["refit_activities_path"] = str(keep_refits)
@@ -307,7 +332,8 @@ def gica_stability(adata, *, key="pf_gica", schedules=(1, 2, 3, 4, 5), bootstrap
                                           second_partner_margin, use_gpu)
     if split_mask is not None:
         out["split_half"] = _stability.split_half_stability(
-            scores, components, split_mask, schedules=tuple(split_schedules), **common)
+            scores, components, split_mask, schedules=tuple(split_schedules),
+            **common, **bal_kw)
     out["stable"] = stable
     adata.uns[key]["stability"] = out
     return adata if copy else None

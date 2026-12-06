@@ -44,8 +44,9 @@ from . import _jade
 from ._backend import array_module, to_host
 
 __all__ = [
-    "whiten_loadings", "feature_ica", "jade_rotation", "balanced_jade_rotation",
-    "picard_rotation", "diagonal_criterion", "display_orientation", "CONTRASTS",
+    "whiten_loadings", "feature_ica", "jade_rotation", "balanced_cumulant_stack",
+    "balanced_jade_rotation", "picard_rotation", "diagonal_criterion",
+    "display_orientation", "CONTRASTS",
 ]
 
 CONTRASTS = ("jade", "picard")
@@ -127,25 +128,15 @@ def jade_rotation(z, *, threshold=None, max_sweeps=600, schedule_seed=None,
     return W, diagnostics, stack
 
 
-def balanced_jade_rotation(
-    z,
-    modality_slices,
-    objective_weights=None,
-    *,
-    threshold=None,
-    max_sweeps=600,
-    schedule_seed=None,
-    use_gpu=True,
-):
-    """Modality-balanced JADE rotation on a shared whitened joint loading matrix ``z``.
+def balanced_cumulant_stack(z, modality_slices, objective_weights=None, xp=np):
+    """Build a single modality-balanced fourth-order cumulant stack in-place.
 
-    For each modality slice in ``modality_slices``, computes its centred
-    fourth-order cumulant stack, normalizes each stack to unit Frobenius norm
-    so neither feature count nor raw kurtosis scale dominates, and jointly
-    diagonalizes the concatenated stack weighted by ``sqrt(objective_weights[m])``.
+    Each modality slice/mask in ``modality_slices`` has its centred cumulant
+    stack normalized to unit Frobenius norm and scaled by
+    ``sqrt(objective_weights[m])`` directly into one preallocated stack.
     """
     if not isinstance(modality_slices, dict) or len(modality_slices) < 2:
-        raise ValueError("modality_slices must be a dict of at least 2 {name: slice} entries")
+        raise ValueError("modality_slices must be a dict of at least 2 {name: slice/mask} entries")
     names = list(modality_slices)
     if objective_weights is None:
         weights = {m: 1.0 / len(names) for m in names}
@@ -157,18 +148,16 @@ def balanced_jade_rotation(
     if not np.isclose(w_sum, 1.0, atol=1e-6):
         raise ValueError(f"objective_weights must sum to 1, got sum={w_sum:.6g}")
 
-    xp, on_gpu = array_module(use_gpu)
     zd = xp.asarray(z, dtype=xp.float64)
-    m, n_obs = zd.shape
-    if threshold is None:
-        threshold = 1.0 / np.sqrt(n_obs) / 100.0
-    started = time.time()
-
-    stacks = {}
+    m = zd.shape[0]
+    nbcm = m * (m + 1) // 2
+    combined = xp.empty((len(names) * nbcm, m, m), dtype=xp.float64)
     raw_norms = {}
-    for mod in names:
-        sl = modality_slices[mod]
-        block = zd[:, sl]
+    for idx, mod in enumerate(names):
+        sel = modality_slices[mod]
+        if not isinstance(sel, slice):
+            sel = xp.asarray(sel)
+        block = zd[:, sel]
         if block.shape[1] < 2:
             raise ValueError(f"modality {mod!r} has too few features ({block.shape[1]})")
         block = block - block.mean(axis=1, keepdims=True)
@@ -177,27 +166,60 @@ def balanced_jade_rotation(
         if not np.isfinite(norm_m) or norm_m <= 0.0:
             raise ValueError(f"invalid cumulant norm ({norm_m}) for modality {mod!r}")
         raw_norms[mod] = norm_m
-        stacks[mod] = st / norm_m
+        combined[idx * nbcm : (idx + 1) * nbcm] = st * (np.sqrt(weights[mod]) / norm_m)
+    return combined, weights, raw_norms
 
-    combined = xp.concatenate([stacks[mod] * np.sqrt(weights[mod]) for mod in names], axis=0)
-    rotation, diagnostics = _jade.joint_diagonalise(
-        combined.copy(), m, threshold, max_sweeps, xp, schedule_seed
-    )
-    W = to_host(rotation, xp).T
-    assay_diag = {mod: diagonal_criterion(stacks[mod], W, xp) for mod in names}
-    weighted_diag = float(sum(weights[mod] * assay_diag[mod] for mod in names))
-    diagnostics.update(
-        device="gpu" if on_gpu else "cpu",
+
+def balanced_jade_rotation(
+    z,
+    modality_slices,
+    objective_weights=None,
+    *,
+    threshold=None,
+    max_sweeps=600,
+    schedule_seed=None,
+    use_gpu=True,
+    stack=None,
+):
+    """Modality-balanced JADE rotation on a shared whitened joint loading matrix ``z``."""
+    xp, _ = array_module(use_gpu)
+    names = list(modality_slices)
+    raw_norms = None
+    if stack is None:
+        combined, weights, raw_norms = balanced_cumulant_stack(
+            z, modality_slices, objective_weights=objective_weights, xp=xp
+        )
+    else:
+        combined = xp.asarray(stack, dtype=xp.float64)
+        weights = (
+            {m: 1.0 / len(names) for m in names}
+            if objective_weights is None
+            else {m: float(objective_weights[m]) for m in names}
+        )
+
+    W, diagnostics, _ = jade_rotation(
+        z,
+        threshold=threshold,
+        max_sweeps=max_sweeps,
         schedule_seed=schedule_seed,
-        n_observations=int(n_obs),
-        n_components=int(m),
-        criterion=diagonal_criterion(combined, W, xp),
-        objective_weights=weights,
-        raw_assay_cumulant_norm=raw_norms,
-        assay_diagonal_fraction=assay_diag,
-        assay_weighted_diagonal_fraction=weighted_diag,
-        seconds=round(time.time() - started, 2),
+        use_gpu=use_gpu,
+        stack=combined,
     )
+    m = combined.shape[1]
+    nbcm = m * (m + 1) // 2
+    Wd = xp.asarray(W, dtype=xp.float64)
+    diag_sq = xp.einsum("kii->ki", (Wd[None] @ combined) @ Wd.T) ** 2
+    assay_diag = {
+        mod: float(diag_sq[idx * nbcm : (idx + 1) * nbcm].sum()) / weights[mod]
+        for idx, mod in enumerate(names)
+    }
+    diagnostics.update(
+        objective_weights=weights,
+        assay_diagonal_fraction=assay_diag,
+        assay_weighted_diagonal_fraction=diagnostics["criterion"],
+    )
+    if raw_norms is not None:
+        diagnostics["raw_assay_cumulant_norm"] = raw_norms
     return W, diagnostics, combined
 
 
