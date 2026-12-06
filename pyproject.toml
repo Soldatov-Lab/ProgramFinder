@@ -18,10 +18,14 @@ dependencies = [
 
 [project.optional-dependencies]
 gpu = ["cupy-cuda12x"]
+glm = ["cuglm @ git+https://github.com/LouisFaure/cuglm.git"]
 io = ["h5py"]
 picard = ["python-picard"]
 plot = ["matplotlib>=3.5"]
 test = ["pytest>=7"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/programfinder"]

@@ -6,7 +6,10 @@ import numpy as np
 
 from .pp import residual_operator as operator  # noqa: F401  (re-exported)
 
-__all__ = ["activities", "copy_number_table", "loadings", "operator", "pcs", "stability_table"]
+__all__ = [
+    "activities", "copy_number_table", "loadings", "operator", "pcs",
+    "rank_screen_table", "screen_table", "stability_table",
+]
 
 
 def _frame(values, index, prefix):
@@ -59,7 +62,9 @@ def stability_table(adata, key="pf_gica"):
         table["top_partner_z"] = [float(z[k, t]) if t >= 0 else np.nan for k, t in enumerate(top)]
     if "groups" in stab:
         grp = stab["groups"]
-        table["group"] = ["" if g is None else "+".join(f"c{m}" for m in g) for g in grp["group_of"]]
+        table["group"] = [
+            "" if g is None else "+".join(f"c{m}" for m in g) for g in grp["group_of"]
+        ]
         table["group_worst_min_cancorr"] = np.asarray(grp["group_worst"], float)
         table["group_refits_below_gate"] = np.asarray(grp["group_below_gate"], int)
         table["verdict"] = list(grp["verdict"])
@@ -85,3 +90,123 @@ def copy_number_table(adata, key="pf_gica"):
     table["cn_routes"] = ["+".join(r for r in routes if routes[r][k]) for k in range(len(table))]
     table["copy_number"] = np.asarray(cn["copy_number"], bool)
     return table
+
+
+def _fmt_partner(indices):
+    return [f"c{p}" if p >= 0 else "" for p in np.asarray(indices, dtype=np.int64)]
+
+
+def screen_table(adata, key="pf_rank_screen", *, rank=None, method=None):
+    """Per-IC GLM table or per-match-rank cross-split table from ``tl.rank_screen``.
+
+    Parameters
+    ----------
+    adata : AnnData
+        AnnData on which :func:`programfinder.tl.rank_screen` was run.
+    key : str, default ``"pf_rank_screen"``
+        Key under ``adata.uns``.
+    rank : int or None
+        Screened rank to inspect; defaults to ``adata.uns[key]["plateau_rank"]``.
+    method : ``"glm"``, ``"cross_split"``, or ``None``
+        Which screening table to return. ``None`` selects ``"glm"`` when GLM
+        results are present, otherwise ``"cross_split"``. Pass
+        ``method="cross_split"`` to inspect the cross-split match-rank order
+        statistics on a ``method="both"`` run.
+    """
+    import pandas as pd
+
+    if key not in adata.uns or "per_rank" not in adata.uns[key]:
+        raise KeyError(f"no rank screen under {key!r}; run tl.rank_screen first")
+    spec = adata.uns[key]
+    if method is not None and method not in ("glm", "cross_split"):
+        raise ValueError(f"method must be 'glm', 'cross_split', or None, got {method!r}")
+    if rank is None:
+        if method == "cross_split" and "cross_split_plateau_rank" in spec:
+            rank = int(spec["cross_split_plateau_rank"])
+        else:
+            rank = int(spec["plateau_rank"])
+    rkey = str(int(rank))
+    if rkey not in spec["per_rank"]:
+        available = sorted(int(k) for k in spec["per_rank"])
+        raise KeyError(f"rank {rank} not in {key!r}; available ranks: {available}")
+    scr = spec["per_rank"][rkey]
+
+    if method is None:
+        method = "glm" if "glm_n_hits" in scr else "cross_split"
+
+    if method == "glm":
+        if "glm_n_hits" not in scr:
+            raise KeyError(f"no GLM screen results under {key!r} at rank {rank}")
+        cols = {
+            "glm_n_hits": np.asarray(scr["glm_n_hits"], dtype=np.int64),
+            "glm_pass": np.asarray(scr["glm_pass"], dtype=bool),
+            "is_new": np.asarray(scr["is_new"], dtype=bool),
+            "prev_match": _fmt_partner(scr["prev_match"]),
+            "prev_match_r": np.asarray(scr["prev_match_r"], dtype=np.float64),
+            "prev_max_abs_r": np.asarray(scr["prev_max_abs_r"], dtype=np.float64),
+        }
+        n = len(scr["glm_n_hits"])
+        return pd.DataFrame(cols, index=pd.Index([f"c{k}" for k in range(n)], name="ic"))
+
+    if "cross_split_mean_r_sym" not in scr:
+        raise KeyError(f"no cross-split screen results under {key!r} at rank {rank}")
+    cols = {
+        c: np.asarray(scr[c], dtype=np.float64)
+        for c in ("cross_split_mean_r_sym", "cross_split_std_r_sym", "cross_split_mean_r_min")
+    }
+    cols["cross_split_pass"] = np.asarray(scr["cross_split_pass"], dtype=bool)
+    n = len(scr["cross_split_mean_r_sym"])
+    index = pd.Index([f"match_{k + 1}" for k in range(n)], name="match_rank")
+    return pd.DataFrame(cols, index=index)
+
+
+_RANK_SCREEN_ALL_COLUMNS = (
+    "n_glm_pass",
+    "frac_glm_pass",
+    "median_glm_hits",
+    "n_cross_split_pass",
+    "n_cross_split_pass_std",
+    "frac_cross_split_pass",
+    "median_cross_split_r",
+    "min_cross_split_r",
+)
+
+_RANK_SCREEN_NEW_COLUMNS = (
+    "n_new",
+    "new_n_glm_pass",
+    "new_frac_glm_pass",
+    "new_median_glm_hits",
+    "new_median_prev_max_r",
+    "carried_min_match_r",
+)
+
+
+def rank_screen_table(adata, key="pf_rank_screen", *, scope="both"):
+    """One row per screened rank with the aggregated screening summary.
+
+    ``scope`` selects which summary columns to return:
+
+    - ``"new"``: metrics computed over the ``r - r_prev`` newly learned ICs at
+      each rank (plus ``carried_min_match_r``);
+    - ``"all"``: metrics computed over all ``r`` ICs at each rank;
+    - ``"both"`` (default): both sets of columns.
+    """
+    import pandas as pd
+
+    if scope not in ("both", "new", "all"):
+        raise ValueError(f"scope must be 'both', 'new', or 'all', got {scope!r}")
+    if key not in adata.uns or "summary" not in adata.uns[key]:
+        raise KeyError(f"no rank screen under {key!r}; run tl.rank_screen first")
+    summary = adata.uns[key]["summary"]
+    ranks = np.asarray(adata.uns[key]["ranks"], dtype=np.int64)
+    want = {
+        "all": _RANK_SCREEN_ALL_COLUMNS,
+        "new": _RANK_SCREEN_NEW_COLUMNS,
+        "both": _RANK_SCREEN_ALL_COLUMNS + _RANK_SCREEN_NEW_COLUMNS,
+    }[scope]
+    ordered = [c for c in want if c in summary]
+    if scope == "both":
+        ordered += [c for c in summary if c != "rank" and c not in ordered]
+    return pd.DataFrame(
+        {k: np.asarray(summary[k]) for k in ordered}, index=pd.Index(ranks, name="rank")
+    )
