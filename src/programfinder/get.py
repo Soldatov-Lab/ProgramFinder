@@ -9,7 +9,8 @@ from .pp import residual_operator as operator  # noqa: F401  (re-exported)
 __all__ = [
     "activities", "copy_number_table", "feature_split_glm_features",
     "feature_split_glm_table", "joint_rank_scan_table",
-    "joint_rank_spectra_table", "loadings", "mcv_weight_table",
+    "joint_rank_screen_table", "joint_rank_spectra_table", "joint_screen_table",
+    "loadings", "mcv_weight_table",
     "operator", "pcs", "rank_scan_table", "rank_screen_table", "screen_table", "stability_table",
 ]
 
@@ -98,17 +99,27 @@ def _fmt_partner(indices):
     return [f"c{p}" if p >= 0 else "" for p in np.asarray(indices, dtype=np.int64)]
 
 
+def _unwrap_screen_spec(obj, key, expected_field):
+    if isinstance(obj, dict) and expected_field in obj:
+        return obj
+    uns = getattr(obj, "uns", None)
+    if uns is not None and key in uns and expected_field in uns[key]:
+        return uns[key]
+    raise KeyError(f"no rank screen under {key!r}; run tl.rank_screen first")
+
+
 def screen_table(adata, key="pf_rank_screen", *, rank=None, method=None):
-    """Per-IC GLM table or per-match-rank cross-split table from ``tl.rank_screen``.
+    """Per-IC GLM or match-rank cross-split table from ``rank_screen`` / ``joint_rank_screen``.
 
     Parameters
     ----------
-    adata : AnnData
-        AnnData on which :func:`programfinder.tl.rank_screen` was run.
+    adata : AnnData or dict
+        AnnData on which :func:`programfinder.tl.rank_screen` was run, or the
+        dictionary returned by :func:`programfinder.tl.joint_rank_screen`.
     key : str, default ``"pf_rank_screen"``
         Key under ``adata.uns``.
     rank : int or None
-        Screened rank to inspect; defaults to ``adata.uns[key]["plateau_rank"]``.
+        Screened rank to inspect; defaults to ``spec["plateau_rank"]``.
     method : ``"glm"``, ``"cross_split"``, or ``None``
         Which screening table to return. ``None`` selects ``"glm"`` when GLM
         results are present, otherwise ``"cross_split"``. Pass
@@ -117,9 +128,7 @@ def screen_table(adata, key="pf_rank_screen", *, rank=None, method=None):
     """
     import pandas as pd
 
-    if key not in adata.uns or "per_rank" not in adata.uns[key]:
-        raise KeyError(f"no rank screen under {key!r}; run tl.rank_screen first")
-    spec = adata.uns[key]
+    spec = _unwrap_screen_spec(adata, key, "per_rank")
     if method is not None and method not in ("glm", "cross_split"):
         raise ValueError(f"method must be 'glm', 'cross_split', or None, got {method!r}")
     if rank is None:
@@ -143,6 +152,19 @@ def screen_table(adata, key="pf_rank_screen", *, rank=None, method=None):
             "glm_n_hits": np.asarray(scr["glm_n_hits"], dtype=np.int64),
             "glm_pass": np.asarray(scr["glm_pass"], dtype=bool),
         }
+        for m in spec.get("modalities", []):
+            if f"glm_n_hits_{m}" in scr:
+                cols[f"glm_n_hits_{m}"] = np.asarray(scr[f"glm_n_hits_{m}"], dtype=np.int64)
+            if f"glm_pass_{m}" in scr:
+                cols[f"glm_pass_{m}"] = np.asarray(scr[f"glm_pass_{m}"], dtype=bool)
+            if f"glm_r_ab_modality_{m}" in scr:
+                cols[f"glm_r_ab_modality_{m}"] = np.asarray(
+                    scr[f"glm_r_ab_modality_{m}"], dtype=np.float64
+                )
+            if f"glm_null_n_hits_{m}" in scr:
+                cols[f"glm_null_n_hits_{m}"] = np.asarray(
+                    scr[f"glm_null_n_hits_{m}"], dtype=np.int64
+                )
         if "glm_r_ab" in scr:
             cols["glm_r_ab"] = np.asarray(scr["glm_r_ab"], dtype=np.float64)
         if "glm_cv_train_r" in scr:
@@ -168,6 +190,11 @@ def screen_table(adata, key="pf_rank_screen", *, rank=None, method=None):
     n = len(scr["cross_split_mean_r_sym"])
     index = pd.Index([f"match_{k + 1}" for k in range(n)], name="match_rank")
     return pd.DataFrame(cols, index=index)
+
+
+def joint_screen_table(obj, key="pf_joint_rank_screen", *, rank=None):
+    """Per-IC table from :func:`programfinder.tl.joint_rank_screen`."""
+    return screen_table(obj, key=key, rank=rank, method="glm")
 
 
 _RANK_SCREEN_ALL_COLUMNS = (
@@ -197,6 +224,9 @@ _RANK_SCREEN_NEW_COLUMNS = (
 def rank_screen_table(adata, key="pf_rank_screen", *, scope="both"):
     """One row per screened rank with the aggregated screening summary.
 
+    Accepts either an ``AnnData`` with ``adata.uns[key]`` or the result
+    dictionary returned by :func:`programfinder.tl.joint_rank_screen`.
+
     ``scope`` selects which summary columns to return:
 
     - ``"new"``: metrics computed over the ``r - r_prev`` newly learned ICs at
@@ -208,21 +238,42 @@ def rank_screen_table(adata, key="pf_rank_screen", *, scope="both"):
 
     if scope not in ("both", "new", "all"):
         raise ValueError(f"scope must be 'both', 'new', or 'all', got {scope!r}")
-    if key not in adata.uns or "summary" not in adata.uns[key]:
-        raise KeyError(f"no rank screen under {key!r}; run tl.rank_screen first")
-    summary = adata.uns[key]["summary"]
-    ranks = np.asarray(adata.uns[key]["ranks"], dtype=np.int64)
+    spec = _unwrap_screen_spec(adata, key, "summary")
+    summary = spec["summary"]
+    ranks = np.asarray(spec["ranks"], dtype=np.int64)
+    mods = list(spec.get("modalities", []))
+    mod_all = tuple(
+        col
+        for m in mods
+        for col in (
+            f"n_glm_pass_{m}",
+            f"median_glm_hits_{m}",
+            f"median_glm_r_ab_{m}",
+            f"median_glm_r_ab_modality_{m}",
+            f"null_max_glm_hits_{m}",
+        )
+    )
+    mod_new = tuple(
+        col
+        for m in mods
+        for col in (f"new_n_glm_pass_{m}", f"new_median_glm_hits_{m}")
+    )
     want = {
-        "all": _RANK_SCREEN_ALL_COLUMNS,
-        "new": _RANK_SCREEN_NEW_COLUMNS,
-        "both": _RANK_SCREEN_ALL_COLUMNS + _RANK_SCREEN_NEW_COLUMNS,
+        "all": _RANK_SCREEN_ALL_COLUMNS + mod_all,
+        "new": _RANK_SCREEN_NEW_COLUMNS + mod_new,
+        "both": _RANK_SCREEN_ALL_COLUMNS + mod_all + _RANK_SCREEN_NEW_COLUMNS + mod_new,
     }[scope]
     ordered = [c for c in want if c in summary]
     if scope == "both":
-        ordered += [c for c in summary if c != "rank" and c not in ordered]
+        ordered += sorted(c for c in summary if c != "rank" and c not in ordered)
     return pd.DataFrame(
         {k: np.asarray(summary[k]) for k in ordered}, index=pd.Index(ranks, name="rank")
     )
+
+
+def joint_rank_screen_table(obj, key="pf_joint_rank_screen", *, scope="both"):
+    """One row per screened rank from :func:`programfinder.tl.joint_rank_screen`."""
+    return rank_screen_table(obj, key=key, scope=scope)
 
 
 def _unwrap_joint_spec(obj, key, expected_field, hint):

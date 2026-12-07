@@ -21,6 +21,8 @@ Labelled pandas DataFrames reading stored ProgramFinder results out of
    mcv_weight_table
    joint_rank_scan_table
    joint_rank_spectra_table
+   joint_rank_screen_table
+   joint_screen_table
    stability_table
    copy_number_table
 ```

@@ -15,7 +15,7 @@ along **cells** and **features**, offering a fast **PCA-level** rank estimator
 | Method | Level | What is split? | Modalities | Needs `cuglm`? | QC spline control? | When to use |
 |---|---|---|---|---|---|---|
 | {func}`~programfinder.tl.rank_scan` / {func}`~programfinder.tl.joint_rank_scan` | **PCA** *(recommended)* | **Cells** (CV folds) **& features** (disjoint 50/50 halves) | NB RNA, Bernoulli ATAC, joint RNA+ATAC | No | Yes (`qc_keys`) | Fast default for picking $r^*$ before full-cohort PCA + gICA |
-| {func}`~programfinder.tl.rank_screen` (`method="glm"`) | **ICA** | **Cells** (CV folds) **& features** (disjoint 50/50 halves) | NB RNA & Bernoulli ATAC (100% depth) | Yes | Samples / covariates (`sample_key`, `covariates_key`) | Directly count how many ICs have held-out DE genes/peaks (`plateau_rank`) |
+| {func}`~programfinder.tl.rank_screen` (`method="glm"`) / {func}`~programfinder.tl.joint_rank_screen` | **ICA** | **Cells** (CV folds) **& features** (disjoint 50/50 halves) | NB RNA, Bernoulli ATAC, joint RNA+ATAC (100% depth) | Yes | Samples / covariates (`sample_key`, `covariates_key`) | Directly count how many ICs have held-out DE genes/peaks (`plateau_rank`) |
 | {func}`~programfinder.tl.rank_screen` (`method="cross_split"`) | **ICA** | **Cells** (disjoint 50/50 halves) | Single-modality NB RNA or Bernoulli ATAC | No | No | Test whether the full residual model → PCA → gICA pipeline reproduces |
 
 ```{raw} html
@@ -54,7 +54,7 @@ along **cells** and **features**, offering a fast **PCA-level** rank estimator
   <text x="410" y="29.5" text-anchor="middle" class="pf-s-pill-text">ICA RANK SWEEP</text>
   <g transform="translate(0 26)">
     <text x="410" y="30" text-anchor="middle" class="pf-s-tamber">2. Feature-Split CV GLM Plateau</text>
-    <text x="410" y="45" text-anchor="middle" class="pf-s-sub">tl.rank_screen(method="glm")</text>
+    <text x="410" y="45" text-anchor="middle" class="pf-s-sub">tl.rank_screen / tl.joint_rank_screen</text>
     <text x="416" y="62" text-anchor="middle" class="pf-s-sub" style="font-size:9px">features (columns)</text>
     <line x1="330" y1="66" x2="502" y2="66" class="pf-s-dash"/>
     <text x="312" y="119" text-anchor="middle" class="pf-s-sub" style="font-size:9px" transform="rotate(-90 312 119)">cells (rows)</text>
@@ -70,7 +70,7 @@ along **cells** and **features**, offering a fast **PCA-level** rank estimator
     <text x="460" y="156" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px"><tspan class="pf-s-tgreen" style="font-size:8.5px">counts_B</tspan> ~ <tspan class="pf-s-tamber" style="font-size:8.5px">act_A</tspan></text>
     <text x="410" y="190" text-anchor="middle" class="pf-s-label">How many ICs retain held-out</text>
     <text x="410" y="205" text-anchor="middle" class="pf-s-label">DE genes/peaks on unseen cells?</text>
-    <text x="410" y="227" text-anchor="middle" class="pf-s-sub">RNA • ATAC • Needs cuglm</text>
+    <text x="410" y="227" text-anchor="middle" class="pf-s-sub">RNA • ATAC • Joint • Needs cuglm</text>
   </g>
 </svg>
 <svg class="pf-sch-row-start" viewBox="547 0 273 276" style="flex-grow: 273" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -331,14 +331,20 @@ with {func}`~programfinder.pl.rank_scan` or
 
 ---
 
-## 2. ICA-level rank screening (`tl.rank_screen`)
+## 2. ICA-level rank screening (`tl.rank_screen` & `tl.joint_rank_screen`)
 
-When you want to evaluate candidate ranks directly at the **ICA** level on a
-single modality, {func}`~programfinder.tl.rank_screen` provides two
-complementary criteria (`method="glm"`, `method="cross_split"`, or
-`method="both"`), tabulated via {func}`~programfinder.get.rank_screen_table` /
-{func}`~programfinder.get.screen_table` and plotted via
-{func}`~programfinder.pl.rank_screen`.
+When you want to evaluate candidate ranks directly at the **ICA** level,
+{func}`~programfinder.tl.rank_screen` provides two complementary criteria for
+single modalities (`method="glm"`, `method="cross_split"`, or `method="both"`),
+while {func}`~programfinder.tl.joint_rank_screen` extends the held-out CV
+feature-split GLM screen to paired multi-modal cohorts (e.g. RNA + ATAC with
+Modality-Balanced JADE). Tabulate with
+{func}`~programfinder.get.rank_screen_table` /
+{func}`~programfinder.get.screen_table` (or
+{func}`~programfinder.get.joint_rank_screen_table` /
+{func}`~programfinder.get.joint_screen_table`) and plot with
+{func}`~programfinder.pl.rank_screen` /
+{func}`~programfinder.pl.joint_rank_screen`.
 
 ### Feature-split CV GLM-hit plateau (`method="glm"`)
 
@@ -494,7 +500,7 @@ keeping **100% UMI / fragment depth**:
   <text x="736" y="298" text-anchor="middle" class="pf-s-sub">on the final fit</text>
 </svg>
 </div>
-<figcaption><strong>Held-out CV feature-split GLM rank screening (<code>tl.rank_screen(..., method="glm")</code>).</strong> Training PCAs and held-out feature-half projections are computed only once at the largest candidate rank and reused for every smaller rank <em>r</em>. Opposite-half <code>cuglm</code> Wald tests are combined across CV folds by precision-weighted (inverse-variance) meta-analysis so all <em>N</em> cells contribute without leakage.</figcaption>
+<figcaption><strong>Held-out CV feature-split GLM rank screening (<code>tl.rank_screen(..., method="glm")</code> / <code>tl.joint_rank_screen</code>).</strong> Training PCAs and held-out feature-half projections are computed only once at the largest candidate rank and reused for every smaller rank <em>r</em>. Opposite-half <code>cuglm</code> Wald tests are combined across CV folds by precision-weighted (inverse-variance) meta-analysis so all <em>N</em> cells contribute without leakage.</figcaption>
 </figure>
 ```
 

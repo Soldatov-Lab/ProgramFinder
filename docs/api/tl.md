@@ -30,6 +30,7 @@ chromosome-scale dosage read-outs on `AnnData`.
    joint_pca
    mcv_weight_sweep
    joint_rank_scan
+   joint_rank_screen
 ```
 
 ## Rank screening
