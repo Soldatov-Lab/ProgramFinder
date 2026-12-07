@@ -303,3 +303,92 @@ a.headerlink {
 a.headerlink:hover {
     color: var(--pf-green-dark);
 }
+
+/* ── Methodology SVG schematics (light & sepia dark mode aware) ───────────── */
+:root {
+    --pf-sch-bg: #f8fafc;
+    --pf-sch-card: #ffffff;
+    --pf-sch-border: #cbd5e1;
+    --pf-sch-text: #1e293b;
+    --pf-sch-muted: #475569;
+    --pf-sch-blue-fill: #e0f2fe;
+    --pf-sch-blue-stroke: #0284c7;
+    --pf-sch-blue-text: #0369a1;
+    --pf-sch-amber-fill: #fef3c7;
+    --pf-sch-amber-stroke: #d97706;
+    --pf-sch-amber-text: #b45309;
+    --pf-sch-green-fill: #ecfccb;
+    --pf-sch-green-stroke: #65a30d;
+    --pf-sch-green-text: #3f6212;
+    --pf-sch-purple-fill: #f3e8ff;
+    --pf-sch-purple-stroke: #9333ea;
+    --pf-sch-purple-text: #6b21a8;
+    --pf-sch-red-fill: #fee2e2;
+    --pf-sch-red-stroke: #dc2626;
+    --pf-sch-red-text: #b91c1c;
+    --pf-sch-arrow: #64748b;
+}
+
+html[data-theme="dark"] {
+    --pf-sch-bg: oklch(22% 0.016 70);
+    --pf-sch-card: oklch(27% 0.020 70);
+    --pf-sch-border: oklch(42% 0.024 70);
+    --pf-sch-text: oklch(91% 0.018 80);
+    --pf-sch-muted: oklch(75% 0.020 75);
+    --pf-sch-blue-fill: rgba(56, 189, 248, 0.16);
+    --pf-sch-blue-stroke: #38bdf8;
+    --pf-sch-blue-text: #7dd3fc;
+    --pf-sch-amber-fill: rgba(251, 191, 36, 0.16);
+    --pf-sch-amber-stroke: #f59e0b;
+    --pf-sch-amber-text: #fcd34d;
+    --pf-sch-green-fill: rgba(132, 204, 22, 0.16);
+    --pf-sch-green-stroke: #84cc16;
+    --pf-sch-green-text: #bef264;
+    --pf-sch-purple-fill: rgba(192, 132, 252, 0.16);
+    --pf-sch-purple-stroke: #c084fc;
+    --pf-sch-purple-text: #e9d5ff;
+    --pf-sch-red-fill: rgba(248, 113, 113, 0.16);
+    --pf-sch-red-stroke: #f87171;
+    --pf-sch-red-text: #fca5a5;
+    --pf-sch-arrow: oklch(72% 0.020 75);
+}
+
+figure.pf-schematic {
+    margin: 1.25rem 0 1.5rem 0;
+    padding: 0.85rem;
+    background: var(--pf-sch-bg);
+    border: 1px solid var(--pf-sch-border);
+    border-radius: 8px;
+}
+
+figure.pf-schematic svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+figure.pf-schematic figcaption {
+    margin-top: 0.65rem;
+    font-size: 0.86rem;
+    line-height: 1.45;
+    color: var(--pf-sch-muted);
+}
+
+.pf-s-card { fill: var(--pf-sch-card); stroke: var(--pf-sch-border); stroke-width: 1.2; }
+.pf-s-blue { fill: var(--pf-sch-blue-fill); stroke: var(--pf-sch-blue-stroke); stroke-width: 1.4; }
+.pf-s-amber { fill: var(--pf-sch-amber-fill); stroke: var(--pf-sch-amber-stroke); stroke-width: 1.4; }
+.pf-s-green { fill: var(--pf-sch-green-fill); stroke: var(--pf-sch-green-stroke); stroke-width: 1.4; }
+.pf-s-purple { fill: var(--pf-sch-purple-fill); stroke: var(--pf-sch-purple-stroke); stroke-width: 1.4; }
+.pf-s-red { fill: var(--pf-sch-red-fill); stroke: var(--pf-sch-red-stroke); stroke-width: 1.4; }
+.pf-s-title { fill: var(--pf-sch-text); font-weight: 700; font-size: 13px; }
+.pf-s-label { fill: var(--pf-sch-text); font-weight: 600; font-size: 11.5px; }
+.pf-s-sub { fill: var(--pf-sch-muted); font-size: 10.5px; }
+.pf-s-tblue { fill: var(--pf-sch-blue-text); font-weight: 600; font-size: 11.5px; }
+.pf-s-tamber { fill: var(--pf-sch-amber-text); font-weight: 600; font-size: 11.5px; }
+.pf-s-tgreen { fill: var(--pf-sch-green-text); font-weight: 600; font-size: 11.5px; }
+.pf-s-tpurple { fill: var(--pf-sch-purple-text); font-weight: 600; font-size: 11.5px; }
+.pf-s-tred { fill: var(--pf-sch-red-text); font-weight: 600; font-size: 11.5px; }
+.pf-s-line { stroke: var(--pf-sch-arrow); stroke-width: 1.5; fill: none; }
+.pf-s-dash { stroke: var(--pf-sch-border); stroke-width: 1.2; stroke-dasharray: 4 3; fill: none; }
+.pf-s-arrow-head { fill: var(--pf-sch-arrow); }
