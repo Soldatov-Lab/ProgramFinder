@@ -142,11 +142,19 @@ def screen_table(adata, key="pf_rank_screen", *, rank=None, method=None):
         cols = {
             "glm_n_hits": np.asarray(scr["glm_n_hits"], dtype=np.int64),
             "glm_pass": np.asarray(scr["glm_pass"], dtype=bool),
+        }
+        if "glm_r_ab" in scr:
+            cols["glm_r_ab"] = np.asarray(scr["glm_r_ab"], dtype=np.float64)
+        if "glm_cv_train_r" in scr:
+            cols["glm_cv_train_r"] = np.asarray(scr["glm_cv_train_r"], dtype=np.float64)
+        if "glm_null_n_hits" in scr:
+            cols["glm_null_n_hits"] = np.asarray(scr["glm_null_n_hits"], dtype=np.int64)
+        cols.update({
             "is_new": np.asarray(scr["is_new"], dtype=bool),
             "prev_match": _fmt_partner(scr["prev_match"]),
             "prev_match_r": np.asarray(scr["prev_match_r"], dtype=np.float64),
             "prev_max_abs_r": np.asarray(scr["prev_max_abs_r"], dtype=np.float64),
-        }
+        })
         n = len(scr["glm_n_hits"])
         return pd.DataFrame(cols, index=pd.Index([f"c{k}" for k in range(n)], name="ic"))
 
@@ -166,6 +174,9 @@ _RANK_SCREEN_ALL_COLUMNS = (
     "n_glm_pass",
     "frac_glm_pass",
     "median_glm_hits",
+    "median_glm_r_ab",
+    "median_glm_cv_train_r",
+    "null_max_glm_hits",
     "n_cross_split_pass",
     "n_cross_split_pass_std",
     "frac_cross_split_pass",

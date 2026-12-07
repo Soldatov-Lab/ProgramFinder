@@ -9,10 +9,10 @@
 
 from __future__ import annotations
 
-from functools import partial
 import numbers
 import time
 import warnings
+from functools import partial
 
 import numpy as np
 from scipy import sparse
@@ -21,7 +21,7 @@ from scipy.optimize import linear_sum_assignment
 from .. import _feature_split, _joint, _pca, _screen, _stability
 from .._backend import _backend, resolve_device, to_host
 from .._basis import CONTRASTS, feature_ica
-from .._residual import BernoulliResidualOperator, NBResidualOperator, _null_parameters
+from .._residual import BernoulliResidualOperator, NBResidualOperator
 from ..pp import _counts, residual_operator
 from . import joint as tl_joint
 from .decomposition import _span
@@ -91,91 +91,8 @@ def _pca_sketch_params(adata, use_key):
     return _pca_sketch_params_from_dict(pca_params)
 
 
-def _resolve_glm_inputs(
-    adata,
-    *,
-    residual_key,
-    res_spec,
-    layer,
-    family,
-    link,
-    dispersion,
-    size_factors_key,
-    covariates_key,
-):
-    """Resolve response matrix, GLM family/link, dispersion, size factors, covariates."""
-    use_layer = res_spec["layer"] if layer is None else layer
-    counts = _counts(adata, use_layer)
-
-    if family == "auto":
-        if res_spec["model"] == "bernoulli":
-            fam, lnk = "binomial", ("cloglog" if link is None else link)
-        else:
-            fam, lnk = "nb", link
-    else:
-        fam, lnk = family, link
-
-    is_auto_disp = isinstance(dispersion, str) and dispersion == "auto"
-    if fam != "nb":
-        disp = None
-    elif is_auto_disp:
-        disp_col = f"{residual_key}_dispersion"
-        if res_spec["model"] == "nb" and disp_col in adata.var:
-            disp = np.asarray(adata.var[disp_col], dtype=np.float64)
-        else:
-            disp = "glmgampoi"
-    else:
-        disp = dispersion
-
-    needs_sf = fam in ("nb", "poisson") or (fam == "binomial" and lnk == "cloglog")
-    if size_factors_key is not None:
-        sf = np.asarray(adata.obs[size_factors_key], dtype=np.float64)
-    elif needs_sf:
-        depth_col = f"{residual_key}_depth"
-        depth = np.asarray(adata.obs[depth_col], dtype=np.float64)
-        sf = depth / depth.mean() if res_spec["model"] == "bernoulli" else depth
-    else:
-        sf = None
-
-    covariates = _encode_covariates(adata, covariates_key)
-    return counts, use_layer, fam, lnk, disp, is_auto_disp, sf, covariates
-
-
-def _parse_count_split(count_split, *, family, counts):
-    if count_split is None or count_split is False:
-        return None
-    if isinstance(count_split, str) and count_split == "auto":
-        if family not in ("nb", "poisson"):
-            warnings.warn(
-                f"count_split='auto' does not apply to family={family!r}; running in-sample "
-                "GLM without count-splitting (consider method='cross_split' for Bernoulli/ATAC).",
-                UserWarning,
-                stacklevel=3,
-            )
-            return None
-        data = counts.data if sparse.issparse(counts) else counts
-        if _screen._is_nonneg_integer(data):
-            return 0.5
-        warnings.warn(
-            "count_split='auto' detected non-integer counts; falling back to in-sample GLM "
-            "without count-splitting (pass count_split=False to silence).",
-            UserWarning,
-            stacklevel=3,
-        )
-        return None
-    if count_split is True:
-        return 0.5
-    if isinstance(count_split, (int, float, np.integer, np.floating)):
-        p = float(count_split)
-        if np.isfinite(p) and 0.0 < p < 1.0:
-            return p
-    raise ValueError(
-        f"count_split must be 'auto', None, bool, or a float in (0, 1), got {count_split!r}"
-    )
-
-
 def _build_part_residual_operator(adata, counts_part, *, residual_key, res_spec, device, rows=None):
-    """Build an independent residual operator on a count-split or cell-split partition.
+    """Build an independent residual operator on a cell-split partition.
 
     Inherits the recorded residual settings (model, residual type, depth bins,
     block size, clip, and fixed-vs-MoM dispersion) while re-estimating feature
@@ -190,8 +107,10 @@ def _build_part_residual_operator(adata, counts_part, *, residual_key, res_spec,
     clip = res_spec.get("clip")
     depth_col = f"{residual_key}_depth"
 
-    if rows is not None and model == "bernoulli":
-        depths = np.asarray(adata.obs[depth_col], dtype=np.float64)[rows]
+    if model == "bernoulli":
+        depths = np.asarray(adata.obs[depth_col], dtype=np.float64)
+        if rows is not None:
+            depths = depths[rows]
         return BernoulliResidualOperator(
             counts_part,
             depths=depths,
@@ -349,6 +268,407 @@ def _run_cross_split_screen(
     return per_rank_cs, summary_arrays, plateau_rank, n_plateau
 
 
+def _run_feature_split_rank_screen(
+    adata,
+    ranks_list,
+    *,
+    residual_key,
+    res_spec,
+    use_key,
+    layer,
+    contrast,
+    family,
+    link,
+    dispersion,
+    size_factors_key,
+    depth_key,
+    sample_key,
+    covariates_key,
+    cv_folds,
+    scope,
+    split_mode,
+    half_a,
+    peak_block_bp,
+    chrom_key,
+    pos_key,
+    min_feature_nuclei,
+    m_union,
+    chunk_features,
+    alpha,
+    min_abs_coef,
+    min_hits,
+    null,
+    null_max_features,
+    seed,
+    dev,
+    max_sweeps,
+    threshold,
+    schedule_seed,
+    max_iter,
+    tol,
+    glm_tol,
+    glm_max_iter,
+):
+    """Hoisted held-out CV feature-split joint GLM rank screen across ``ranks_list``."""
+    if not _is_int(cv_folds) or int(cv_folds) < 2:
+        raise ValueError(f"cv_folds must be an integer >= 2 for feature_split, got {cv_folds!r}")
+    cv_folds = int(cv_folds)
+    if scope not in ("top_union", "all"):
+        raise ValueError(f"scope must be 'top_union' or 'all', got {scope!r}")
+    if null and null_max_features is not None and int(null_max_features) < 1:
+        raise ValueError(f"null_max_features must be >= 1, got {null_max_features!r}")
+
+    n_obs, n_vars = int(adata.n_obs), int(adata.n_vars)
+    max_r = ranks_list[-1]
+    use_gpu = dev == "gpu"
+
+    model = str(res_spec["model"])
+    fam = ("binomial" if model == "bernoulli" else "nb") if family == "auto" else family
+    if link is not None and fam != "binomial":
+        raise ValueError(f"link only applies to family='binomial', got family={fam!r}")
+    lnk = ("cloglog" if fam == "binomial" else None) if link is None else link
+
+    is_auto_disp = isinstance(dispersion, str) and dispersion == "auto"
+    if fam != "nb":
+        disp = None
+    elif is_auto_disp:
+        disp = "glmgampoi"
+    else:
+        disp = dispersion
+
+    samples = None
+    if sample_key is not None:
+        if sample_key not in adata.obs:
+            raise KeyError(f"sample_key {sample_key!r} not found in adata.obs")
+        samples = adata.obs[sample_key].astype(str).to_numpy()
+    covariates = _encode_covariates(adata, covariates_key)
+
+    folds = _joint.stratified_kfold_splits(
+        samples if samples is not None else n_obs, cv_folds, seed=seed
+    )
+    min_tr = min(tr.size for tr, _ in folds)
+    max_cv_rank = min(min_tr - 1, n_vars - 1)
+    if max_r > max_cv_rank:
+        raise ValueError(
+            f"feature_split CV requires max(ranks) <= min(min_train_obs - 1, n_vars - 1) "
+            f"({max_cv_rank}), got max(ranks)={max_r} for shape {adata.shape}"
+        )
+
+    mask_a, used_split_mode = _resolve_split_mask(
+        adata,
+        model=model,
+        split_mode=split_mode,
+        half_a=half_a,
+        peak_block_bp=peak_block_bp,
+        chrom_key=chrom_key,
+        pos_key=pos_key,
+        seed=seed,
+    )
+
+    use_layer = res_spec["layer"] if layer is None else layer
+    Y_csc = sparse.csc_matrix(_counts(adata, use_layer), dtype=np.float32, copy=True)
+    Y_csc.sum_duplicates()
+    Y_csc.eliminate_zeros()
+
+    min_nuc = (
+        (min(100, max(1, n_obs // 20)) if fam == "nb" else 0)
+        if min_feature_nuclei is None
+        else int(min_feature_nuclei)
+    )
+
+    spec_depth_key = res_spec.get("depth_key")
+    if depth_key is not None:
+        depth = np.asarray(adata.obs[depth_key], dtype=np.float64)
+    elif size_factors_key is not None:
+        depth = np.asarray(adata.obs[size_factors_key], dtype=np.float64)
+    elif spec_depth_key is not None and spec_depth_key in adata.obs:
+        depth = np.asarray(adata.obs[spec_depth_key], dtype=np.float64)
+    elif f"{residual_key}_depth" in adata.obs:
+        depth = np.asarray(adata.obs[f"{residual_key}_depth"], dtype=np.float64)
+    else:
+        depth = np.maximum(np.asarray(Y_csc.sum(axis=1)).ravel().astype(np.float64), 1.0)
+
+    u_spec = tl_joint._resolve_modality_spec(adata, residual_key=residual_key)
+    if layer is not None:
+        u_spec = dict(u_spec)
+        u_spec["counts"] = _counts(adata, use_layer).tocsr()
+        if res_spec.get("depth_key") is None:
+            u_spec["depth"] = np.maximum(
+                np.asarray(u_spec["counts"].sum(axis=1)).ravel().astype(np.float64), 1.0
+            )
+    oversample, n_power, pca_method = _pca_sketch_params(adata, use_key)
+
+    # 1. Full-data PCA up to max_r (reuse stored use_key when compatible, else fit once)
+    comp_key = f"{use_key}_components"
+    can_reuse = (
+        layer is None
+        and use_key in adata.uns
+        and f"X_{use_key}" in adata.obsm
+        and comp_key in adata.varm
+        and adata.varm[comp_key].shape[1] >= max_r
+        and adata.uns[use_key].get("params", {}).get("residual_key", residual_key) == residual_key
+    )
+    if can_reuse:
+        scores_full, comps_full = _span(adata, use_key, max_r)
+    else:
+        op_full = tl_joint._fit_centred_operator(
+            u_spec["counts"], u_spec["depth"],
+            model=u_spec["model"], residual=u_spec["residual"], clip=u_spec["clip"],
+            depth_bins=u_spec["depth_bins"], block_size=u_spec["block_size"],
+            dispersion=u_spec["dispersion"], device=dev, return_frozen=False,
+        )
+        pca_full = _pca.randomized_pca(
+            op_full, max_r, oversample=oversample, n_power=n_power,
+            seed=int(seed), xp=op_full._xp, method=pca_method,
+        )
+        scores_full = np.asarray(pca_full["scores"], dtype=np.float64)
+        comps_full = np.asarray(pca_full["components"], dtype=np.float64)
+        _pca.require_rank(pca_full["singular_values"], max_r, "rank_screen feature-split full PCA")
+        del op_full, pca_full
+        tl_joint._free_gpu(dev)
+
+    # 2. Hoist per-fold training PCA and held-out feature-half projections once at max_r
+    fold_cache = []
+    tested_union = np.zeros(n_vars, dtype=bool)
+    for f_idx, (tr_idx, te_idx) in enumerate(folds):
+        op_tr, fr_u = tl_joint._fit_centred_operator(
+            u_spec["counts"][tr_idx], u_spec["depth"][tr_idx],
+            model=u_spec["model"], residual=u_spec["residual"], clip=u_spec["clip"],
+            depth_bins=u_spec["depth_bins"], block_size=u_spec["block_size"],
+            dispersion=u_spec["dispersion"], device=dev, return_frozen=True,
+        )
+        pca_tr = _pca.randomized_pca(
+            op_tr, max_r, oversample=oversample, n_power=n_power,
+            seed=int(seed) + f_idx, xp=op_tr._xp, method=pca_method,
+        )
+        P_tr = np.asarray(pca_tr["components"], dtype=np.float64)
+        Z_tr = np.asarray(pca_tr["scores"], dtype=np.float64)
+        _pca.require_rank(pca_tr["singular_values"], max_r, f"rank_screen CV fold {f_idx}")
+        del op_tr, pca_tr
+        tl_joint._free_gpu(dev)
+
+        op_te, alive_u = tl_joint._build_heldout_operator(
+            u_spec["counts"][te_idx], u_spec["depth"][te_idx], fr_u, device=dev
+        )
+        if op_te is None:
+            raise ValueError(f"CV fold {f_idx}: no training-alive features remain")
+        Q_a, Q_b = _feature_split.project_feature_halves(op_te, P_tr[:, alive_u], mask_a[alive_u])
+        del op_te
+        tl_joint._free_gpu(dev)
+
+        Y_te = Y_csc[te_idx].tocsc()
+        Y_te.sum_duplicates()
+        Y_te.eliminate_zeros()
+        det_te = np.diff(Y_te.indptr)
+        min_nuc_f = (
+            0 if min_nuc == 0 else max(1, round(min_nuc * (te_idx.size / float(n_obs))))
+        )
+        tested_f = det_te >= min_nuc_f
+        tested_idx_f = np.flatnonzero(tested_f)
+        if tested_idx_f.size == 0:
+            raise ValueError(
+                f"CV fold {f_idx}: no features pass scaled min_feature_nuclei={min_nuc_f}"
+            )
+        tested_union |= tested_f
+        fold_cache.append({
+            "tr_idx": tr_idx,
+            "te_idx": te_idx,
+            "Z_tr": Z_tr,
+            "P_tr": P_tr,
+            "Q_a": Q_a,
+            "Q_b": Q_b,
+            "Y_te": Y_te,
+            "tested_f": tested_f,
+            "tested_idx_f": tested_idx_f,
+            "depth_te": depth[te_idx],
+            "samp_te": samples[te_idx] if samples is not None else None,
+            "cov_te": covariates[te_idx] if covariates is not None else None,
+        })
+
+    n_genome_union = int(tested_union.sum())
+    fit_fn = partial(
+        _feature_split.fit_feature_split_glm,
+        family=fam,
+        link=lnk,
+        dispersion=disp,
+        chunk_features=chunk_features,
+        max_iter=glm_max_iter,
+        tol=glm_tol,
+        device=dev,
+    )
+    ica_kw = {
+        "contrast": contrast,
+        "use_gpu": use_gpu,
+        "max_sweeps": max_sweeps,
+        "threshold": threshold,
+        "schedule_seed": schedule_seed,
+        "seed": seed,
+        "max_iter": max_iter,
+        "tol": tol,
+    }
+
+    # 3. Sweep candidate ranks: JADE + millisecond hoisted readout + held-out cuglm
+    per_rank = {}
+    summaries = []
+    prev_activities = None
+    for r_pos, r in enumerate(ranks_list):
+        fit_full = feature_ica(scores_full[:, :r], comps_full[:r], **ica_kw)
+        act_full = np.asarray(fit_full["activities"], dtype=np.float64)
+
+        fold_glms, fold_null_glms = [], []
+        fold_r_ab, fold_train_r = [], []
+        null_seeds = np.random.SeedSequence([int(seed), 1, r_pos]).spawn(cv_folds)
+        rng_null_cap = np.random.default_rng(np.random.SeedSequence([int(seed), 2, r_pos]))
+        shared_null_feats = None
+        null_was_capped = False
+
+        for f_idx, fc in enumerate(fold_cache):
+            ica_tr = feature_ica(fc["Z_tr"][:, :r], fc["P_tr"][:r], **ica_kw)
+            M_tr = np.asarray(ica_tr["score_to_activity"], dtype=np.float64)
+            L_tr = np.asarray(ica_tr["loadings"], dtype=np.float64).T
+            act_tr = np.asarray(ica_tr["activities"], dtype=np.float64)
+
+            cj, signs, tr_r = _align_fold_ics(act_full[fc["tr_idx"]], act_tr)
+            M_al = M_tr[:, cj] * signs[None, :]
+            L_al = L_tr[:, cj] * signs[None, :]
+            act_a = fc["Q_a"][:, :r] @ M_al
+            act_b = fc["Q_b"][:, :r] @ M_al
+
+            f_idx_arr = (
+                _select_top_union(L_al, fc["tested_idx_f"], m_union)
+                if scope == "top_union"
+                else None
+            )
+            fg = fit_fn(
+                fc["Y_te"], mask_a, act_a, act_b,
+                depth=fc["depth_te"], tested_mask=fc["tested_f"],
+                samples=fc["samp_te"], covariates=fc["cov_te"],
+                feature_indices=f_idx_arr, n_tested_genome=int(fc["tested_f"].sum()),
+                null=False,
+            )
+            fold_glms.append(fg)
+            fold_r_ab.append(_feature_split.col_corr(act_a, act_b))
+            fold_train_r.append(tr_r)
+
+            if null:
+                null_idx = f_idx_arr
+                if null_max_features is not None:
+                    cand_f = f_idx_arr if f_idx_arr is not None else fc["tested_idx_f"]
+                    if shared_null_feats is None:
+                        cap = int(null_max_features)
+                        c_a = cand_f[~mask_a[cand_f]]
+                        c_b = cand_f[mask_a[cand_f]]
+                        cap_a, cap_b = (cap + 1) // 2, cap // 2
+                        if cap_a < c_a.size or cap_b < c_b.size:
+                            null_was_capped = True
+                            pa = (
+                                rng_null_cap.choice(c_a, size=min(cap_a, c_a.size), replace=False)
+                                if cap_a > 0 and c_a.size > 0
+                                else np.zeros(0, dtype=np.int64)
+                            )
+                            pb = (
+                                rng_null_cap.choice(c_b, size=min(cap_b, c_b.size), replace=False)
+                                if cap_b > 0 and c_b.size > 0
+                                else np.zeros(0, dtype=np.int64)
+                            )
+                            shared_null_feats = np.sort(np.concatenate([pa, pb])).astype(np.int64)
+                    if shared_null_feats is not None:
+                        null_idx = np.intersect1d(cand_f, shared_null_feats)
+                        if null_idx.size < cand_f.size:
+                            null_was_capped = True
+                ng = fit_fn(
+                    fc["Y_te"], mask_a, act_a, act_b,
+                    depth=fc["depth_te"], tested_mask=fc["tested_f"],
+                    samples=fc["samp_te"], covariates=fc["cov_te"],
+                    feature_indices=null_idx, n_tested_genome=int(fc["tested_f"].sum()),
+                    null=True, null_seed=int(null_seeds[f_idx].generate_state(1)[0]),
+                    null_max_features=None,
+                )
+                fold_null_glms.append(ng)
+
+        meta_glm = _meta_combine_fold_glms(
+            fold_glms, K=r, scope=scope, n_genome=n_genome_union, mask_a=mask_a
+        )
+        n_sig, n_sig_fc, _ = _summarize_glm(
+            meta_glm, alpha=float(alpha), min_abs_coef=float(min_abs_coef)
+        )
+        hits = n_sig_fc if float(min_abs_coef) > 0.0 else n_sig
+        r_ab_mean = np.nanmean(np.vstack(fold_r_ab), axis=0)
+        cv_r_mean = np.mean(np.vstack(fold_train_r), axis=0)
+
+        res_r = {
+            "glm_n_hits": hits,
+            "glm_pass": hits >= int(min_hits),
+            "glm_n_tested": np.full(r, n_genome_union, dtype=np.int64),
+            "glm_r_ab": r_ab_mean,
+            "glm_cv_train_r": cv_r_mean,
+        }
+        if null:
+            meta_null = _meta_combine_fold_glms(
+                fold_null_glms, K=r, scope=scope, n_genome=n_genome_union,
+                mask_a=mask_a, force_conservative=null_was_capped,
+            )
+            ns_n, ns_fc_n, _ = _summarize_glm(
+                meta_null, alpha=float(alpha), min_abs_coef=float(min_abs_coef)
+            )
+            res_r["glm_null_n_hits"] = ns_fc_n if float(min_abs_coef) > 0.0 else ns_n
+
+        if prev_activities is None:
+            res_r.update({
+                "is_new": np.ones(r, dtype=bool),
+                "prev_match": np.full(r, -1, dtype=np.int64),
+                "prev_match_r": np.full(r, np.nan, dtype=np.float64),
+                "prev_max_abs_r": np.full(r, np.nan, dtype=np.float64),
+            })
+        else:
+            res_r.update(_screen.match_previous_rank(prev_activities, act_full))
+
+        step_sum = _screen.summarize_rank_step(res_r)
+        step_sum["median_glm_r_ab"] = float(np.nanmedian(r_ab_mean))
+        step_sum["median_glm_cv_train_r"] = float(np.nanmedian(cv_r_mean))
+        if null:
+            step_sum["null_max_glm_hits"] = int(res_r["glm_null_n_hits"].max())
+        res_r["summary"] = step_sum
+        per_rank[str(r)] = res_r
+        summaries.append(step_sum)
+        prev_activities = act_full
+
+    summary_arrays = {col: np.asarray([s[col] for s in summaries]) for col in summaries[0]}
+    n_pass_arr = np.asarray(summary_arrays["n_glm_pass"], dtype=np.int64)
+    glm_n_plateau = int(n_pass_arr.max())
+    glm_plateau_rank = int(ranks_list[int(np.argmax(n_pass_arr == glm_n_plateau))])
+    disp_record = (
+        dispersion
+        if (
+            dispersion is None
+            or isinstance(dispersion, (str, int, float, np.integer, np.floating))
+        )
+        else "array"
+    )
+    glm_params = {
+        "layer": use_layer,
+        "family": fam,
+        "link": lnk,
+        "dispersion": disp_record,
+        "size_factors_key": size_factors_key,
+        "depth_key": depth_key,
+        "sample_key": sample_key,
+        "covariates_key": covariates_key,
+        "cv_folds": cv_folds,
+        "scope": scope,
+        "split_mode": used_split_mode,
+        "min_feature_nuclei": int(min_nuc),
+        "m_union": int(m_union),
+        "alpha": float(alpha),
+        "min_abs_coef": float(min_abs_coef),
+        "min_hits": int(min_hits),
+        "null": bool(null),
+    }
+    del fold_cache, scores_full, comps_full, Y_csc, prev_activities
+    tl_joint._free_gpu(dev)
+    return per_rank, summary_arrays, glm_plateau_rank, glm_n_plateau, glm_params
+
+
 def rank_screen(
     adata,
     ranks,
@@ -358,7 +678,20 @@ def rank_screen(
     use_key="pf_pca",
     residual_key="pf_residual",
     key_added="pf_rank_screen",
-    count_split="auto",
+    cv_folds=2,
+    scope="top_union",
+    split_mode="auto",
+    half_a=None,
+    peak_block_bp=1_000_000,
+    chrom_key="pf_chrom",
+    pos_key="pf_mid",
+    sample_key=None,
+    depth_key=None,
+    min_feature_nuclei=None,
+    m_union=100,
+    chunk_features=10_000,
+    null=False,
+    null_max_features=None,
     n_splits=3,
     min_r=0.30,
     layer=None,
@@ -367,8 +700,6 @@ def rank_screen(
     dispersion="auto",
     size_factors_key=None,
     covariates_key=None,
-    glm_mode="joint",
-    glm_test=None,
     alpha=0.05,
     min_abs_coef=0.0,
     min_hits=5,
@@ -379,32 +710,28 @@ def rank_screen(
     schedule_seed=None,
     max_iter=1000,
     tol=1e-7,
-    batch_size=None,
     glm_tol=1e-8,
     glm_max_iter=100,
     copy=False,
 ):
-    """Screen ICA ranks via count-split GLM hits and/or cell-split cross-projection ICA.
+    """Screen ICA ranks via held-out CV feature-split GLM and/or cell-split cross-projection ICA.
 
     ``method`` chooses the screening criterion:
 
-    - ``"glm"`` (default): **count-split GLM-hit plateau**. For integer count
-      families (``nb`` / ``poisson``), ``count_split="auto"`` splits counts
-      50/50 via Binomial thinning ``X_fit ~ Binomial(X, p)``,
-      ``X_test = X - X_fit``. PCA and feature-space gICA are fitted on
-      ``X_fit`` at every rank ``r`` in ``ranks``, and :mod:`cuglm` tests each
-      IC's cell activity against ``X_test``. Under a Poisson null the folds are
-      strictly independent (Neufeld et al. 2024); for NB counts with modest
-      overdispersion this acts as a fast thinning heuristic (residual covariance
-      ``p(1-p)*phi*mu^2`` grows with overdispersion). Pass ``count_split=False``
-      for in-sample screening using the stored ``use_key`` PCA; for Bernoulli /
-      ATAC data ``method="cross_split"`` is recommended instead of in-sample
-      GLM.
+    - ``"glm"`` (default): **held-out CV Feature-Split Joint GLM** via
+      :mod:`cuglm`. Precomputes ``cv_folds``-fold training PCAs and held-out
+      feature-half projections once at ``max(ranks)`` (random 50/50 genes for
+      NB RNA; alternating genomic blocks for Bernoulli ATAC), refits
+      feature-space gICA per candidate rank, and combines held-out ``cuglm``
+      Wald tests across folds via inverse-variance meta-analysis. Strictly
+      leak-free under arbitrary NB overdispersion and ATAC cut-site parity
+      while preserving 100% UMI / fragment depth. Pass ``null=True`` for a
+      matched shuffled-IC negative control at every rank.
     - ``"cross_split"``: **cell-split cross-projection ICA**. Works on both NB
       and Bernoulli single-modality AnnData matrices without requiring
       :mod:`cuglm`. Repeats ``n_splits`` disjoint 50/50 cell partitions; fits
-      independent residual nulls, PCA, and feature-space gICA on halves A and B;
-      cross-projects each half onto the opposite PCA basis once per split
+      independent residual models, PCA, and feature-space gICA on halves A and
+      B; cross-projects each half onto the opposite PCA basis once per split
       without materializing dense residuals; and Hungarian-matches components on
       the symmetrized activity correlation
       ``r_sym = 0.5 * (|r(A_hat_{B<-A}, A_B)| + |r(A_A, A_hat_{A<-B})|)``.
@@ -447,7 +774,6 @@ def rank_screen(
 
     if run_glm:
         _screen._import_cuglm()
-        _screen._validate_glm_mode_test(glm_mode, glm_test)
 
     if run_cs:
         if not _is_int(n_splits) or int(n_splits) < 1:
@@ -467,7 +793,6 @@ def rank_screen(
     adata = adata.copy() if copy else adata
     started = time.time()
     dev = resolve_device(device)
-    use_gpu = dev == "gpu"
 
     per_rank = {}
     summary_arrays = {}
@@ -489,161 +814,51 @@ def rank_screen(
     glm_plateau_rank = None
     glm_n_plateau = None
     if run_glm:
-        counts, use_layer, fam, lnk, disp, is_auto_disp, sf, covariates = _resolve_glm_inputs(
-            adata,
-            residual_key=residual_key,
-            res_spec=res_spec,
-            layer=layer,
-            family=family,
-            link=link,
-            dispersion=dispersion,
-            size_factors_key=size_factors_key,
-            covariates_key=covariates_key,
-        )
-        split_frac = _parse_count_split(count_split, family=fam, counts=counts)
-
-        if split_frac is not None:
-            if fam not in ("nb", "poisson"):
-                raise ValueError(
-                    f"count_split applies only to count families ('nb', 'poisson'), got {fam!r}"
-                )
-            max_split_rank = min(int(adata.n_obs) - 1, int(adata.n_vars) - 1)
-            if max_r > max_split_rank:
-                raise ValueError(
-                    f"max(ranks)={max_r} exceeds centered rank bound "
-                    f"min(n_obs - 1, n_vars - 1)={max_split_rank}"
-                )
-            counts_fit, counts_test = _screen.binomial_count_split(
-                counts, fit_fraction=split_frac, seed=seed
-            )
-            op_fit = _build_part_residual_operator(
+        per_rank_fs, summary_fs, glm_plateau_rank, glm_n_plateau, fs_params = (
+            _run_feature_split_rank_screen(
                 adata,
-                counts_fit,
+                ranks_list,
                 residual_key=residual_key,
                 res_spec=res_spec,
-                device=dev,
-            )
-            oversample, n_power, pca_method = _pca_sketch_params(adata, use_key)
-            xp, _ = _backend(dev)
-            pca_fit = _pca.randomized_pca(
-                _pca.CentredOperator(op_fit),
-                max_r,
-                oversample=oversample,
-                n_power=n_power,
-                seed=seed,
-                xp=xp,
-                method=pca_method,
-            )
-            scores_all = np.asarray(pca_fit["scores"], dtype=np.float64)
-            comps_all = np.asarray(pca_fit["components"], dtype=np.float64)
-            _pca.require_rank(pca_fit["singular_values"], max_r, "rank_screen count-split fit")
-            del op_fit, pca_fit, counts_fit
-
-            counts = counts_test
-            del counts_test
-            if size_factors_key is None:
-                depth_test = np.maximum(
-                    np.asarray(counts.sum(axis=1)).ravel().astype(np.float64), 1.0
-                )
-                sf = depth_test / depth_test.mean()
-            if is_auto_disp and fam == "nb":
-                _, disp = _null_parameters(counts.astype(np.float64), sf)
-        else:
-            if max_r > int(adata.n_vars) - 1:
-                raise ValueError(
-                    f"max(ranks)={max_r} exceeds n_vars - 1 ({adata.n_vars - 1})"
-                )
-            scores_all, comps_all = _span(adata, use_key, max_r)
-
-        glm_ctx = _screen.prepare_glm_context(
-            counts,
-            family=fam,
-            link=lnk,
-            dispersion=disp,
-            size_factors=sf,
-            covariates=covariates,
-            mode=glm_mode,
-            test=glm_test,
-            device=dev,
-            batch_size=batch_size,
-            tol=glm_tol,
-            max_iter=glm_max_iter,
-        )
-
-        summaries = []
-        prev_activities = None
-        for r in ranks_list:
-            fit = feature_ica(
-                scores_all[:, :r],
-                comps_all[:r],
+                use_key=use_key,
+                layer=layer,
                 contrast=contrast,
-                use_gpu=use_gpu,
-                max_sweeps=max_sweeps,
-                threshold=threshold,
-                schedule_seed=schedule_seed,
-                seed=seed,
-                max_iter=max_iter,
-                tol=tol,
-            )
-            glm_res = _screen.glm_hits(
-                counts,
-                fit["activities"],
+                family=family,
+                link=link,
+                dispersion=dispersion,
+                size_factors_key=size_factors_key,
+                depth_key=depth_key,
+                sample_key=sample_key,
+                covariates_key=covariates_key,
+                cv_folds=cv_folds,
+                scope=scope,
+                split_mode=split_mode,
+                half_a=half_a,
+                peak_block_bp=peak_block_bp,
+                chrom_key=chrom_key,
+                pos_key=pos_key,
+                min_feature_nuclei=min_feature_nuclei,
+                m_union=m_union,
+                chunk_features=chunk_features,
                 alpha=alpha,
                 min_abs_coef=min_abs_coef,
                 min_hits=min_hits,
-                context=glm_ctx,
+                null=null,
+                null_max_features=null_max_features,
+                seed=seed,
+                dev=dev,
+                max_sweeps=max_sweeps,
+                threshold=threshold,
+                schedule_seed=schedule_seed,
+                max_iter=max_iter,
+                tol=tol,
+                glm_tol=glm_tol,
+                glm_max_iter=glm_max_iter,
             )
-            res_r = {
-                "glm_n_hits": glm_res["n_hits"],
-                "glm_pass": glm_res["pass_mask"],
-                "glm_n_tested": glm_res["n_tested"],
-            }
-            if prev_activities is None:
-                res_r.update({
-                    "is_new": np.ones(r, dtype=bool),
-                    "prev_match": np.full(r, -1, dtype=np.int64),
-                    "prev_match_r": np.full(r, np.nan, dtype=np.float64),
-                    "prev_max_abs_r": np.full(r, np.nan, dtype=np.float64),
-                })
-            else:
-                res_r.update(_screen.match_previous_rank(prev_activities, fit["activities"]))
-            res_r["summary"] = _screen.summarize_rank_step(res_r)
-            per_rank[str(r)] = res_r
-            summaries.append(res_r["summary"])
-            prev_activities = fit["activities"]
-
-        summary_arrays.update({
-            col: np.asarray([s[col] for s in summaries]) for col in summaries[0]
-        })
-        n_pass_arr = np.asarray(summary_arrays["n_glm_pass"], dtype=np.int64)
-        glm_n_plateau = int(n_pass_arr.max())
-        glm_plateau_rank = int(ranks_list[int(np.argmax(n_pass_arr == glm_n_plateau))])
-        disp_record = (
-            dispersion
-            if (
-                dispersion is None
-                or isinstance(dispersion, (str, int, float, np.integer, np.floating))
-            )
-            else "array"
         )
-        params.update({
-            "layer": use_layer,
-            "family": fam,
-            "link": lnk,
-            "dispersion": disp_record,
-            "size_factors_key": size_factors_key,
-            "covariates_key": covariates_key,
-            "glm_mode": glm_mode,
-            "glm_test": glm_ctx["test"],
-            "alpha": float(alpha),
-            "min_abs_coef": float(min_abs_coef),
-            "min_hits": int(min_hits),
-            "count_split": split_frac,
-        })
-        del glm_ctx, counts, scores_all, comps_all, prev_activities, fit
-        if use_gpu:
-            xp, _ = _backend(dev)
-            xp.get_default_memory_pool().free_all_blocks()
+        per_rank.update(per_rank_fs)
+        summary_arrays.update(summary_fs)
+        params.update(fs_params)
 
     cs_plateau_rank = None
     cs_n_plateau = None
@@ -1167,7 +1382,7 @@ def _run_feature_split_glm_cv(
         Y_te.eliminate_zeros()
         det_te = np.diff(Y_te.indptr)
         min_nuc_f = (
-            0 if min_nuc == 0 else max(1, int(round(min_nuc * (te_idx.size / float(n_obs)))))
+            0 if min_nuc == 0 else max(1, round(min_nuc * (te_idx.size / float(n_obs))))
         )
         tested_f = det_te >= min_nuc_f
         tested_idx_f = np.flatnonzero(tested_f)

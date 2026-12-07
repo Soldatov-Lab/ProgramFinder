@@ -1,43 +1,37 @@
 """Numeric core for ICA rank screening.
 
-Implements the two complementary rank-screening primitives used by
-:func:`programfinder.tl.rank_screen`:
+Implements the numeric helpers shared by :func:`programfinder.tl.rank_screen`
+and :mod:`programfinder.tl.joint`:
 
-1. **Count-split GLM hits** (:func:`binomial_count_split`,
-   :func:`prepare_glm_context`, :func:`glm_hits`) — splits integer counts via
-   Binomial thinning, fits PCA/gICA on ``X_fit``, and tests each IC's cell
-   activity against ``X_test`` with :mod:`cuglm` (BH FDR <= ``alpha``,
-   default gate: at least ``min_hits`` significant features).
-2. **Cell-split cross-projection ICA** (:func:`cross_project_pca`,
+1. **Multiple-testing and count-thinning helpers** (:func:`bh_adjust`,
+   :func:`binomial_count_split`) — conservative genome-wide Benjamini-Hochberg
+   adjustment and entrywise Binomial count splitting (used by multi-modal
+   molecular cross-validation in :func:`programfinder.tl.mcv_weight_sweep`).
+2. **Cross-rank matching and per-rank aggregation**
+   (:func:`match_previous_rank`, :func:`summarize_rank_step`).
+3. **Cell-split cross-projection ICA** (:func:`cross_project_pca`,
    :func:`cross_split_match`) — projects held-out cell halves through the
    opposite half's PCA/ICA readout filter without materializing dense
    residuals, and Hungarian-matches components on symmetrized activity
    correlation ``r_sym``.
-
-Also provides cross-rank IC matching (:func:`match_previous_rank`) and
-per-rank summary aggregation (:func:`summarize_rank_step`).
 """
 
 from __future__ import annotations
 
 import numpy as np
-from scipy import sparse, stats
+from scipy import sparse
 from scipy.optimize import linear_sum_assignment
 
-from ._backend import _backend, resolve_device, to_host
+from ._backend import _backend, to_host
 
 __all__ = [
     "bh_adjust",
     "binomial_count_split",
     "cross_project_pca",
     "cross_split_match",
-    "glm_hits",
     "match_previous_rank",
-    "prepare_glm_context",
     "summarize_rank_step",
 ]
-
-_MAX_GPU_STAGE_BYTES = 256 * 1024 * 1024
 
 
 def _import_cuglm():
@@ -52,7 +46,7 @@ def _import_cuglm():
 
 
 # --------------------------------------------------------------------------
-# 1. GLM hits via cuglm
+# 1. Multiple-testing and count-thinning helpers
 # --------------------------------------------------------------------------
 
 def bh_adjust(pvalues, *, m=None):
@@ -140,41 +134,6 @@ def binomial_count_split(counts, fit_fraction=0.5, *, seed=0):
     return d_fit, d_test
 
 
-def _prepare_glm_counts(counts, family, device="cpu"):
-    """Prepare response matrix ``Y`` for :mod:`cuglm`."""
-    if sparse.issparse(counts):
-        Y = counts if sparse.isspmatrix_csc(counts) else counts.tocsc()
-        if family == "binomial" and Y.nnz and bool(((Y.data != 0) & (Y.data != 1)).any()):
-            Y = (Y > 0).astype(np.float32).tocsc()
-            Y.eliminate_zeros()
-    else:
-        Y = np.asarray(counts)
-        if family == "binomial" and bool(((Y != 0) & (Y != 1)).any()):
-            Y = (Y > 0).astype(np.float32)
-
-    if device == "gpu" and family != "binomial":
-        import cupy as cp
-
-        free, _ = cp.cuda.runtime.memGetInfo()
-        nbytes = Y.shape[0] * Y.shape[1] * 8
-        if nbytes <= min(free // 8, _MAX_GPU_STAGE_BYTES):
-            return cp.asarray(Y.toarray() if sparse.issparse(Y) else Y, dtype=cp.float64)
-    return Y
-
-
-def _null_design(n_obs, covariates):
-    """Intercept column plus optional nuisance covariates, shape ``(n_obs, p0)``."""
-    intercept = np.ones((n_obs, 1), dtype=np.float64)
-    if covariates is None:
-        return intercept
-    cov = np.asarray(covariates, dtype=np.float64)
-    if cov.ndim == 1:
-        cov = cov[:, None]
-    if cov.shape[0] != n_obs:
-        raise ValueError(f"covariates have {cov.shape[0]} rows, expected {n_obs}")
-    return np.hstack([intercept, cov])
-
-
 def _standardize_columns(A):
     """Zero-mean, unit-SD columns; returns ``(A_std, valid_mask)``."""
     A = np.asarray(A, dtype=np.float64)
@@ -185,231 +144,6 @@ def _standardize_columns(A):
     if valid.any():
         out[:, valid] = centred[:, valid] / sd[valid]
     return out, valid
-
-
-def _validate_glm_mode_test(mode, test):
-    if mode not in ("marginal", "joint"):
-        raise ValueError(f"mode must be 'marginal' or 'joint', got {mode!r}")
-    eff_test = ("lrt" if mode == "marginal" else "wald") if test is None else test
-    if eff_test not in ("lrt", "wald"):
-        raise ValueError(f"test must be 'lrt' or 'wald', got {test!r}")
-    return eff_test
-
-
-def prepare_glm_context(
-    counts,
-    *,
-    family="nb",
-    link=None,
-    dispersion=None,
-    size_factors=None,
-    covariates=None,
-    mode="joint",
-    test=None,
-    device="auto",
-    batch_size=None,
-    tol=1e-8,
-    max_iter=100,
-):
-    """Prepare response matrix, null design, fixed dispersion, and optional null GLM once.
-
-    Reused across every rank in :func:`programfinder.tl.rank_screen` so response
-    staging, dispersion estimation, and marginal LRT null fits happen once.
-    """
-    cuglm = _import_cuglm()
-    test = _validate_glm_mode_test(mode, test)
-
-    dev = resolve_device(device)
-    Y = _prepare_glm_counts(counts, family, device=dev)
-    X0 = _null_design(Y.shape[0], covariates)
-    if np.linalg.matrix_rank(X0) < X0.shape[1]:
-        raise ValueError(
-            "covariate design [1, covariates] is rank-deficient; drop collinear covariates"
-        )
-    fit_disp = "glmgampoi" if (family == "nb" and dispersion is None) else dispersion
-
-    need_null = mode == "marginal" and (
-        test == "lrt" or (family == "nb" and isinstance(fit_disp, str))
-    )
-    null_res = None
-    if need_null:
-        null_res = cuglm.fit(
-            Y,
-            X0,
-            family=family,
-            link=link,
-            dispersion=fit_disp if family == "nb" else None,
-            size_factors=size_factors,
-            device=dev,
-            batch_size=batch_size,
-            tol=tol,
-            max_iter=max_iter,
-        )
-        if family == "nb" and isinstance(fit_disp, str):
-            fit_disp = null_res.dispersion
-
-    return {
-        "Y": Y,
-        "X0": X0,
-        "null_res": null_res,
-        "family": family,
-        "link": link,
-        "dispersion": fit_disp if family == "nb" else None,
-        "size_factors": size_factors,
-        "mode": mode,
-        "test": test,
-        "device": dev,
-        "batch_size": batch_size,
-        "tol": tol,
-        "max_iter": max_iter,
-    }
-
-
-def _lrt_pvalues(full_res, null_res, df=1):
-    """LRT p-values matching ``cuglm.GLMResult.lrt``, reusing a pre-fitted null."""
-    cuglm = _import_cuglm()
-    diff = null_res.deviance - full_res.deviance
-    if full_res.family == "gaussian":
-        stat = (diff / df) / (full_res.deviance / full_res.df_resid)
-        pvalue = stats.f.sf(np.maximum(stat, 0.0), df, full_res.df_resid)
-    else:
-        pvalue = stats.chi2.sf(np.maximum(diff, 0.0), df)
-    no_mle = (cuglm.Status.ALL_ZERO, cuglm.Status.ALL_ONE)
-    degenerate = np.isin(full_res.status, no_mle) | np.isin(null_res.status, no_mle)
-    return np.where(degenerate, np.nan, pvalue)
-
-
-def _tally_hits(pval, coef, alpha, min_abs_coef):
-    """BH-adjust p-values and return ``(n_hits, n_tested)``."""
-    fdr = bh_adjust(pval)
-    tested = np.isfinite(fdr)
-    hits = tested & (fdr <= alpha) & (np.abs(coef) >= min_abs_coef)
-    return int(hits.sum()), int(tested.sum())
-
-
-def glm_hits(
-    counts,
-    activities,
-    *,
-    family="nb",
-    link=None,
-    dispersion=None,
-    size_factors=None,
-    covariates=None,
-    mode="marginal",
-    test=None,
-    alpha=0.05,
-    min_abs_coef=0.0,
-    min_hits=5,
-    device="auto",
-    context=None,
-    batch_size=None,
-    tol=1e-8,
-    max_iter=100,
-):
-    """Count significant GLM target features per IC using :mod:`cuglm`."""
-    cuglm = _import_cuglm()
-    ctx = (
-        context
-        if context is not None
-        else prepare_glm_context(
-            counts,
-            family=family,
-            link=link,
-            dispersion=dispersion,
-            size_factors=size_factors,
-            covariates=covariates,
-            mode=mode,
-            test=test,
-            device=device,
-            batch_size=batch_size,
-            tol=tol,
-            max_iter=max_iter,
-        )
-    )
-    Y = ctx["Y"]
-    X0 = ctx["X0"]
-    null_res = ctx["null_res"]
-    eff_mode = ctx["mode"]
-    eff_test = ctx["test"]
-    eff_family = ctx["family"]
-
-    A_std, valid_ic = _standardize_columns(activities)
-    n_obs, r = A_std.shape
-    if Y.shape[0] != n_obs:
-        raise ValueError(f"counts has {Y.shape[0]} cells but activities has {n_obs}")
-    n_features = Y.shape[1]
-
-    fit_kw = {
-        "family": eff_family,
-        "link": ctx["link"],
-        "dispersion": ctx["dispersion"],
-        "size_factors": ctx["size_factors"],
-        "device": ctx["device"],
-        "batch_size": ctx["batch_size"],
-        "tol": ctx["tol"],
-        "max_iter": ctx["max_iter"],
-    }
-
-    n_hits = np.zeros(r, dtype=np.int64)
-    n_tested = np.zeros(r, dtype=np.int64)
-    p0 = X0.shape[1]
-
-    if eff_mode == "marginal":
-        contrast = np.zeros(p0 + 1, dtype=np.float64)
-        contrast[-1] = 1.0
-        coef_init = (
-            np.hstack([null_res.coef, np.zeros((n_features, 1), dtype=np.float64)])
-            if null_res is not None
-            else None
-        )
-        for k in range(r):
-            if not valid_ic[k]:
-                continue
-            Xk = np.column_stack([X0, A_std[:, k]])
-            if np.linalg.matrix_rank(Xk) < Xk.shape[1]:
-                continue
-            res = cuglm.fit(Y, Xk, coef_init=coef_init, **fit_kw)
-            pval = (
-                _lrt_pvalues(res, null_res, df=1)
-                if eff_test == "lrt"
-                else res.wald(contrast)["pvalue"]
-            )
-            n_hits[k], n_tested[k] = _tally_hits(pval, res.coef[:, -1], alpha, min_abs_coef)
-    else:
-        active_idx = np.flatnonzero(valid_ic)
-        if active_idx.size > 0:
-            X_full = np.hstack([X0, A_std[:, active_idx]])
-            if np.linalg.matrix_rank(X_full) < X_full.shape[1]:
-                raise ValueError(
-                    "joint GLM design [1, covariates, activities] is rank-deficient; "
-                    "use mode='marginal' or drop collinear covariates"
-                )
-            res = cuglm.fit(Y, X_full, **fit_kw)
-            if eff_test == "wald":
-                coef_ic = res.coef[:, p0:]
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    stat = coef_ic / res.se[:, p0:]
-                dist = stats.t(res.df_resid) if eff_family == "gaussian" else stats.norm()
-                pvals = 2.0 * dist.sf(np.abs(stat))
-                for pos, k in enumerate(active_idx):
-                    n_hits[k], n_tested[k] = _tally_hits(
-                        pvals[:, pos], coef_ic[:, pos], alpha, min_abs_coef
-                    )
-            else:
-                for pos, k in enumerate(active_idx):
-                    keep = [j for j in range(X_full.shape[1]) if j != p0 + pos]
-                    pval = res.lrt(X_full[:, keep])["pvalue"]
-                    n_hits[k], n_tested[k] = _tally_hits(
-                        pval, res.coef[:, p0 + pos], alpha, min_abs_coef
-                    )
-
-    return {
-        "n_hits": n_hits,
-        "pass_mask": n_hits >= int(min_hits),
-        "n_tested": n_tested,
-        "test": eff_test,
-    }
 
 
 # --------------------------------------------------------------------------

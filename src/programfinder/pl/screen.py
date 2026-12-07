@@ -111,9 +111,8 @@ def rank_screen(
 
     ax1.plot(ranks, ranks, color=MUTED, ls="--", lw=1.2, label="all pass (y = r)")
     if has_glm:
-        split = params["count_split"]
         n_pass = np.asarray(s["n_glm_pass"], dtype=np.int64)
-        lbl = f"count-split ({split:.0%})" if split is not None else "in-sample"
+        lbl = f"feature-split CV, {int(params.get('cv_folds', 2))}x"
         ax1.plot(ranks, n_pass, "o-", color=TEAL, lw=2.0, ms=5.5, label=f"GLM ({lbl})")
         plateau = int(n_pass.max())
         if plateau > 0:
@@ -175,7 +174,6 @@ def rank_screen(
 
     next_ax = 1
     if has_glm:
-        split = params["count_split"]
         _plot_strip(
             axes[next_ax],
             ranks,
@@ -191,7 +189,7 @@ def rank_screen(
             hi_label="new IC",
             lo_label="carried-over",
             lo_alpha=0.55,
-            title="2. Held-out GLM hits per IC" if split is not None else "2. GLM hits per IC",
+            title="2. Held-out GLM hits per IC",
             ylabel="significant features (log, 0 -> 0.5)",
             log_y=True,
             show_legend=highlight_new,
