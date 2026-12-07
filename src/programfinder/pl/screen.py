@@ -6,9 +6,10 @@ import numpy as np
 
 from .genomic import INK, MUTED, _plt
 
-__all__ = ["rank_screen"]
+__all__ = ["joint_rank_screen", "rank_screen"]
 
 AMBER, TEAL, GREEN, SLATE = "#b45309", "#0f766e", "#4d7c0f", "#a89885"
+MOD_PALETTE = ("#1f77b4", "#d62728", "#7c3aed", "#059669")
 
 
 def _style_axis(ax, title, ylabel):
@@ -73,6 +74,15 @@ def _plot_strip(
             ax.legend(handles, labels, fontsize=8, frameon=False, loc="lower left")
 
 
+def _unwrap_screen(obj, key):
+    if isinstance(obj, dict) and "summary" in obj:
+        return obj
+    uns = getattr(obj, "uns", None)
+    if uns is not None and key in uns and "summary" in uns[key]:
+        return uns[key]
+    raise KeyError(f"no rank screen under adata.uns[{key!r}]; run tl.rank_screen first")
+
+
 def rank_screen(
     adata,
     key="pf_rank_screen",
@@ -81,24 +91,89 @@ def rank_screen(
     figsize=None,
     save=None,
 ):
-    """Plot the screening plateau(s) and per-rank distributions from ``tl.rank_screen``.
+    """Plot the screening plateau(s) and per-rank distributions from ``tl.rank_screen``
+    or ``tl.joint_rank_screen``.
 
-    Adapts automatically to ``method``:
+    Adapts automatically to unimodal vs. joint multi-modal screens and ``method``:
 
-    - ``"glm"``: 2 panels — GLM-hit plateau and per-IC GLM hits strip plot.
-    - ``"cross_split"``: 2 panels — cross-split reproducibility plateau
+    - Unimodal ``"glm"``: 2 panels — GLM-hit plateau and per-IC GLM hits strip plot.
+    - Unimodal ``"cross_split"``: 2 panels — cross-split reproducibility plateau
       (mean ``+/-`` 1 sd across splits) and match-rank ``r_sym`` strip plot.
-    - ``"both"``: 3 panels — overlaid GLM + cross-split plateaus, per-IC GLM
+    - Unimodal ``"both"``: 3 panels — overlaid GLM + cross-split plateaus, per-IC GLM
       hits, and cross-split match-rank ``r_sym``.
+    - Joint multi-modal: ``1 + len(modalities)`` panels — overlaid Either and
+      per-modality GLM plateaus plus one per-IC held-out GLM hits strip plot per modality.
     """
-    if key not in adata.uns or "summary" not in adata.uns[key]:
-        raise KeyError(f"no rank screen under adata.uns[{key!r}]; run tl.rank_screen first")
+    spec = _unwrap_screen(adata, key)
     plt = _plt()
-    spec = adata.uns[key]
     ranks = np.asarray(spec["ranks"], dtype=np.int64)
     s = spec["summary"]
     per_rank = spec["per_rank"]
     params = spec["params"]
+    modalities = list(spec.get("modalities", []))
+
+    if modalities:
+        n_panels = 1 + len(modalities)
+        if figsize is None:
+            figsize = (5.0 * n_panels, 4.2)
+        fig, axes = plt.subplots(1, n_panels, figsize=figsize)
+        ax1 = axes[0]
+        ax1.plot(ranks, ranks, color=MUTED, ls="--", lw=1.2, label="all pass (y = r)")
+
+        cv_f = int(params.get("cv_folds", 2))
+        n_pass = np.asarray(s["n_glm_pass"], dtype=np.int64)
+        ax1.plot(ranks, n_pass, "o-", color=TEAL, lw=2.2, ms=5.5, label=f"Either ({cv_f}x CV)")
+        for idx_m, m in enumerate(modalities):
+            col_m = MOD_PALETTE[idx_m % len(MOD_PALETTE)]
+            ax1.plot(
+                ranks, np.asarray(s[f"n_glm_pass_{m}"], dtype=np.int64),
+                "s--", color=col_m, lw=1.5, ms=4.2, alpha=0.9, label=m.upper(),
+            )
+        plateau = int(n_pass.max())
+        if plateau > 0:
+            first_idx = int(np.argmax(n_pass == plateau))
+            ax1.axhline(plateau, color=TEAL, ls=":", lw=1.0, alpha=0.8)
+            ax1.annotate(
+                f"peak = {plateau} (r = {int(ranks[first_idx])})",
+                xy=(int(ranks[first_idx]), plateau),
+                xytext=(0.38, 0.22),
+                textcoords="axes fraction",
+                fontsize=8.2,
+                color=TEAL,
+                arrowprops={"arrowstyle": "->", "color": TEAL, "lw": 0.9},
+            )
+        _style_axis(ax1, "1. Joint passing ICs vs rank (GLM CV)", "# passing ICs")
+        ax1.set_xticks(ranks)
+        ax1.legend(fontsize=7.8, frameon=False, loc="upper left")
+
+        min_hits_param = params.get("min_hits", 5)
+        for idx_m, m in enumerate(modalities):
+            mh = float(min_hits_param[m] if isinstance(min_hits_param, dict) else min_hits_param)
+            _plot_strip(
+                axes[idx_m + 1],
+                ranks,
+                per_rank,
+                extract=lambda scr, _m=m: (
+                    np.maximum(np.asarray(scr[f"glm_n_hits_{_m}"], dtype=np.float64), 0.5),
+                    np.asarray(scr["is_new"], dtype=bool)
+                    if highlight_new
+                    else np.ones(len(scr[f"glm_n_hits_{_m}"]), dtype=bool),
+                ),
+                threshold=mh,
+                hi_color=AMBER,
+                hi_label="new IC",
+                lo_label="carried-over",
+                lo_alpha=0.55,
+                title=f"{idx_m + 2}. Held-out {m.upper()} GLM hits per IC",
+                ylabel="significant features (log, 0 -> 0.5)",
+                log_y=True,
+                show_legend=highlight_new and (idx_m == 0),
+            )
+
+        fig.tight_layout()
+        if save:
+            fig.savefig(save, dpi=150, bbox_inches="tight")
+        return fig
 
     has_glm = "n_glm_pass" in s
     has_cs = "n_cross_split_pass" in s
@@ -220,3 +295,15 @@ def rank_screen(
     if save:
         fig.savefig(save, dpi=150, bbox_inches="tight")
     return fig
+
+
+def joint_rank_screen(
+    obj,
+    key="pf_joint_rank_screen",
+    *,
+    highlight_new=True,
+    figsize=None,
+    save=None,
+):
+    """Plot the joint multi-modal GLM plateau and per-modality hit distributions."""
+    return rank_screen(obj, key=key, highlight_new=highlight_new, figsize=figsize, save=save)

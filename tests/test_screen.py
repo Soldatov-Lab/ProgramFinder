@@ -513,3 +513,197 @@ def test_rank_screen_cpu_gpu_parity():
         pf.get.rank_screen_table(gpu)["n_cross_split_pass"],
         atol=0.5,
     )
+
+
+# --------------------------------------------------------------------------
+# Joint multi-modal rank screening (tl.joint_rank_screen)
+# --------------------------------------------------------------------------
+
+def _planted_multiome_adatas(seed=61, n=420, n_genes=240, n_peaks=300):
+    """Paired RNA + ATAC multiome with 1 coupled, 1 RNA-only, and 1 ATAC-only program."""
+    rng = np.random.default_rng(seed)
+    Z = np.column_stack([(rng.random(n) < 0.25).astype(np.float64) for _ in range(3)])
+
+    depth_r = rng.lognormal(mean=np.log(500.0), sigma=0.3, size=n)
+    eta_r = np.log(depth_r / depth_r.mean())[:, None] + np.log(
+        rng.lognormal(0.4, 0.3, n_genes)
+    )[None, :]
+    # Z0 (coupled) and Z1 (RNA-only) drive RNA
+    eta_r[:, 0:30] += 1.6 * Z[:, 0:1]
+    eta_r[:, 30:60] += 1.6 * Z[:, 1:2]
+    X_r = sparse.csr_matrix(
+        rng.poisson(rng.gamma(15.0, np.exp(eta_r) / 15.0)).astype(np.float32)
+    )
+
+    depth_a = rng.integers(1200, 4000, size=n).astype(np.float64)
+    eta_a = np.full((n, n_peaks), -2.0) + np.log(depth_a / depth_a.mean())[:, None]
+    # Z0 (coupled) and Z2 (ATAC-only) drive ATAC
+    eta_a[:, 0:45] += 1.8 * Z[:, 0:1]
+    eta_a[:, 45:90] += 1.8 * Z[:, 2:3]
+    X_a = sparse.csr_matrix(
+        (rng.random((n, n_peaks)) < -np.expm1(-np.exp(eta_a))).astype(np.float32)
+    )
+
+    chroms = ["chr1", "chr2", "chr3", "chr4"]
+    per_chr = n_peaks // len(chroms)
+    peaks = [
+        f"{chroms[min(j // per_chr, 3)]}:{((j % per_chr) + 1) * 500_000}-"
+        f"{((j % per_chr) + 1) * 500_000 + 500}"
+        for j in range(n_peaks)
+    ]
+    obs_names = [f"c{i}" for i in range(n)]
+    rna = ad.AnnData(X=X_r)
+    rna.obs_names = obs_names
+    rna.var_names = [f"G{j}" for j in range(n_genes)]
+    atac = ad.AnnData(X=X_a)
+    atac.obs_names = obs_names
+    atac.var_names = peaks
+    atac.obs["atac_frags"] = depth_a
+    pf.pp.residual_null(rna, model="nb", clip="auto", depth_bins=6, device="cpu")
+    pf.pp.residual_null(atac, model="bernoulli", depth_key="atac_frags", depth_bins=6, device="cpu")
+    return rna, atac
+
+
+def test_hoisted_joint_feature_halves_matches_direct_feature_split_activities():
+    from programfinder import _feature_split, _joint, _pca
+
+    rna, atac = _planted_multiome_adatas(seed=62, n=120, n_genes=60, n_peaks=80)
+    op_r = _pca.CentredOperator(pf.pp.residual_operator(rna, device="cpu"))
+    op_a = _pca.CentredOperator(pf.pp.residual_operator(atac, device="cpu"))
+    w_r, w_a = 0.7, 1.3
+    stacked = _joint.StackedOperator([op_r, op_a], [w_r, w_a], names=("rna", "atac"))
+
+    rng = np.random.default_rng(7)
+    max_r, r = 5, 3
+    P = rng.standard_normal((max_r, rna.n_vars + atac.n_vars))
+    M = rng.standard_normal((r, r))
+    mask_r = (np.arange(rna.n_vars) % 2) == 0
+    mask_a = (np.arange(atac.n_vars) % 2) == 0
+
+    qa_r, qb_r = _feature_split.project_feature_halves(op_r, P[:, stacked.slices["rna"]], mask_r)
+    qa_a, qb_a = _feature_split.project_feature_halves(op_a, P[:, stacked.slices["atac"]], mask_a)
+    qa_r, qb_r = w_r * qa_r, w_r * qb_r
+    qa_a, qb_a = w_a * qa_a, w_a * qb_a
+
+    # Compare hoisted RNA split (with intact ATAC partner) against direct feature_split_activities
+    W_r = P[:r].T @ M
+    direct_rna = _feature_split.feature_split_activities(
+        stacked, W_r, mask_r, feature_slice=stacked.slices["rna"]
+    )
+    partner_r = (qa_a + qb_a)[:, :r] @ M
+    np.testing.assert_allclose(qa_r[:, :r] @ M + partner_r, direct_rna["A"], rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(qb_r[:, :r] @ M + partner_r, direct_rna["B"], rtol=1e-4, atol=1e-4)
+
+    direct_atac = _feature_split.feature_split_activities(
+        stacked, W_r, mask_a, feature_slice=stacked.slices["atac"]
+    )
+    partner_a = (qa_r + qb_r)[:, :r] @ M
+    np.testing.assert_allclose(qa_a[:, :r] @ M + partner_a, direct_atac["A"], rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(qb_a[:, :r] @ M + partner_a, direct_atac["B"], rtol=1e-4, atol=1e-4)
+
+
+@requires_cuglm
+def test_joint_rank_screen_planted_null_h5ad_and_plot(tmp_path):
+    rna, atac = _planted_multiome_adatas(seed=61)
+    res = pf.tl.joint_rank_screen(
+        {"rna": rna, "atac": atac},
+        ranks=[2, 3, 5],
+        w=0.5,
+        modality_weights="balanced",
+        min_feature_nuclei={"rna": 15, "atac": 10},
+        m_union=40,
+        null=True,
+        null_max_features=40,
+        n_noise=16,
+        oversample=12,
+        n_power=8,
+        seed=0,
+        device="cpu",
+        target=rna,
+    )
+    assert res["modalities"] == ["rna", "atac"]
+    assert res["params"]["split_mode"] == {"rna": "random", "atac": "alternating_blocks"}
+    assert res["plateau_rank"] == 3 and res["n_plateau_programs"] == 3
+
+    tbl = pf.get.joint_rank_screen_table(res)
+    assert list(tbl.index) == [2, 3, 5]
+    assert tbl.loc[3, "n_glm_pass"] == 3
+    assert tbl.loc[3, "n_glm_pass_rna"] == 2
+    assert tbl.loc[3, "n_glm_pass_atac"] == 2
+    assert tbl.loc[5, "new_n_glm_pass"] == 0
+    assert tbl["null_max_glm_hits_rna"].max() <= 3
+    assert tbl["null_max_glm_hits_atac"].max() <= 3
+
+    ic_tbl = pf.get.joint_screen_table(res, rank=3)
+    expected_cols = {"glm_n_hits_rna", "glm_n_hits_atac", "glm_pass_rna", "glm_pass_atac"}
+    assert expected_cols <= set(ic_tbl.columns)
+
+    # Plot smoke test (1 + 2 modalities = 3 axes)
+    pytest.importorskip("matplotlib")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    p = tmp_path / "joint_screen.png"
+    fig = pf.pl.joint_rank_screen(res, save=p)
+    assert len(fig.axes) == 3
+    assert p.exists() and p.stat().st_size > 0
+    plt.close(fig)
+
+    # h5ad round-trip via target.uns["pf_joint_rank_screen"]
+    h5 = tmp_path / "joint_screen.h5ad"
+    rna.write_h5ad(h5)
+    reloaded = ad.read_h5ad(h5)
+    np.testing.assert_allclose(
+        tbl.to_numpy(dtype=float),
+        pf.get.joint_rank_screen_table(reloaded).to_numpy(dtype=float),
+        equal_nan=True,
+    )
+
+    # Pure 0-program multiome noise remains calibrated
+    rng = np.random.default_rng(88)
+    n_c, n_g, n_p = 360, 120, 160
+    mu_r = rng.lognormal(0.4, 0.25, n_c)[:, None] * rng.uniform(0.5, 2.0, n_g)[None, :]
+    Xr0 = sparse.csr_matrix(rng.poisson(rng.gamma(10.0, mu_r / 10.0)).astype(np.float32))
+    frags = rng.integers(1000, 3000, n_c).astype(np.float64)
+    p_a = -np.expm1(-np.exp(-2.2 + np.log(frags / frags.mean())[:, None]))
+    Xa0 = sparse.csr_matrix((rng.random((n_c, n_p)) < p_a).astype(np.float32))
+    obs_ids = [f"n{i}" for i in range(n_c)]
+    rna0 = ad.AnnData(X=Xr0)
+    rna0.obs_names = obs_ids
+    atac0 = ad.AnnData(X=Xa0)
+    atac0.obs_names = obs_ids
+    atac0.obs["frags"] = frags
+    atac0.var["pf_chrom"] = "chr1"
+    atac0.var["pf_mid"] = np.arange(n_p, dtype=np.int64) * 500_000
+    pf.pp.residual_null(rna0, model="nb", clip="auto", depth_bins=6, device="cpu")
+    pf.pp.residual_null(atac0, model="bernoulli", depth_key="frags", depth_bins=6, device="cpu")
+    res0 = pf.tl.joint_rank_screen(
+        {"rna": rna0, "atac": atac0}, ranks=[2, 4], w=0.5, n_noise=12, oversample=10,
+        n_power=8, seed=0, device="cpu",
+    )
+    assert pf.get.joint_rank_screen_table(res0)["n_glm_pass"].max() == 0
+
+
+@requires_gpu
+@requires_cuglm
+def test_joint_rank_screen_cpu_gpu_parity():
+    rna, atac = _planted_multiome_adatas(seed=63, n=320, n_genes=120, n_peaks=140)
+    kw = {
+        "ranks": [2, 4], "w": 0.5, "min_feature_nuclei": {"rna": 15, "atac": 10},
+        "m_union": 30, "n_noise": 16, "oversample": 12, "n_power": 8, "seed": 0,
+    }
+    cpu = pf.tl.joint_rank_screen({"rna": rna, "atac": atac}, device="cpu", **kw)
+    gpu = pf.tl.joint_rank_screen({"rna": rna, "atac": atac}, device="gpu", **kw)
+    np.testing.assert_array_equal(
+        pf.get.joint_rank_screen_table(cpu)["n_glm_pass"],
+        pf.get.joint_rank_screen_table(gpu)["n_glm_pass"],
+    )
+    np.testing.assert_array_equal(
+        pf.get.joint_rank_screen_table(cpu)["n_glm_pass_rna"],
+        pf.get.joint_rank_screen_table(gpu)["n_glm_pass_rna"],
+    )
+    np.testing.assert_array_equal(
+        pf.get.joint_rank_screen_table(cpu)["n_glm_pass_atac"],
+        pf.get.joint_rank_screen_table(gpu)["n_glm_pass_atac"],
+    )
