@@ -13,6 +13,7 @@ Matplotlib figures for rank screening and chromosome-scale dosage read-outs.
    rank_screen
    mcv_weight_sweep
    joint_rank_scan
+   joint_rank_screen
    genomic_autocorr
    chromosome_effects
    copy_number_routes

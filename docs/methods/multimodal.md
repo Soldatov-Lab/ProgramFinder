@@ -120,12 +120,17 @@ $w \in [0, 1]$ without requiring cell-type labels or external priors:
 Tabulate with {func}`~programfinder.get.mcv_weight_table` and plot with
 {func}`~programfinder.pl.mcv_weight_sweep`.
 
-## Joint PCA rank selection (`tl.joint_rank_scan`)
+## Joint rank selection (`tl.joint_rank_scan` & `tl.joint_rank_screen`)
 
 With $w^*$ chosen, {func}`~programfinder.tl.joint_rank_scan` estimates the
-reproducible joint subspace rank $r^*$ using the cross-validated feature-half
-prefix-CCA engine described in {doc}`rank_selection`—combining random 50/50 RNA
-gene halves with alternating `peak_block_bp` ATAC genomic-block halves.
+reproducible joint PCA subspace rank $r^*$ using the cross-validated
+feature-half prefix-CCA engine described in {doc}`rank_selection`—combining
+random 50/50 RNA gene halves with alternating `peak_block_bp` ATAC genomic-block
+halves. To cross-check rank directly at the **Modality-Balanced JADE IC** level
+across both RNA and ATAC, {func}`~programfinder.tl.joint_rank_screen` runs the
+hoisted 2-fold CV feature-split GLM screen over candidate ranks (counting
+either-modality and per-modality passing ICs alongside a matched shuffled-IC
+negative control).
 
 ## Bulk-noise weighted joint PCA (`tl.joint_pca`)
 
