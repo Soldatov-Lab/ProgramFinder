@@ -7,3 +7,5 @@
     {{- super() }}
   {%- endif %}
 {%- endblock %}
+{#- No "Skip to main content" link: drop the theme's header block, which holds only it. #}
+{%- block header %}{%- endblock %}

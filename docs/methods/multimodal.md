@@ -16,85 +16,78 @@ weighted joint PCA** ({func}`~programfinder.tl.joint_pca`).
 $w \in [0, 1]$ without requiring cell-type labels or external priors:
 
 ```{raw} html
-<figure class="pf-schematic">
-<svg viewBox="0 0 820 265" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Schematic of zero-prior Molecular Cross-Validation weight sweep and Pareto Utopia knee selection">
+<figure class="pf-schematic pf-sch-3">
+<div class="pf-sch-panels" role="img" aria-label="Schematic of zero-prior Molecular Cross-Validation weight sweep and Pareto Utopia knee selection">
+<svg viewBox="0 0 255 265" style="flex-grow: 255" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <defs>
     <marker id="arr-mm1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" class="pf-s-arrow-head"/>
     </marker>
   </defs>
-
   <!-- Step 1: Hybrid train/test split -->
   <rect x="10" y="12" width="230" height="240" rx="8" class="pf-s-card"/>
   <text x="125" y="34" text-anchor="middle" class="pf-s-tblue">1. Disjoint Train / Test Views</text>
-
   <rect x="24" y="48" width="202" height="72" rx="5" class="pf-s-blue"/>
   <text x="125" y="67" text-anchor="middle" class="pf-s-tblue">RNA (NB counts)</text>
-  <text x="125" y="84" text-anchor="middle" class="pf-s-sub">mode="hybrid": 50/50 Binomial UMI split</text>
-  <text x="125" y="100" text-anchor="middle" class="pf-s-sub">or mode="feature_split": 50/50 genes</text>
+  <text x="125" y="84" text-anchor="middle" class="pf-s-sub" style="font-size:9px">mode="hybrid": 50/50 Binomial UMI split</text>
+  <text x="125" y="100" text-anchor="middle" class="pf-s-sub" style="font-size:9px">or mode="feature_split": 50/50 genes</text>
   <text x="125" y="114" text-anchor="middle" class="pf-s-label">X_rna,tr  |  X_rna,te</text>
-
   <rect x="24" y="132" width="202" height="72" rx="5" class="pf-s-amber"/>
   <text x="125" y="151" text-anchor="middle" class="pf-s-tamber">ATAC (Bernoulli peaks)</text>
   <text x="125" y="168" text-anchor="middle" class="pf-s-sub">alternating 1 Mb genomic blocks</text>
   <text x="125" y="184" text-anchor="middle" class="pf-s-sub">(or random 50/50 without coords)</text>
   <text x="125" y="198" text-anchor="middle" class="pf-s-label">X_atac,tr  |  X_atac,te</text>
-
   <text x="125" y="226" text-anchor="middle" class="pf-s-sub">Independent train &amp; test residual</text>
   <text x="125" y="240" text-anchor="middle" class="pf-s-sub">nulls + bulk noise estimates</text>
-
-  <line x1="240" y1="132" x2="266" y2="132" class="pf-s-line" marker-end="url(#arr-mm1)"/>
-
+</svg>
+<div class="pf-sch-break" style="--pf-from: 50%; --pf-to: 50%; --pf-up: 5.10cqw; --pf-down: 4.55cqw"><span class="pf-sch-head"></span></div>
+<svg class="pf-sch-row-start" viewBox="255 0 264 265" style="flex-grow: 264" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <line x1="240" y1="132" x2="266" y2="132" class="pf-s-link pf-s-line" marker-end="url(#arr-mm1)"/>
   <!-- Step 2: Sweep w -->
   <rect x="270" y="12" width="234" height="240" rx="8" class="pf-s-card"/>
   <text x="387" y="34" text-anchor="middle" class="pf-s-tpurple">2. Sweep w ∈ [0, 1] on Train</text>
-
   <rect x="286" y="48" width="202" height="58" rx="5" class="pf-s-purple"/>
   <text x="387" y="68" text-anchor="middle" class="pf-s-label">Stacked train PCA U_k(w)</text>
   <text x="387" y="84" text-anchor="middle" class="pf-s-sub">[√(1−w)·X̃_rna,tr , √w·X̃_atac,tr]</text>
   <text x="387" y="99" text-anchor="middle" class="pf-s-sub">w = 0 (RNA only) … 1 (ATAC only)</text>
-
   <line x1="387" y1="106" x2="387" y2="128" class="pf-s-line" marker-end="url(#arr-mm1)"/>
-
   <rect x="286" y="132" width="202" height="106" rx="5" class="pf-s-card"/>
   <text x="387" y="152" text-anchor="middle" class="pf-s-label">Score on held-out Test</text>
   <text x="387" y="170" text-anchor="middle" class="pf-s-sub">Excess variance ΔR²_m(w)</text>
   <text x="387" y="186" text-anchor="middle" class="pf-s-sub">above bulk noise floor d·noise_te</text>
   <text x="387" y="205" text-anchor="middle" class="pf-s-tblue">pooled &amp; within-sample</text>
   <text x="387" y="222" text-anchor="middle" class="pf-s-sub">normalized to unimodal 100%</text>
-
-  <line x1="504" y1="132" x2="530" y2="132" class="pf-s-line" marker-end="url(#arr-mm1)"/>
-
+</svg>
+<div class="pf-sch-break" style="--pf-from: 50%; --pf-to: 50%; --pf-up: 4.92cqw; --pf-down: 3.99cqw"><span class="pf-sch-head"></span></div>
+<svg class="pf-sch-row-start" viewBox="519 0 301 265" style="flex-grow: 301" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <line x1="504" y1="132" x2="530" y2="132" class="pf-s-link pf-s-line" marker-end="url(#arr-mm1)"/>
   <!-- Step 3: Pareto Utopia knee plot -->
   <rect x="534" y="12" width="276" height="240" rx="8" class="pf-s-card"/>
   <text x="672" y="34" text-anchor="middle" class="pf-s-tgreen">3. Pareto Utopia Knee → w*</text>
-
   <!-- Axes -->
   <line x1="576" y1="205" x2="782" y2="205" class="pf-s-line"/>
   <line x1="576" y1="205" x2="576" y2="62" class="pf-s-line"/>
   <text x="679" y="224" text-anchor="middle" class="pf-s-sub">% RNA unimodal ΔR²</text>
   <text x="559" y="134" text-anchor="middle" class="pf-s-sub" transform="rotate(-90 559 134)">% ATAC unimodal ΔR²</text>
-
   <!-- 100% dashed reference lines -->
   <line x1="576" y1="84" x2="758" y2="84" class="pf-s-dash"/>
   <line x1="758" y1="84" x2="758" y2="205" class="pf-s-dash"/>
   <!-- Utopia star/circle at (100%, 100%) -->
   <circle cx="758" cy="84" r="4.5" fill="var(--pf-sch-red-stroke)"/>
-  <text x="758" y="72" text-anchor="middle" class="pf-s-tred" style="font-size:10px">Utopia (100%, 100%)</text>
-
+  <text x="802" y="72" text-anchor="end" class="pf-s-tred" style="font-size:10px">Utopia (100%, 100%)</text>
   <!-- Pareto curve from w=1 (top-left) to w=0 (bottom-right) -->
   <path d="M 616 84 Q 748 80 758 178" fill="none" stroke="var(--pf-sch-blue-stroke)" stroke-width="2.4"/>
   <circle cx="616" cy="84" r="3.5" fill="var(--pf-sch-amber-stroke)"/>
   <text x="616" y="74" text-anchor="middle" class="pf-s-tamber" style="font-size:10px">w=1</text>
   <circle cx="758" cy="178" r="3.5" fill="var(--pf-sch-blue-stroke)"/>
   <text x="774" y="182" class="pf-s-tblue" style="font-size:10px">w=0</text>
-
   <!-- Knee point -->
   <line x1="758" y1="84" x2="736" y2="103" stroke="var(--pf-sch-green-stroke)" stroke-width="1.5" stroke-dasharray="3 2"/>
   <circle cx="736" cy="103" r="5.5" fill="var(--pf-sch-green-stroke)" stroke="var(--pf-sch-card)" stroke-width="1.5"/>
-  <text x="684" y="122" class="pf-s-tgreen" style="font-size:11px">w* (min dist)</text>
+  <text x="682" y="130" text-anchor="end" class="pf-s-tgreen" style="font-size:11px">w* (min dist)</text>
   <text x="672" y="242" text-anchor="middle" class="pf-s-sub">retains near-100% of both modalities</text>
 </svg>
+</div>
 <figcaption><strong>Zero-prior Molecular Cross-Validation (<code>tl.mcv_weight_sweep</code>).</strong> Evaluating held-out excess variance along <em>w</em> ∈ [0, 1] traces the RNA–ATAC Pareto frontier; the Utopia knee <em>w*</em> maximizes joint retention without any cell labels.</figcaption>
 </figure>
 ```
