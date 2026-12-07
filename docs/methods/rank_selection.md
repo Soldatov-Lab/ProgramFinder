@@ -19,69 +19,85 @@ along **cells** and **features**, offering a fast **PCA-level** rank estimator
 | {func}`~programfinder.tl.rank_screen` (`method="cross_split"`) | **ICA** | **Cells** (disjoint 50/50 halves) | Single-modality NB RNA or Bernoulli ATAC | No | No | Test whether the full residual model → PCA → gICA pipeline reproduces |
 
 ```{raw} html
-<figure class="pf-schematic">
-<svg viewBox="0 0 820 250" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Comparison of the three leak-free rank selection splitting strategies">
+<figure class="pf-schematic pf-sch-3">
+<div class="pf-sch-panels" role="img" aria-label="Comparison of the three leak-free rank selection splitting strategies">
+<svg viewBox="0 0 273 276" style="flex-grow: 273" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Panel 1: Prefix-CCA -->
-  <rect x="8" y="8" width="256" height="234" rx="8" class="pf-s-card"/>
-  <text x="136" y="30" text-anchor="middle" class="pf-s-tblue">1. Prefix-CCA PCA Rank Scan</text>
-  <text x="136" y="45" text-anchor="middle" class="pf-s-sub">tl.rank_scan / tl.joint_rank_scan</text>
-  <text x="142" y="62" text-anchor="middle" class="pf-s-sub" style="font-size:9px">features (columns)</text>
-  <line x1="56" y1="66" x2="228" y2="66" class="pf-s-dash"/>
-  <text x="38" y="119" text-anchor="middle" class="pf-s-sub" style="font-size:9px" transform="rotate(-90 38 119)">cells (rows)</text>
-  <line x1="48" y1="71" x2="48" y2="167" class="pf-s-dash"/>
-  <rect x="56" y="71" width="172" height="44" rx="3" class="pf-s-blue"/>
-  <text x="142" y="90" text-anchor="middle" class="pf-s-tblue" style="font-size:10.5px">Train cells (50%, all features)</text>
-  <text x="142" y="106" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">residual model + 1 PCA</text>
-  <rect x="56" y="121" width="84" height="46" rx="3" class="pf-s-amber"/>
-  <text x="98" y="140" text-anchor="middle" class="pf-s-tamber" style="font-size:10px">Test · Feats A</text>
-  <text x="98" y="156" text-anchor="middle" class="pf-s-sub" style="font-size:9px">→ scores A</text>
-  <rect x="144" y="121" width="84" height="46" rx="3" class="pf-s-green"/>
-  <text x="186" y="140" text-anchor="middle" class="pf-s-tgreen" style="font-size:10px">Test · Feats B</text>
-  <text x="186" y="156" text-anchor="middle" class="pf-s-sub" style="font-size:9px">→ scores B</text>
-  <text x="136" y="190" text-anchor="middle" class="pf-s-label">Do unseen cells agree across</text>
-  <text x="136" y="205" text-anchor="middle" class="pf-s-label">disjoint feature halves?</text>
-  <text x="136" y="227" text-anchor="middle" class="pf-s-sub">RNA • ATAC • Joint • No cuglm</text>
-
-  <!-- Panel 2: Feature-Split CV GLM -->
-  <rect x="282" y="8" width="256" height="234" rx="8" class="pf-s-card"/>
-  <text x="410" y="30" text-anchor="middle" class="pf-s-tamber">2. Feature-Split CV GLM Plateau</text>
-  <text x="410" y="45" text-anchor="middle" class="pf-s-sub">tl.rank_screen(method="glm")</text>
-  <text x="416" y="62" text-anchor="middle" class="pf-s-sub" style="font-size:9px">features (columns)</text>
-  <line x1="330" y1="66" x2="502" y2="66" class="pf-s-dash"/>
-  <text x="312" y="119" text-anchor="middle" class="pf-s-sub" style="font-size:9px" transform="rotate(-90 312 119)">cells (rows)</text>
-  <line x1="322" y1="71" x2="322" y2="167" class="pf-s-dash"/>
-  <rect x="330" y="71" width="172" height="44" rx="3" class="pf-s-blue"/>
-  <text x="416" y="90" text-anchor="middle" class="pf-s-tblue" style="font-size:10.5px">Train cells (50%, all features)</text>
-  <text x="416" y="106" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">1 PCA → JADE ICA(r)</text>
-  <rect x="330" y="121" width="84" height="46" rx="3" class="pf-s-amber"/>
-  <text x="372" y="140" text-anchor="middle" class="pf-s-tamber" style="font-size:10px">Test · Feats A</text>
-  <text x="372" y="156" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px"><tspan class="pf-s-tamber" style="font-size:8.5px">counts_A</tspan> ~ <tspan class="pf-s-tgreen" style="font-size:8.5px">act_B</tspan></text>
-  <rect x="418" y="121" width="84" height="46" rx="3" class="pf-s-green"/>
-  <text x="460" y="140" text-anchor="middle" class="pf-s-tgreen" style="font-size:10px">Test · Feats B</text>
-  <text x="460" y="156" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px"><tspan class="pf-s-tgreen" style="font-size:8.5px">counts_B</tspan> ~ <tspan class="pf-s-tamber" style="font-size:8.5px">act_A</tspan></text>
-  <text x="410" y="190" text-anchor="middle" class="pf-s-label">How many ICs retain held-out</text>
-  <text x="410" y="205" text-anchor="middle" class="pf-s-label">DE genes/peaks on unseen cells?</text>
-  <text x="410" y="227" text-anchor="middle" class="pf-s-sub">RNA • ATAC • Needs cuglm</text>
-
-  <!-- Panel 3: Cell-Split Cross-Projection -->
-  <rect x="556" y="8" width="256" height="234" rx="8" class="pf-s-card"/>
-  <text x="684" y="30" text-anchor="middle" class="pf-s-tgreen">3. Cell-Split Cross-Proj. ICA</text>
-  <text x="684" y="45" text-anchor="middle" class="pf-s-sub">tl.rank_screen(method="cross_split")</text>
-  <text x="690" y="62" text-anchor="middle" class="pf-s-sub" style="font-size:9px">features (columns)</text>
-  <line x1="604" y1="66" x2="776" y2="66" class="pf-s-dash"/>
-  <text x="586" y="119" text-anchor="middle" class="pf-s-sub" style="font-size:9px" transform="rotate(-90 586 119)">cells (rows)</text>
-  <line x1="596" y1="71" x2="596" y2="167" class="pf-s-dash"/>
-  <rect x="604" y="71" width="172" height="44" rx="3" class="pf-s-purple"/>
-  <text x="690" y="90" text-anchor="middle" class="pf-s-tpurple" style="font-size:10.5px">Cell half A (50%, all features)</text>
-  <text x="690" y="106" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">residual → 1 PCA → ICA_A</text>
-  <rect x="604" y="121" width="172" height="46" rx="3" class="pf-s-green"/>
-  <text x="690" y="141" text-anchor="middle" class="pf-s-tgreen" style="font-size:10.5px">Cell half B (50%, all features)</text>
-  <text x="690" y="157" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">residual → 1 PCA → ICA_B</text>
-  <text x="684" y="190" text-anchor="middle" class="pf-s-label">Do independent half-A &amp; half-B</text>
-  <text x="684" y="205" text-anchor="middle" class="pf-s-label">ICs match after cross-projection?</text>
-  <text x="684" y="227" text-anchor="middle" class="pf-s-sub">Unimodal RNA / ATAC • No cuglm</text>
+  <rect x="8" y="8" width="256" height="260" rx="8" class="pf-s-card pf-s-card-pca"/>
+  <rect x="50" y="17" width="172" height="18" rx="9" class="pf-s-pill-pca"/>
+  <text x="136" y="29.5" text-anchor="middle" class="pf-s-pill-text">PCA RANK SWEEP · DEFAULT</text>
+  <g transform="translate(0 26)">
+    <text x="136" y="30" text-anchor="middle" class="pf-s-tblue">1. Prefix-CCA PCA Rank Scan</text>
+    <text x="136" y="45" text-anchor="middle" class="pf-s-sub">tl.rank_scan / tl.joint_rank_scan</text>
+    <text x="142" y="62" text-anchor="middle" class="pf-s-sub" style="font-size:9px">features (columns)</text>
+    <line x1="56" y1="66" x2="228" y2="66" class="pf-s-dash"/>
+    <text x="38" y="119" text-anchor="middle" class="pf-s-sub" style="font-size:9px" transform="rotate(-90 38 119)">cells (rows)</text>
+    <line x1="48" y1="71" x2="48" y2="167" class="pf-s-dash"/>
+    <rect x="56" y="71" width="172" height="44" rx="3" class="pf-s-blue"/>
+    <text x="142" y="90" text-anchor="middle" class="pf-s-tblue" style="font-size:10.5px">Train cells (50%, all features)</text>
+    <text x="142" y="106" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">residual model + 1 PCA</text>
+    <rect x="56" y="121" width="84" height="46" rx="3" class="pf-s-amber"/>
+    <text x="98" y="140" text-anchor="middle" class="pf-s-tamber" style="font-size:10px">Test · Feats A</text>
+    <text x="98" y="156" text-anchor="middle" class="pf-s-sub" style="font-size:9px">→ scores A</text>
+    <rect x="144" y="121" width="84" height="46" rx="3" class="pf-s-green"/>
+    <text x="186" y="140" text-anchor="middle" class="pf-s-tgreen" style="font-size:10px">Test · Feats B</text>
+    <text x="186" y="156" text-anchor="middle" class="pf-s-sub" style="font-size:9px">→ scores B</text>
+    <text x="136" y="190" text-anchor="middle" class="pf-s-label">Do unseen cells agree across</text>
+    <text x="136" y="205" text-anchor="middle" class="pf-s-label">disjoint feature halves?</text>
+    <text x="136" y="227" text-anchor="middle" class="pf-s-sub">RNA • ATAC • Joint • No cuglm</text>
+  </g>
 </svg>
-<figcaption><strong>Three ways ProgramFinder prevents rank-selection leakage.</strong> Prefix-CCA (left) is the recommended default: it splits both cells and features to estimate the reproducible PCA subspace dimension directly in a few seconds, without sweeping ICA or requiring <code>cuglm</code>.</figcaption>
+<svg class="pf-sch-row-start" viewBox="273 0 274 276" style="flex-grow: 274" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <!-- Panel 2: Feature-Split CV GLM -->
+  <rect x="282" y="8" width="256" height="260" rx="8" class="pf-s-card pf-s-card-ica"/>
+  <rect x="350" y="17" width="120" height="18" rx="9" class="pf-s-pill-ica"/>
+  <text x="410" y="29.5" text-anchor="middle" class="pf-s-pill-text">ICA RANK SWEEP</text>
+  <g transform="translate(0 26)">
+    <text x="410" y="30" text-anchor="middle" class="pf-s-tamber">2. Feature-Split CV GLM Plateau</text>
+    <text x="410" y="45" text-anchor="middle" class="pf-s-sub">tl.rank_screen(method="glm")</text>
+    <text x="416" y="62" text-anchor="middle" class="pf-s-sub" style="font-size:9px">features (columns)</text>
+    <line x1="330" y1="66" x2="502" y2="66" class="pf-s-dash"/>
+    <text x="312" y="119" text-anchor="middle" class="pf-s-sub" style="font-size:9px" transform="rotate(-90 312 119)">cells (rows)</text>
+    <line x1="322" y1="71" x2="322" y2="167" class="pf-s-dash"/>
+    <rect x="330" y="71" width="172" height="44" rx="3" class="pf-s-blue"/>
+    <text x="416" y="90" text-anchor="middle" class="pf-s-tblue" style="font-size:10.5px">Train cells (50%, all features)</text>
+    <text x="416" y="106" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">1 PCA → JADE ICA(r)</text>
+    <rect x="330" y="121" width="84" height="46" rx="3" class="pf-s-amber"/>
+    <text x="372" y="140" text-anchor="middle" class="pf-s-tamber" style="font-size:10px">Test · Feats A</text>
+    <text x="372" y="156" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px"><tspan class="pf-s-tamber" style="font-size:8.5px">counts_A</tspan> ~ <tspan class="pf-s-tgreen" style="font-size:8.5px">act_B</tspan></text>
+    <rect x="418" y="121" width="84" height="46" rx="3" class="pf-s-green"/>
+    <text x="460" y="140" text-anchor="middle" class="pf-s-tgreen" style="font-size:10px">Test · Feats B</text>
+    <text x="460" y="156" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px"><tspan class="pf-s-tgreen" style="font-size:8.5px">counts_B</tspan> ~ <tspan class="pf-s-tamber" style="font-size:8.5px">act_A</tspan></text>
+    <text x="410" y="190" text-anchor="middle" class="pf-s-label">How many ICs retain held-out</text>
+    <text x="410" y="205" text-anchor="middle" class="pf-s-label">DE genes/peaks on unseen cells?</text>
+    <text x="410" y="227" text-anchor="middle" class="pf-s-sub">RNA • ATAC • Needs cuglm</text>
+  </g>
+</svg>
+<svg class="pf-sch-row-start" viewBox="547 0 273 276" style="flex-grow: 273" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <!-- Panel 3: Cell-Split Cross-Projection -->
+  <rect x="556" y="8" width="256" height="260" rx="8" class="pf-s-card pf-s-card-ica"/>
+  <rect x="624" y="17" width="120" height="18" rx="9" class="pf-s-pill-ica"/>
+  <text x="684" y="29.5" text-anchor="middle" class="pf-s-pill-text">ICA RANK SWEEP</text>
+  <g transform="translate(0 26)">
+    <text x="684" y="30" text-anchor="middle" class="pf-s-tgreen">3. Cell-Split Cross-Proj. ICA</text>
+    <text x="684" y="45" text-anchor="middle" class="pf-s-sub">tl.rank_screen(method="cross_split")</text>
+    <text x="690" y="62" text-anchor="middle" class="pf-s-sub" style="font-size:9px">features (columns)</text>
+    <line x1="604" y1="66" x2="776" y2="66" class="pf-s-dash"/>
+    <text x="586" y="119" text-anchor="middle" class="pf-s-sub" style="font-size:9px" transform="rotate(-90 586 119)">cells (rows)</text>
+    <line x1="596" y1="71" x2="596" y2="167" class="pf-s-dash"/>
+    <rect x="604" y="71" width="172" height="44" rx="3" class="pf-s-purple"/>
+    <text x="690" y="90" text-anchor="middle" class="pf-s-tpurple" style="font-size:10.5px">Cell half A (50%, all features)</text>
+    <text x="690" y="106" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">residual → 1 PCA → ICA_A</text>
+    <rect x="604" y="121" width="172" height="46" rx="3" class="pf-s-green"/>
+    <text x="690" y="141" text-anchor="middle" class="pf-s-tgreen" style="font-size:10.5px">Cell half B (50%, all features)</text>
+    <text x="690" y="157" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">residual → 1 PCA → ICA_B</text>
+    <text x="684" y="190" text-anchor="middle" class="pf-s-label">Do independent half-A &amp; half-B</text>
+    <text x="684" y="205" text-anchor="middle" class="pf-s-label">ICs match after cross-projection?</text>
+    <text x="684" y="227" text-anchor="middle" class="pf-s-sub">Unimodal RNA / ATAC • No cuglm</text>
+  </g>
+</svg>
+</div>
+<figcaption><strong>Three ways ProgramFinder prevents rank-selection leakage.</strong> Prefix-CCA (<span style="color: var(--pf-sch-blue-text)"><strong>blue</strong></span>) sweeps the PCA rank; the two <code>rank_screen</code> methods (<span style="color: var(--pf-sch-purple-text)"><strong>purple</strong></span>) fit ICA at every candidate rank and sweep the ICA rank. Prefix-CCA is the recommended default: it splits both cells and features to estimate the reproducible PCA subspace dimension directly in a few seconds, without sweeping ICA or requiring <code>cuglm</code>.</figcaption>
 </figure>
 ```
 
@@ -106,30 +122,27 @@ counts exactly how many linearly independent dimensions exceed a matched
 row-permutation null.
 
 ```{raw} html
-<figure class="pf-schematic">
-<svg viewBox="0 0 820 332" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Step-by-step schematic of cross-validated feature-half prefix-CCA PCA rank estimation">
+<figure class="pf-schematic pf-sch-4">
+<div class="pf-sch-panels" role="img" aria-label="Step-by-step schematic of cross-validated feature-half prefix-CCA PCA rank estimation">
+<svg viewBox="0 0 213 332" style="flex-grow: 213; --pf-b: 49.40%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <defs>
     <marker id="arr-rs2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" class="pf-s-arrow-head"/>
     </marker>
   </defs>
-
   <!-- Step 1: 2D Cell (row) & Feature (column) split + compute once -->
   <rect x="8" y="12" width="194" height="308" rx="7" class="pf-s-card"/>
   <text x="105" y="32" text-anchor="middle" class="pf-s-tblue">Step 1 · Split &amp; compute once</text>
-
   <!-- Explicit matrix axis annotations -->
   <text x="113" y="47" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">features (columns)</text>
   <line x1="34" y1="51" x2="192" y2="51" class="pf-s-dash"/>
   <text x="19" y="133" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px" transform="rotate(-90 19 133)">cells (rows)</text>
   <line x1="28" y1="56" x2="28" y2="210" class="pf-s-dash"/>
-
   <!-- Top half: Train cells (50%), all 100% of features -->
   <rect x="34" y="56" width="158" height="70" rx="4" class="pf-s-blue"/>
   <text x="113" y="76" text-anchor="middle" class="pf-s-tblue">Train cells (50%)</text>
   <text x="113" y="93" text-anchor="middle" class="pf-s-label" style="font-size:10.5px">all 100% of features</text>
   <text x="113" y="110" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">residual model + 1 PCA (max k)</text>
-
   <!-- Bottom half: Test cells (other 50%), split into Features A & B -->
   <rect x="34" y="132" width="158" height="78" rx="4" class="pf-s-card"/>
   <text x="113" y="147" text-anchor="middle" class="pf-s-label" style="font-size:10.5px">Test cells (other 50%)</text>
@@ -141,17 +154,16 @@ row-permutation null.
   <text x="151" y="171" text-anchor="middle" class="pf-s-tgreen" style="font-size:10.5px">Features B</text>
   <text x="151" y="185" text-anchor="middle" class="pf-s-sub" style="font-size:9px">(50% cols)</text>
   <text x="151" y="198" text-anchor="middle" class="pf-s-sub" style="font-size:9px">→ Z_B</text>
-
   <text x="105" y="232" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">projected via frozen train model &amp; PCs</text>
   <text x="105" y="252" text-anchor="middle" class="pf-s-sub">RNA: random 50/50 genes</text>
   <text x="105" y="268" text-anchor="middle" class="pf-s-sub">ATAC: 1 Mb alt. blocks</text>
   <text x="105" y="294" text-anchor="middle" class="pf-s-sub">Fold 2 swaps Train ↔ Test</text>
-
+</svg>
+<svg viewBox="213 0 218 332" style="flex-grow: 218; --pf-b: 50.57%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Step 2: Clean & Orthonormalize -->
   <rect x="224" y="12" width="196" height="308" rx="7" class="pf-s-card"/>
   <text x="322" y="32" text-anchor="middle" class="pf-s-tpurple">Step 2 · Orthonormalize</text>
   <text x="322" y="47" text-anchor="middle" class="pf-s-sub">strictly on unseen test cells</text>
-
   <!-- Narrow PC-space strips Z_A & Z_B -->
   <rect x="238" y="56" width="168" height="80" rx="4" class="pf-s-card"/>
   <text x="253" y="94" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px" transform="rotate(-90 253 94)">cells</text>
@@ -163,30 +175,27 @@ row-permutation null.
   <rect x="347" y="71" width="34" height="44" rx="3" class="pf-s-green"/>
   <text x="364" y="97" text-anchor="middle" class="pf-s-tgreen" style="font-size:10px">Z_B</text>
   <text x="322" y="129" text-anchor="middle" class="pf-s-sub" style="font-size:9px">center + remove QC splines</text>
-
   <line x1="322" y1="136" x2="322" y2="156" class="pf-s-line" marker-end="url(#arr-rs2)"/>
   <text x="328" y="150" class="pf-s-sub" style="font-size:8.5px">one QR per half</text>
-
   <rect x="238" y="160" width="168" height="72" rx="4" class="pf-s-purple"/>
   <text x="322" y="179" text-anchor="middle" class="pf-s-label">Orthonormal bases</text>
   <text x="322" y="197" text-anchor="middle" class="pf-s-label"><tspan class="pf-s-tamber">Q_A</tspan>  and  <tspan class="pf-s-tgreen">Q_B</tspan></text>
   <text x="322" y="213" text-anchor="middle" class="pf-s-sub">pooled or within library</text>
   <text x="322" y="226" text-anchor="middle" class="pf-s-sub">computed once for all k</text>
-
   <rect x="238" y="244" width="168" height="62" rx="4" class="pf-s-card"/>
   <text x="322" y="263" text-anchor="middle" class="pf-s-label">Prefix property</text>
   <text x="322" y="279" text-anchor="middle" class="pf-s-sub">first k columns span the</text>
   <text x="322" y="294" text-anchor="middle" class="pf-s-sub">exact rank-k subspace</text>
-
   <!-- Arrow Step 1 -> Step 2 (drawn after cards so arrowhead stays on top) -->
-  <polyline points="192,172 218,172 218,96 235,96" fill="none" class="pf-s-line" marker-end="url(#arr-rs2)"/>
-  <text x="210" y="134" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px" transform="rotate(-90 210 134)">Z_A, Z_B</text>
-
+  <polyline points="192,172 218,172 218,96 235,96" fill="none" class="pf-s-link pf-s-line" marker-end="url(#arr-rs2)"/>
+  <text x="210" y="134" text-anchor="middle" class="pf-s-link pf-s-sub" style="font-size:8.5px" transform="rotate(-90 210 134)">Z_A, Z_B</text>
+</svg>
+<div class="pf-sch-break" style="--pf-from: 74.7%; --pf-to: 28.8%; --pf-up: 2.78cqw; --pf-down: 3.08cqw"><span class="pf-sch-head"></span></div>
+<svg class="pf-sch-row-start" viewBox="431 0 223 332" style="flex-grow: 223; --pf-b: 57.31%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Step 3: Prefix CCA & Shuffled-cell null -->
   <rect x="442" y="12" width="202" height="308" rx="7" class="pf-s-card"/>
   <text x="543" y="32" text-anchor="middle" class="pf-s-tamber">Step 3 · Prefix CCA &amp; null</text>
   <text x="543" y="47" text-anchor="middle" class="pf-s-sub">test every candidate rank k</text>
-
   <!-- Nested k x k subblock illustration -->
   <rect x="454" y="56" width="178" height="114" rx="4" class="pf-s-card"/>
   <text x="543" y="73" text-anchor="middle" class="pf-s-label">Cross-product <tspan class="pf-s-tamber">Q_Aᵀ</tspan><tspan class="pf-s-tgreen">Q_B</tspan></text>
@@ -200,10 +209,8 @@ row-permutation null.
   <text x="577" y="115" text-anchor="middle" class="pf-s-label" style="font-size:10px">canonical r:</text>
   <text x="577" y="131" text-anchor="middle" class="pf-s-label" style="font-size:10px">ρ₁ ≥ … ≥ ρ_k</text>
   <text x="543" y="157" text-anchor="middle" class="pf-s-sub" style="font-size:9px">every rank k scored for free</text>
-
   <line x1="543" y1="170" x2="543" y2="192" class="pf-s-line" marker-end="url(#arr-rs2)"/>
   <text x="549" y="185" class="pf-s-sub" style="font-size:8.5px">compare to null</text>
-
   <rect x="454" y="196" width="178" height="110" rx="4" class="pf-s-red"/>
   <text x="543" y="215" text-anchor="middle" class="pf-s-tred">Permutation null (×20)</text>
   <text x="543" y="232" text-anchor="middle" class="pf-s-sub">shuffle rows of <tspan class="pf-s-tgreen">Q_B</tspan></text>
@@ -211,15 +218,14 @@ row-permutation null.
   <text x="543" y="264" text-anchor="middle" class="pf-s-sub">null ceiling τ_k = max null ρ₁</text>
   <text x="543" y="282" text-anchor="middle" class="pf-s-label">m(k) = #{ ρ_j &gt; τ_k }</text>
   <text x="543" y="298" text-anchor="middle" class="pf-s-sub" style="font-size:9px">single-gene spikes vanish</text>
-
   <!-- Arrow Step 2 -> Step 3 (drawn after cards) -->
-  <line x1="420" y1="166" x2="438" y2="166" class="pf-s-line" marker-end="url(#arr-rs2)"/>
-
+  <line x1="420" y1="166" x2="438" y2="166" class="pf-s-link pf-s-line" marker-end="url(#arr-rs2)"/>
+</svg>
+<svg viewBox="654 0 166 332" style="flex-grow: 166; --pf-b: 42.66%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Step 4: Plateau -> r* -->
   <rect x="664" y="12" width="148" height="308" rx="7" class="pf-s-card"/>
   <text x="738" y="32" text-anchor="middle" class="pf-s-tgreen">Step 4 · Plateau</text>
   <text x="738" y="47" text-anchor="middle" class="pf-s-sub">mean m̄(k) across folds</text>
-
   <!-- Mini plateau plot -->
   <line x1="688" y1="188" x2="798" y2="188" class="pf-s-line"/>
   <line x1="688" y1="188" x2="688" y2="70" class="pf-s-line"/>
@@ -240,17 +246,16 @@ row-permutation null.
   <circle cx="792" cy="112" r="3" fill="var(--pf-sch-blue-stroke)"/>
   <line x1="748" y1="113" x2="748" y2="188" class="pf-s-dash"/>
   <text x="748" y="106" text-anchor="middle" class="pf-s-tgreen" style="font-size:9px">plateau</text>
-
   <rect x="675" y="220" width="126" height="86" rx="4" class="pf-s-green"/>
   <text x="738" y="239" text-anchor="middle" class="pf-s-tgreen">selected_rank (r*)</text>
   <text x="738" y="255" text-anchor="middle" class="pf-s-sub">stops at gain &lt; 1.0</text>
   <text x="738" y="270" text-anchor="middle" class="pf-s-label">r* = ⌊m̄(k_i)⌋</text>
   <text x="738" y="285" text-anchor="middle" class="pf-s-sub">fit full-cohort PCA</text>
   <text x="738" y="299" text-anchor="middle" class="pf-s-sub">+ gICA at r*</text>
-
   <!-- Arrow Step 3 -> Step 4 (drawn after cards) -->
-  <line x1="644" y1="166" x2="660" y2="166" class="pf-s-line" marker-end="url(#arr-rs2)"/>
+  <line x1="644" y1="166" x2="660" y2="166" class="pf-s-link pf-s-line" marker-end="url(#arr-rs2)"/>
 </svg>
+</div>
 <figcaption><strong>Prefix-CCA PCA rank estimation (<code>tl.rank_scan</code> / <code>tl.joint_rank_scan</code>).</strong> Each CV fold fits only one PCA at <code>max(candidates)</code> and one QR per feature half; nested <em>k</em> × <em>k</em> subblocks evaluate every candidate rank against a QC-preserving permutation null.</figcaption>
 </figure>
 ```
@@ -345,30 +350,27 @@ all smaller ranks—so it runs cleanly on **both NB RNA and Bernoulli ATAC** whi
 keeping **100% UMI / fragment depth**:
 
 ```{raw} html
-<figure class="pf-schematic">
-<svg viewBox="0 0 820 332" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Step-by-step schematic of held-out CV feature-split GLM rank screening">
+<figure class="pf-schematic pf-sch-4">
+<div class="pf-sch-panels" role="img" aria-label="Step-by-step schematic of held-out CV feature-split GLM rank screening">
+<svg viewBox="0 0 213 332" style="flex-grow: 213; --pf-b: 48.50%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <defs>
     <marker id="arr-fsrs" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" class="pf-s-arrow-head"/>
     </marker>
   </defs>
-
   <!-- Step 1: 2D Cell (row) & Feature (column) split + precompute once -->
   <rect x="8" y="12" width="194" height="308" rx="7" class="pf-s-card"/>
   <text x="105" y="32" text-anchor="middle" class="pf-s-tblue">Step 1 · Split &amp; compute once</text>
-
   <!-- Explicit matrix axis annotations: features (columns) and cells (rows) -->
   <text x="113" y="47" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">features (columns)</text>
   <line x1="34" y1="51" x2="192" y2="51" class="pf-s-dash"/>
   <text x="19" y="133" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px" transform="rotate(-90 19 133)">cells (rows)</text>
   <line x1="28" y1="56" x2="28" y2="210" class="pf-s-dash"/>
-
   <!-- Top half of 2D matrix: Train cells (50%), ALL 100% of features -->
   <rect x="34" y="56" width="158" height="70" rx="4" class="pf-s-blue"/>
   <text x="113" y="76" text-anchor="middle" class="pf-s-tblue">Train cells (50%)</text>
   <text x="113" y="93" text-anchor="middle" class="pf-s-label" style="font-size:10.5px">all 100% of features</text>
   <text x="113" y="110" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">residual model + 1 PCA (max r)</text>
-
   <!-- Bottom half of 2D matrix: Test cells (other 50%), split column-wise into Features A & B -->
   <rect x="34" y="132" width="158" height="78" rx="4" class="pf-s-card"/>
   <text x="113" y="147" text-anchor="middle" class="pf-s-label" style="font-size:10.5px">Test cells (other 50%)</text>
@@ -380,25 +382,22 @@ keeping **100% UMI / fragment depth**:
   <text x="151" y="171" text-anchor="middle" class="pf-s-tgreen" style="font-size:10.5px">Features B</text>
   <text x="151" y="185" text-anchor="middle" class="pf-s-sub" style="font-size:9px">(50% cols)</text>
   <text x="151" y="198" text-anchor="middle" class="pf-s-sub" style="font-size:9px">→ scores B</text>
-
   <text x="105" y="232" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">projected via frozen train model &amp; PCs</text>
   <text x="105" y="252" text-anchor="middle" class="pf-s-sub">RNA: random 50/50 genes</text>
   <text x="105" y="268" text-anchor="middle" class="pf-s-sub">ATAC: 1 Mb alt. blocks</text>
   <text x="105" y="294" text-anchor="middle" class="pf-s-sub">Fold 2 swaps Train ↔ Test</text>
-
+</svg>
+<svg viewBox="213 0 226 332" style="flex-grow: 226; --pf-b: 51.47%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Step 2: Per-rank gICA & projection onto held-out feature halves -->
   <rect x="224" y="12" width="204" height="308" rx="7" class="pf-s-card"/>
   <text x="326" y="32" text-anchor="middle" class="pf-s-tpurple">Step 2 · Sweep rank r</text>
   <text x="326" y="47" text-anchor="middle" class="pf-s-sub">for each r in ranks</text>
-
   <rect x="236" y="56" width="180" height="56" rx="4" class="pf-s-purple"/>
   <text x="326" y="74" text-anchor="middle" class="pf-s-label">JADE ICA on train PCs 1…r</text>
   <text x="326" y="89" text-anchor="middle" class="pf-s-sub">fitted on train cells only</text>
   <text x="326" y="103" text-anchor="middle" class="pf-s-sub">align IC order on train cells</text>
-
   <line x1="314" y1="112" x2="314" y2="133" class="pf-s-line" marker-end="url(#arr-fsrs)"/>
   <text x="319" y="126" class="pf-s-sub" style="font-size:8.5px">project via frozen ICA</text>
-
   <rect x="236" y="136" width="154" height="78" rx="4" class="pf-s-card"/>
   <text x="251" y="173" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px" transform="rotate(-90 251 173)">cells</text>
   <line x1="258" y1="151" x2="258" y2="195" class="pf-s-dash"/>
@@ -409,72 +408,60 @@ keeping **100% UMI / fragment depth**:
   <rect x="332" y="151" width="34" height="44" rx="3" class="pf-s-green"/>
   <text x="349" y="177" text-anchor="middle" class="pf-s-tgreen" style="font-size:9.5px">act_B</text>
   <text x="313" y="208" text-anchor="middle" class="pf-s-sub" style="font-size:9px">half agreement: r_ab</text>
-
   <!-- Two explicit arrows Step 1 -> Step 2 (drawn after cards so arrowheads stay on top) -->
-  <line x1="192" y1="84" x2="233" y2="84" class="pf-s-line" marker-end="url(#arr-fsrs)"/>
-  <text x="213" y="78" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">train PCs</text>
-
-  <line x1="192" y1="172" x2="233" y2="172" class="pf-s-line" marker-end="url(#arr-fsrs)"/>
-  <text x="213" y="166" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">scores A,B</text>
-
+  <line x1="192" y1="84" x2="233" y2="84" class="pf-s-link pf-s-line" marker-end="url(#arr-fsrs)"/>
+  <text x="213" y="78" text-anchor="middle" class="pf-s-link pf-s-sub" style="font-size:8.5px">train PCs</text>
+  <line x1="192" y1="172" x2="233" y2="172" class="pf-s-link pf-s-line" marker-end="url(#arr-fsrs)"/>
+  <text x="213" y="166" text-anchor="middle" class="pf-s-link pf-s-sub" style="font-size:8.5px">scores A,B</text>
   <!-- Straight vertical arrow from training JADE ICA down open right lane to Candidate target features -->
   <line x1="406" y1="112" x2="406" y2="227" class="pf-s-line" marker-end="url(#arr-fsrs)"/>
   <text x="414" y="172" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px" transform="rotate(-90 414 172)">train loadings</text>
-
   <rect x="236" y="230" width="180" height="76" rx="4" class="pf-s-card"/>
   <text x="326" y="249" text-anchor="middle" class="pf-s-label">Candidate target features</text>
   <text x="326" y="265" text-anchor="middle" class="pf-s-sub">top ±100 loaded per IC</text>
   <text x="326" y="280" text-anchor="middle" class="pf-s-sub">selected on train loadings only</text>
   <text x="326" y="295" text-anchor="middle" class="pf-s-sub">(or all features genome-wide)</text>
-
+</svg>
+<div class="pf-sch-break" style="--pf-from: 74.3%; --pf-to: 27.6%; --pf-up: 2.73cqw; --pf-down: 3.15cqw"><span class="pf-sch-head"></span></div>
+<svg class="pf-sch-row-start" viewBox="439 0 210 332" style="flex-grow: 210; --pf-b: 55.10%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Arrow Step 2 -> Step 3 -->
-  <line x1="428" y1="166" x2="446" y2="166" class="pf-s-line" marker-end="url(#arr-fsrs)"/>
-
+  <line x1="428" y1="166" x2="446" y2="166" class="pf-s-link pf-s-line" marker-end="url(#arr-fsrs)"/>
   <!-- Step 3: Opposite-half joint GLM + combine folds -->
   <rect x="450" y="12" width="188" height="308" rx="7" class="pf-s-card"/>
   <text x="544" y="32" text-anchor="middle" class="pf-s-tamber">Step 3 · Held-out GLM</text>
   <text x="544" y="47" text-anchor="middle" class="pf-s-sub">strictly on unseen test cells</text>
-
   <!-- Narrow IC-space strips matching Step 2 (amber act_A, green act_B) -->
   <text x="500" y="57" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">r</text>
   <rect x="483" y="61" width="34" height="40" rx="3" class="pf-s-amber"/>
   <text x="500" y="85" text-anchor="middle" class="pf-s-tamber" style="font-size:9.5px">act_A</text>
-
   <text x="588" y="57" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">r</text>
   <rect x="571" y="61" width="34" height="40" rx="3" class="pf-s-green"/>
   <text x="588" y="85" text-anchor="middle" class="pf-s-tgreen" style="font-size:9.5px">act_B</text>
-
   <!-- Cross arrows -->
   <line x1="510" y1="101" x2="578" y2="128" class="pf-s-line" marker-end="url(#arr-fsrs)"/>
   <line x1="578" y1="101" x2="510" y2="128" class="pf-s-line" marker-end="url(#arr-fsrs)"/>
-
   <rect x="458" y="132" width="84" height="40" rx="4" class="pf-s-card"/>
   <text x="500" y="149" text-anchor="middle" class="pf-s-tamber" style="font-size:10px">Features A</text>
   <text x="500" y="164" text-anchor="middle" class="pf-s-sub" style="font-size:9px"><tspan class="pf-s-tamber" style="font-size:9px">counts_A</tspan> ~ <tspan class="pf-s-tgreen" style="font-size:9px">act_B</tspan></text>
-
   <rect x="546" y="132" width="84" height="40" rx="4" class="pf-s-card"/>
   <text x="588" y="149" text-anchor="middle" class="pf-s-tgreen" style="font-size:10px">Features B</text>
   <text x="588" y="164" text-anchor="middle" class="pf-s-sub" style="font-size:9px"><tspan class="pf-s-tgreen" style="font-size:9px">counts_B</tspan> ~ <tspan class="pf-s-tamber" style="font-size:9px">act_A</tspan></text>
-
   <text x="544" y="191" text-anchor="middle" class="pf-s-sub">RNA: Neg. Binomial GLM</text>
   <text x="544" y="206" text-anchor="middle" class="pf-s-sub">ATAC: Binomial (cloglog)</text>
-
   <line x1="544" y1="213" x2="544" y2="228" class="pf-s-line" marker-end="url(#arr-fsrs)"/>
-
   <rect x="462" y="232" width="164" height="74" rx="4" class="pf-s-red"/>
   <text x="544" y="250" text-anchor="middle" class="pf-s-tred">Combine CV folds + FDR</text>
   <text x="544" y="266" text-anchor="middle" class="pf-s-sub">merge fold β &amp; SE (all cells)</text>
   <text x="544" y="281" text-anchor="middle" class="pf-s-sub">adjust FDR across genome</text>
   <text x="544" y="296" text-anchor="middle" class="pf-s-sub">optional shuffled-IC control</text>
-
+</svg>
+<svg viewBox="649 0 171 332" style="flex-grow: 171; --pf-b: 44.87%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Arrow Step 3 -> Step 4 -->
-  <line x1="638" y1="166" x2="656" y2="166" class="pf-s-line" marker-end="url(#arr-fsrs)"/>
-
+  <line x1="638" y1="166" x2="656" y2="166" class="pf-s-link pf-s-line" marker-end="url(#arr-fsrs)"/>
   <!-- Step 4: Plateau curve -->
   <rect x="660" y="12" width="152" height="308" rx="7" class="pf-s-card"/>
   <text x="736" y="32" text-anchor="middle" class="pf-s-tgreen">Step 4 · Plateau</text>
   <text x="736" y="47" text-anchor="middle" class="pf-s-sub">ICs with ≥ min_hits</text>
-
   <!-- Mini plateau plot -->
   <line x1="684" y1="188" x2="798" y2="188" class="pf-s-line"/>
   <line x1="684" y1="188" x2="684" y2="70" class="pf-s-line"/>
@@ -499,7 +486,6 @@ keeping **100% UMI / fragment depth**:
   <circle cx="790" cy="109" r="3" fill="var(--pf-sch-blue-stroke)"/>
   <line x1="774" y1="106" x2="774" y2="188" class="pf-s-dash"/>
   <text x="774" y="100" text-anchor="middle" class="pf-s-tgreen" style="font-size:9.5px">peak</text>
-
   <rect x="671" y="220" width="130" height="86" rx="4" class="pf-s-green"/>
   <text x="736" y="239" text-anchor="middle" class="pf-s-tgreen">plateau_rank</text>
   <text x="736" y="255" text-anchor="middle" class="pf-s-sub">gives ICA unmixing</text>
@@ -507,6 +493,7 @@ keeping **100% UMI / fragment depth**:
   <text x="736" y="284" text-anchor="middle" class="pf-s-label">feature_split_glm</text>
   <text x="736" y="298" text-anchor="middle" class="pf-s-sub">on the final fit</text>
 </svg>
+</div>
 <figcaption><strong>Held-out CV feature-split GLM rank screening (<code>tl.rank_screen(..., method="glm")</code>).</strong> Training PCAs and held-out feature-half projections are computed only once at the largest candidate rank and reused for every smaller rank <em>r</em>. Opposite-half <code>cuglm</code> Wald tests are combined across CV folds by precision-weighted (inverse-variance) meta-analysis so all <em>N</em> cells contribute without leakage.</figcaption>
 </figure>
 ```
@@ -551,56 +538,50 @@ and Bernoulli ATAC `AnnData` matrices without requiring `cuglm`),
 model → PCA → gICA) reproduces across disjoint 50/50 cell partitions:
 
 ```{raw} html
-<figure class="pf-schematic">
-<svg viewBox="0 0 820 332" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Step-by-step schematic of cell-split cross-projection ICA rank screening">
+<figure class="pf-schematic pf-sch-4">
+<div class="pf-sch-panels" role="img" aria-label="Step-by-step schematic of cell-split cross-projection ICA rank screening">
+<svg viewBox="0 0 213 332" style="flex-grow: 213; --pf-b: 48.50%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <defs>
     <marker id="arr-csica" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" class="pf-s-arrow-head"/>
     </marker>
   </defs>
-
   <!-- Step 1: 2D Cell (row) split + compute PCAs once -->
   <rect x="8" y="12" width="194" height="308" rx="7" class="pf-s-card"/>
   <text x="105" y="32" text-anchor="middle" class="pf-s-tpurple">Step 1 · Split &amp; compute once</text>
-
   <!-- Explicit matrix axis annotations -->
   <text x="113" y="47" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">features (columns)</text>
   <line x1="34" y1="51" x2="192" y2="51" class="pf-s-dash"/>
   <text x="19" y="133" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px" transform="rotate(-90 19 133)">cells (rows)</text>
   <line x1="28" y1="56" x2="28" y2="210" class="pf-s-dash"/>
-
   <!-- Top half: Cell half A (50%), all 100% of features -->
   <rect x="34" y="56" width="158" height="72" rx="4" class="pf-s-purple"/>
   <text x="113" y="76" text-anchor="middle" class="pf-s-tpurple">Cell half A (50%)</text>
   <text x="113" y="93" text-anchor="middle" class="pf-s-label" style="font-size:10.5px">all 100% of features</text>
   <text x="113" y="111" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">residual model + 1 PCA (max r)</text>
-
   <!-- Bottom half: Cell half B (50%), all 100% of features -->
   <rect x="34" y="136" width="158" height="72" rx="4" class="pf-s-green"/>
   <text x="113" y="156" text-anchor="middle" class="pf-s-tgreen">Cell half B (50%)</text>
   <text x="113" y="173" text-anchor="middle" class="pf-s-label" style="font-size:10.5px">all 100% of features</text>
   <text x="113" y="191" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">residual model + 1 PCA (max r)</text>
-
   <text x="105" y="232" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">zero info shared between A &amp; B</text>
   <text x="105" y="252" text-anchor="middle" class="pf-s-sub">cross-project PCs once (A ↔ B)</text>
   <text x="105" y="272" text-anchor="middle" class="pf-s-sub">RNA &amp; ATAC • no cuglm</text>
   <text x="105" y="294" text-anchor="middle" class="pf-s-sub">repeat n_splits random halves</text>
-
+</svg>
+<svg viewBox="213 0 226 332" style="flex-grow: 226; --pf-b: 51.47%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Step 2: Independent per-rank JADE ICA on A & B -->
   <rect x="224" y="12" width="204" height="308" rx="7" class="pf-s-card"/>
   <text x="326" y="32" text-anchor="middle" class="pf-s-tblue">Step 2 · Sweep rank r</text>
   <text x="326" y="47" text-anchor="middle" class="pf-s-sub">for each r in ranks</text>
-
   <rect x="236" y="56" width="180" height="72" rx="4" class="pf-s-purple"/>
   <text x="326" y="76" text-anchor="middle" class="pf-s-tpurple">JADE ICA on half-A PCs 1…r</text>
   <text x="326" y="93" text-anchor="middle" class="pf-s-sub">fitted on half-A cells only</text>
   <text x="326" y="110" text-anchor="middle" class="pf-s-label" style="font-size:10px">→ filters F_A, activities act_A</text>
-
   <rect x="236" y="136" width="180" height="72" rx="4" class="pf-s-green"/>
   <text x="326" y="156" text-anchor="middle" class="pf-s-tgreen">JADE ICA on half-B PCs 1…r</text>
   <text x="326" y="173" text-anchor="middle" class="pf-s-sub">fitted on half-B cells only</text>
   <text x="326" y="190" text-anchor="middle" class="pf-s-label" style="font-size:10px">→ filters F_B, activities act_B</text>
-
   <!-- Narrow vertical IC activity strips -->
   <rect x="236" y="222" width="180" height="84" rx="4" class="pf-s-card"/>
   <text x="251" y="261" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px" transform="rotate(-90 251 261)">cells</text>
@@ -612,58 +593,49 @@ model → PCA → gICA) reproduces across disjoint 50/50 cell partitions:
   <rect x="352" y="239" width="34" height="44" rx="3" class="pf-s-green"/>
   <text x="369" y="265" text-anchor="middle" class="pf-s-tgreen" style="font-size:9.5px">act_B</text>
   <text x="326" y="297" text-anchor="middle" class="pf-s-sub" style="font-size:9px">independent r-IC spaces</text>
-
   <!-- Two explicit arrows Step 1 -> Step 2 (drawn after cards so arrowheads stay on top) -->
-  <line x1="192" y1="92" x2="233" y2="92" class="pf-s-line" marker-end="url(#arr-csica)"/>
-  <text x="213" y="86" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">PCs A</text>
-
-  <line x1="192" y1="172" x2="233" y2="172" class="pf-s-line" marker-end="url(#arr-csica)"/>
-  <text x="213" y="166" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">PCs B</text>
-
+  <line x1="192" y1="92" x2="233" y2="92" class="pf-s-link pf-s-line" marker-end="url(#arr-csica)"/>
+  <text x="213" y="86" text-anchor="middle" class="pf-s-link pf-s-sub" style="font-size:8.5px">PCs A</text>
+  <line x1="192" y1="172" x2="233" y2="172" class="pf-s-link pf-s-line" marker-end="url(#arr-csica)"/>
+  <text x="213" y="166" text-anchor="middle" class="pf-s-link pf-s-sub" style="font-size:8.5px">PCs B</text>
+</svg>
+<div class="pf-sch-break" style="--pf-from: 74.3%; --pf-to: 28.3%; --pf-up: 2.73cqw; --pf-down: 3.15cqw"><span class="pf-sch-head"></span></div>
+<svg class="pf-sch-row-start" viewBox="439 0 215 332" style="flex-grow: 215; --pf-b: 56.42%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Step 3: Cross-project & Hungarian match -->
   <rect x="450" y="12" width="194" height="308" rx="7" class="pf-s-card"/>
   <text x="547" y="32" text-anchor="middle" class="pf-s-tamber">Step 3 · Cross-project</text>
   <text x="547" y="47" text-anchor="middle" class="pf-s-sub">score each half with opposite ICA</text>
-
   <!-- Narrow filter strips -->
   <text x="502" y="57" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">r</text>
   <rect x="485" y="61" width="34" height="40" rx="3" class="pf-s-purple"/>
   <text x="502" y="85" text-anchor="middle" class="pf-s-tpurple" style="font-size:10px">F_A</text>
-
   <text x="592" y="57" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">r</text>
   <rect x="575" y="61" width="34" height="40" rx="3" class="pf-s-green"/>
   <text x="592" y="85" text-anchor="middle" class="pf-s-tgreen" style="font-size:10px">F_B</text>
-
   <!-- Crossed arrows -->
   <line x1="512" y1="101" x2="582" y2="128" class="pf-s-line" marker-end="url(#arr-csica)"/>
   <line x1="582" y1="101" x2="512" y2="128" class="pf-s-line" marker-end="url(#arr-csica)"/>
-
   <rect x="458" y="132" width="86" height="44" rx="4" class="pf-s-card"/>
   <text x="501" y="149" text-anchor="middle" class="pf-s-tpurple" style="font-size:10px">Half-A cells</text>
   <text x="501" y="166" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px"><tspan class="pf-s-tgreen" style="font-size:8.5px">via F_B</tspan> vs <tspan class="pf-s-tpurple" style="font-size:8.5px">act_A</tspan></text>
-
   <rect x="550" y="132" width="86" height="44" rx="4" class="pf-s-card"/>
   <text x="593" y="149" text-anchor="middle" class="pf-s-tgreen" style="font-size:10px">Half-B cells</text>
   <text x="593" y="166" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px"><tspan class="pf-s-tpurple" style="font-size:8.5px">via F_A</tspan> vs <tspan class="pf-s-tgreen" style="font-size:8.5px">act_B</tspan></text>
-
   <text x="547" y="197" text-anchor="middle" class="pf-s-sub">correlate in both directions</text>
-
   <line x1="547" y1="204" x2="547" y2="224" class="pf-s-line" marker-end="url(#arr-csica)"/>
-
   <rect x="462" y="228" width="170" height="78" rx="4" class="pf-s-amber"/>
   <text x="547" y="247" text-anchor="middle" class="pf-s-tamber">1-to-1 Hungarian match</text>
   <text x="547" y="263" text-anchor="middle" class="pf-s-sub">pair A &amp; B ICs by average |r|:</text>
   <text x="547" y="279" text-anchor="middle" class="pf-s-label" style="font-size:10px">r_sym = ½(|r_A| + |r_B|)</text>
   <text x="547" y="296" text-anchor="middle" class="pf-s-sub" style="font-size:9px">true ≥ 0.30 • noise ≈ 0.10</text>
-
   <!-- Arrow Step 2 -> Step 3 (drawn after cards) -->
-  <line x1="428" y1="166" x2="446" y2="166" class="pf-s-line" marker-end="url(#arr-csica)"/>
-
+  <line x1="428" y1="166" x2="446" y2="166" class="pf-s-link pf-s-line" marker-end="url(#arr-csica)"/>
+</svg>
+<svg viewBox="654 0 166 332" style="flex-grow: 166; --pf-b: 43.55%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Step 4: Reproducibility plateau -->
   <rect x="664" y="12" width="148" height="308" rx="7" class="pf-s-card"/>
   <text x="738" y="32" text-anchor="middle" class="pf-s-tgreen">Step 4 · Plateau</text>
   <text x="738" y="47" text-anchor="middle" class="pf-s-sub">mean ± SD across splits</text>
-
   <line x1="688" y1="188" x2="798" y2="188" class="pf-s-line"/>
   <line x1="688" y1="188" x2="688" y2="70" class="pf-s-line"/>
   <text x="743" y="205" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">candidate rank r</text>
@@ -682,17 +654,16 @@ model → PCA → gICA) reproduces across disjoint 50/50 cell partitions:
   <circle cx="792" cy="108" r="3" fill="var(--pf-sch-green-stroke)"/>
   <line x1="774" y1="108" x2="774" y2="188" class="pf-s-dash"/>
   <text x="774" y="101" text-anchor="middle" class="pf-s-tgreen" style="font-size:9.5px">peak</text>
-
   <rect x="675" y="220" width="126" height="86" rx="4" class="pf-s-green"/>
   <text x="738" y="239" text-anchor="middle" class="pf-s-tgreen">plateau_rank</text>
   <text x="738" y="255" text-anchor="middle" class="pf-s-sub">reproducible pairs</text>
   <text x="738" y="270" text-anchor="middle" class="pf-s-label">r_sym ≥ min_r</text>
   <text x="738" y="285" text-anchor="middle" class="pf-s-sub">(default 0.30) across</text>
   <text x="738" y="299" text-anchor="middle" class="pf-s-sub">n_splits halves</text>
-
   <!-- Arrow Step 3 -> Step 4 (drawn after cards) -->
-  <line x1="644" y1="166" x2="660" y2="166" class="pf-s-line" marker-end="url(#arr-csica)"/>
+  <line x1="644" y1="166" x2="660" y2="166" class="pf-s-link pf-s-line" marker-end="url(#arr-csica)"/>
 </svg>
+</div>
 <figcaption><strong>Cell-split cross-projection ICA rank screening (<code>tl.rank_screen(..., method="cross_split")</code>).</strong> Two completely independent pipelines are fitted on disjoint 50/50 cell halves (reusing one PCA per half across all candidate ranks), cross-projected onto the opposite half, and matched 1-to-1 by symmetrized correlation <em>r</em><sub>sym</sub>.</figcaption>
 </figure>
 ```

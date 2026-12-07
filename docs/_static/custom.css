@@ -67,6 +67,37 @@ html[data-theme="dark"] .bd-content .sd-tab-set > label {
     background-color: var(--pst-color-surface);
 }
 
+/* ── Headings ────────────────────────────────────────────────────────────── */
+/* The theme's scale (42 / 34 / 28 / 24px) suits short landing-page titles, but
+   the methods pages carry long headings with code in them, several per screen.
+   A smaller scale that keeps each level distinct. :root outranks the theme's `html`. */
+:root {
+    --pst-font-size-h1: 2rem;
+    --pst-font-size-h2: 1.5rem;
+    --pst-font-size-h3: 1.25rem;
+    --pst-font-size-h4: 1.1rem;
+    --pst-font-size-h5: 1rem;
+    --pst-font-size-h6: 0.95rem;
+}
+/* The theme puts 2.75rem above every level: scale it with the level instead,
+   so an h3 does not open as large a gap as a new h2. */
+.bd-article :is(h2, h3, h4, h5, h6) {
+    margin-bottom: 0.75rem;
+}
+.bd-article h2 { margin-top: 2.25rem; }
+.bd-article h3 { margin-top: 1.75rem; }
+.bd-article :is(h4, h5, h6) { margin-top: 1.25rem; }
+/* A heading right under its parent heading, or right after a rule. */
+.bd-article :is(h1, h2, h3, h4, h5) + section > :is(h2, h3, h4, h5, h6),
+.bd-article hr + section > :is(h2, h3, h4) {
+    margin-top: 1.25rem;
+}
+/* Code in headings: smaller, so long API names wrap less. */
+:is(h1, h2, h3, h4, h5, h6) code.literal {
+    font-size: 0.8em;
+    padding: 0 3px;
+}
+
 /* ── Logo ──────────────────────────────────────────────────────────────── */
 /* The SVG has a viewBox but no width or height: size it explicitly for Safari. */
 .navbar-brand img {
@@ -368,6 +399,104 @@ figure.pf-schematic svg {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
+/* One SVG per panel. Each grows by its viewBox width (set inline), so on wide
+   screens the row tiles like a single drawing. The arrows between panels
+   (.pf-s-link) belong to the right-hand panel and overflow to its left. */
+.pf-sch-panels {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+}
+figure.pf-schematic .pf-sch-panels > svg {
+    flex-basis: 0;
+    min-width: 0;
+    width: auto;
+    overflow: visible;
+}
+.pf-sch-break {
+    display: none;
+}
+
+/* Narrow screens: 3 panels stack in 3 rows, 4 panels make a 2 × 2 grid. In
+   the grid each panel takes its share of its row's viewBox width (--pf-b,
+   set inline), so both panels of a row keep one scale and their arrow lines
+   up. The width is capped so that the drawing stays near its desktop scale.
+   A panel that starts a row drops its incoming arrow; the break before it
+   draws that arrow instead, from the bottom centre of the card above
+   (--pf-from, --pf-up) to the top centre of the next (--pf-to, --pf-down),
+   all set inline from the viewBox geometry. */
+@media (max-width: 720px) {
+    figure.pf-schematic {
+        padding: 0.5rem;
+    }
+    .pf-sch-panels {
+        container-type: inline-size;
+        margin-inline: auto;
+    }
+    .pf-sch-3 .pf-sch-panels {
+        max-width: 20rem;
+    }
+    .pf-sch-4 .pf-sch-panels {
+        max-width: 30rem;
+    }
+    figure.pf-sch-3 .pf-sch-panels > svg {
+        flex: 0 0 100%;
+    }
+    figure.pf-sch-4 .pf-sch-panels > svg {
+        flex: 0 0 var(--pf-b);
+    }
+    .pf-sch-row-start .pf-s-link {
+        display: none;
+    }
+    .pf-sch-break {
+        display: block;
+        position: relative;
+        flex: 0 0 100%;
+        height: 0.25rem;
+    }
+    .pf-sch-4 .pf-sch-break {
+        height: 1rem;
+    }
+    /* Down from the card above, then across (no-op when from = to) */
+    .pf-sch-break::before {
+        content: "";
+        position: absolute;
+        top: calc(-1 * var(--pf-up));
+        bottom: 50%;
+        left: calc(min(var(--pf-from), var(--pf-to)) - 0.75px);
+        right: calc(100% - max(var(--pf-from), var(--pf-to)) - 0.75px);
+        border: 0 solid var(--pf-sch-arrow);
+        border-right-width: 1.5px;
+        border-bottom-width: 1.5px;
+        border-bottom-right-radius: 6px;
+    }
+    /* Stacked panels: one straight line down */
+    .pf-sch-3 .pf-sch-break::before {
+        content: none;
+    }
+    .pf-sch-3 .pf-sch-break::after {
+        top: calc(-1 * var(--pf-up));
+    }
+    /* Down into the next card */
+    .pf-sch-break::after {
+        content: "";
+        position: absolute;
+        top: calc(50% - 1.5px);
+        bottom: calc(6px - var(--pf-down));
+        left: calc(var(--pf-to) - 0.75px);
+        border-left: 1.5px solid var(--pf-sch-arrow);
+    }
+    .pf-sch-head {
+        position: absolute;
+        bottom: calc(-1 * var(--pf-down));
+        left: calc(var(--pf-to) - 4px);
+        width: 8px;
+        height: 7px;
+        background: var(--pf-sch-arrow);
+        clip-path: polygon(0 0, 100% 0, 50% 100%);
+    }
+}
+
 figure.pf-schematic figcaption {
     margin-top: 0.65rem;
     font-size: 0.86rem;
@@ -389,6 +518,13 @@ figure.pf-schematic figcaption {
 .pf-s-tgreen { fill: var(--pf-sch-green-text); font-weight: 600; font-size: 11.5px; }
 .pf-s-tpurple { fill: var(--pf-sch-purple-text); font-weight: 600; font-size: 11.5px; }
 .pf-s-tred { fill: var(--pf-sch-red-text); font-weight: 600; font-size: 11.5px; }
+/* Rank-selection overview: which screens sweep the PCA rank and which the ICA rank */
+.pf-s-card-pca { stroke: var(--pf-sch-blue-stroke); stroke-width: 1.8; }
+.pf-s-card-ica { stroke: var(--pf-sch-purple-stroke); stroke-width: 1.8; }
+.pf-s-pill-pca { fill: var(--pf-sch-blue-stroke); }
+.pf-s-pill-ica { fill: var(--pf-sch-purple-stroke); }
+.pf-s-pill-text { fill: #fff; font-weight: 700; font-size: 9.5px; letter-spacing: 0.06em; }
+html[data-theme="dark"] .pf-s-pill-text { fill: oklch(18% 0.012 70); }
 .pf-s-line { stroke: var(--pf-sch-arrow); stroke-width: 1.5; fill: none; }
 .pf-s-dash { stroke: var(--pf-sch-border); stroke-width: 1.2; stroke-dasharray: 4 3; fill: none; }
 .pf-s-arrow-head { fill: var(--pf-sch-arrow); }
