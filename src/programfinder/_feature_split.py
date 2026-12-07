@@ -28,15 +28,16 @@ from ._backend import _backend, resolve_device, to_host
 from ._screen import _import_cuglm, _standardize_columns, bh_adjust
 
 __all__ = [
-    "col_corr",
-    "sample_dummies",
     "between_sample_share",
-    "shuffle_within",
-    "wald_pvalues",
     "bh_columns",
+    "col_corr",
     "conservative_genome_bh",
     "feature_split_activities",
     "fit_feature_split_glm",
+    "project_feature_halves",
+    "sample_dummies",
+    "shuffle_within",
+    "wald_pvalues",
 ]
 
 # cuglm.Status codes representing valid MLE fits (CONVERGED=0, SINGULAR=8;
@@ -226,6 +227,40 @@ def feature_split_activities(
     }
 
 
+def project_feature_halves(
+    operator,
+    basis: np.ndarray,
+    half_a: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project an operator once onto feature halves ``(A, B)`` of a ``(max_r, n_features)`` basis.
+
+    Returns ``(Q_a, Q_b)``, each of shape ``(n_obs, max_r)``, such that for any
+    prefix rank ``r <= max_r`` and ICA linear map ``M`` (``(r, r)``),
+    ``Q_a[:, :r] @ M`` equals ``operator.matmat((basis[:r].T * mask_a[:, None]) @ M)``.
+    """
+    P = np.asarray(basis, dtype=np.float64)
+    if P.ndim != 2 or P.shape[1] != operator.shape[1]:
+        raise ValueError(
+            f"basis shape {P.shape} does not match operator feature count {operator.shape[1]}"
+        )
+    mask_a = np.asarray(half_a, dtype=bool)
+    if mask_a.shape != (P.shape[1],):
+        raise ValueError(f"half_a shape {mask_a.shape} does not match feature count {P.shape[1]}")
+    if not mask_a.any() or mask_a.all():
+        raise ValueError("half_a must contain at least one feature in each half")
+
+    max_r = P.shape[0]
+    W_a = P.T.copy()
+    W_a[~mask_a] = 0.0
+    W_b = P.T.copy()
+    W_b[mask_a] = 0.0
+
+    xp, _ = _backend(getattr(operator, "device", "cpu"))
+    packed = np.ascontiguousarray(np.hstack((W_a, W_b)), dtype=np.float32)
+    proj = np.asarray(to_host(operator.matmat(packed), xp), dtype=np.float64)
+    return proj[:, :max_r], proj[:, max_r:]
+
+
 def _dispersion_for_chunk(dispersion, chunk_ids: np.ndarray, n_feat: int):
     if dispersion is None or isinstance(dispersion, str):
         return dispersion
@@ -248,6 +283,7 @@ def fit_feature_split_glm(
     depth: np.ndarray,
     tested_mask: np.ndarray,
     samples=None,
+    covariates: np.ndarray | None = None,
     family: str = "nb",
     link: str | None = None,
     dispersion="glmgampoi",
@@ -286,10 +322,20 @@ def fit_feature_split_glm(
     if depth_arr.shape != (n_obs,):
         raise ValueError(f"depth length {depth_arr.shape} != n_obs {n_obs}")
 
+    base_parts = [np.ones((n_obs, 1), dtype=np.float64)]
     if samples is not None:
-        base = np.hstack([np.ones((n_obs, 1), dtype=np.float64), sample_dummies(samples)])
-    else:
-        base = np.ones((n_obs, 1), dtype=np.float64)
+        base_parts.append(sample_dummies(samples))
+    if covariates is not None:
+        cov = np.asarray(covariates, dtype=np.float64)
+        if cov.ndim == 1:
+            cov = cov[:, None]
+        if cov.shape[0] != n_obs:
+            raise ValueError(f"covariates rows {cov.shape[0]} != n_obs {n_obs}")
+        if cov.shape[1]:
+            keep = np.ptp(cov, axis=0) > 0.0
+            if keep.any():
+                base_parts.append(cov[:, keep])
+    base = np.hstack(base_parts)
     n_base = base.shape[1]
     cols = slice(n_base, n_base + K)
 

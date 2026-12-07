@@ -1,7 +1,7 @@
 # Installation
 
 ProgramFinder needs Python 3.11 or newer. It runs on CPU out of the box and
-accelerates matrix-free residual PCA, JADE gICA, and count-split GLM screening
+accelerates matrix-free residual PCA, JADE gICA, and feature-split GLM screening
 on an NVIDIA GPU (CUDA 12) when CuPy is installed.
 
 ## CPU
@@ -14,7 +14,8 @@ pip install -e ".[io,plot,test]"
 
 Install the `gpu` extra (CuPy for CUDA 12) alongside
 [cuglm](https://github.com/LouisFaure/cuglm) for GPU-accelerated joint Negative
-Binomial Wald GLMs used in {func}`~programfinder.tl.rank_screen`:
+Binomial and Bernoulli GLMs used in {func}`~programfinder.tl.rank_screen` and
+{func}`~programfinder.tl.feature_split_glm`:
 
 ```bash
 pip install -e ".[gpu,io,plot,test]"

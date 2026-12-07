@@ -28,6 +28,17 @@ Multi-modal workflow (paired RNA + ATAC)
     -> tl.gica_stability / tl.genomic_*
 ```
 
+```{toctree}
+:hidden:
+:maxdepth: 1
+
+methods/residuals_and_pca
+methods/rank_selection
+methods/multimodal
+methods/gica_and_stability
+methods/validation_and_genomics
+```
+
 ## Topic guides
 
 ::::{grid} 1 1 2 2
@@ -50,7 +61,7 @@ per-PC Ritz residual diagnostics.
 
 Visual schematics and math for all three leak-free rank selectors:
 prefix-CCA PCA rank estimation (`tl.rank_scan`, `tl.joint_rank_scan`),
-Binomial count-split GLM, and cell-split cross-projection ICA (`tl.rank_screen`).
+feature-split CV GLM, and cell-split cross-projection ICA (`tl.rank_screen`).
 :::
 
 :::{grid-item-card} {fas}`layer-group` Multi-modal weighting & joint PCA
@@ -102,14 +113,3 @@ For end-to-end worked examples on real data, see the
 | `joint.obsm["X_pf_joint_pca"]`, `joint.varm["pf_joint_pca_components"]`, `joint.var["modality"]`, `joint.uns["pf_joint_pca"]` | Lightweight joint `AnnData` returned by `tl.joint_pca` (scores, loadings, `feature_offsets`, `noise_energy`, `modality_variance_nu`, Ritz provenance) | `get.pcs(..., key="pf_joint_pca")` |
 | `uns["pf_rank_screen"]` | Unimodal ICA rank-screen summary (`method`, `plateau_rank`, `n_plateau_programs`, `per_rank`) for GLM and/or cross-split | `get.rank_screen_table`, `get.screen_table`, `pl.rank_screen` |
 | `obsm["X_pf_gica"]`, `varm["pf_gica_loadings"]`, `uns["pf_gica"]` | Unit-SD positive-skew activities, feature loadings, `W`, `K`, kurtosis, diagnostics, plus subkeys `feature_split_glm` (or `feature_split_glm_<modality>`), `stability`, `dependence`, `genomic_autocorr`, `chromosome_effects` / `arm_effects`, `copy_number`, `genome_profiles` | `get.activities`, `get.loadings`, `get.feature_split_glm_table`, `get.feature_split_glm_features`, `get.stability_table`, `get.copy_number_table` |
-
-```{toctree}
-:hidden:
-:maxdepth: 1
-
-methods/residuals_and_pca
-methods/rank_selection
-methods/multimodal
-methods/gica_and_stability
-methods/validation_and_genomics
-```
