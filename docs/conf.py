@@ -49,12 +49,21 @@ autosummary_generate = True
 napoleon_numpy_docstring = True
 napoleon_google_docstring = False
 
+# Each inventory is fetched from its site first, then from the copy committed in
+# docs/_inv/ if the site is slow or down (docs.scipy.org often times out on RTD).
+# With a working fallback Sphinx logs the failed fetch as info, not a warning, so
+# fail_on_warning does not break the build. Refresh the copies as described in
+# docs/development.md.
+intersphinx_timeout = 10
+_intersphinx_urls = {
+    "python": "https://docs.python.org/3",
+    "numpy": "https://numpy.org/doc/stable",
+    "scipy": "https://docs.scipy.org/doc/scipy",
+    "pandas": "https://pandas.pydata.org/docs",
+    "anndata": "https://anndata.scverse.org/en/stable",
+}
 intersphinx_mapping = {
-    "python": ("https://docs.python.org/3", None),
-    "numpy": ("https://numpy.org/doc/stable", None),
-    "scipy": ("https://docs.scipy.org/doc/scipy", None),
-    "pandas": ("https://pandas.pydata.org/docs", None),
-    "anndata": ("https://anndata.scverse.org/en/stable", None),
+    name: (url, (None, f"_inv/{name}.inv")) for name, url in _intersphinx_urls.items()
 }
 
 source_repository = "https://github.com/LouisFaure/ProgramFinder"
