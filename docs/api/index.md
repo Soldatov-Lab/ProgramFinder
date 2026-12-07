@@ -32,7 +32,7 @@ genomic feature coordinates.
 :link-type: doc
 :shadow: none
 
-Centred randomized PCA, count-split rank screening, feature-space gICA,
+Centred randomized PCA, leak-free rank scanning and screening, feature-space gICA,
 stability, subspaces, and genomic dosage read-outs.
 :::
 

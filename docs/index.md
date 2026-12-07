@@ -3,8 +3,8 @@
 ProgramFinder discovers interpretable gene and chromatin programs from raw
 single-cell count matrices by **matrix-free residuals → centred randomized PCA
 → feature-space ICA (gICA)**, with a scanpy-style API on AnnData, leak-free
-rank selection (Binomial count-split GLM via `cuglm` and modality-agnostic
-cell-split cross-projection ICA), stability and subspace analysis, and
+rank selection (held-out prefix-CCA PCA rank scans, feature-split CV GLM
+screening via `cuglm`, and modality-agnostic cell-split cross-projection ICA), stability and subspace analysis, and
 chromosome-scale read-outs for copy-number-like components.
 
 ```python
@@ -51,7 +51,7 @@ weighting, `joint_rank_scan`, and modality-balanced JADE).
 :link-type: doc
 :shadow: none
 
-Matrix-free residual nulls, Binomial count-split rank screening, stability,
+Matrix-free residual nulls, leak-free PCA & ICA rank selection, stability,
 subspaces, and genomic copy-number read-outs.
 :::
 

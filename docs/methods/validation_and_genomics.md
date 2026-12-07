@@ -17,85 +17,153 @@ the UMI / fragment depth** in the GLM response matrix.
 
 ```{raw} html
 <figure class="pf-schematic">
-<svg viewBox="0 0 820 265" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Schematic of held-out CV feature-split joint GLM validation">
+<svg viewBox="0 0 820 332" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Schematic of held-out CV feature-split joint GLM validation">
   <defs>
     <marker id="arr-vg1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" class="pf-s-arrow-head"/>
     </marker>
   </defs>
 
-  <!-- Step 1: Training fold (cv_folds=2) -->
-  <rect x="10" y="12" width="212" height="240" rx="8" class="pf-s-card"/>
-  <text x="116" y="34" text-anchor="middle" class="pf-s-tblue">1. Train Fold (cv_folds=2)</text>
+  <!-- Step 1: 2D Cell (row) & Feature (column) split -->
+  <rect x="8" y="12" width="194" height="308" rx="7" class="pf-s-card"/>
+  <text x="105" y="32" text-anchor="middle" class="pf-s-tblue">Step 1 · Split cells &amp; features</text>
 
-  <rect x="24" y="48" width="184" height="62" rx="5" class="pf-s-blue"/>
-  <text x="116" y="68" text-anchor="middle" class="pf-s-label">Refit null → PCA → gICA</text>
-  <text x="116" y="84" text-anchor="middle" class="pf-s-sub">strictly on training nuclei</text>
-  <text x="116" y="99" text-anchor="middle" class="pf-s-sub">→ frozen linear weights W</text>
+  <!-- Explicit matrix axis annotations -->
+  <text x="113" y="47" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">features (columns)</text>
+  <line x1="34" y1="51" x2="192" y2="51" class="pf-s-dash"/>
+  <text x="19" y="133" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px" transform="rotate(-90 19 133)">cells (rows)</text>
+  <line x1="28" y1="56" x2="28" y2="210" class="pf-s-dash"/>
 
-  <line x1="116" y1="110" x2="116" y2="132" class="pf-s-line" marker-end="url(#arr-vg1)"/>
+  <!-- Top half: Train cells (50%), all 100% of features -->
+  <rect x="34" y="56" width="158" height="70" rx="4" class="pf-s-blue"/>
+  <text x="113" y="75" text-anchor="middle" class="pf-s-tblue">Train cells (50%)</text>
+  <text x="113" y="92" text-anchor="middle" class="pf-s-label" style="font-size:10.5px">all 100% of features</text>
+  <text x="113" y="109" text-anchor="middle" class="pf-s-sub" style="font-size:9px">residual → PCA → JADE ICA</text>
 
-  <rect x="24" y="136" width="184" height="58" rx="5" class="pf-s-purple"/>
-  <text x="116" y="156" text-anchor="middle" class="pf-s-tpurple">Align to full-cohort slots</text>
-  <text x="116" y="172" text-anchor="middle" class="pf-s-sub">Hungarian match on train</text>
-  <text x="116" y="186" text-anchor="middle" class="pf-s-sub">nuclei only (cv_train_r)</text>
+  <!-- Bottom half: Test cells (other 50%), split into Features A & B -->
+  <rect x="34" y="132" width="158" height="78" rx="4" class="pf-s-card"/>
+  <text x="113" y="147" text-anchor="middle" class="pf-s-label" style="font-size:10.5px">Test cells (other 50%)</text>
+  <rect x="39" y="155" width="72" height="49" rx="3" class="pf-s-amber"/>
+  <text x="75" y="171" text-anchor="middle" class="pf-s-tamber" style="font-size:10.5px">Features A</text>
+  <text x="75" y="185" text-anchor="middle" class="pf-s-sub" style="font-size:9px">(50% cols)</text>
+  <text x="75" y="198" text-anchor="middle" class="pf-s-sub" style="font-size:9px">test counts A</text>
+  <rect x="115" y="155" width="72" height="49" rx="3" class="pf-s-green"/>
+  <text x="151" y="171" text-anchor="middle" class="pf-s-tgreen" style="font-size:10.5px">Features B</text>
+  <text x="151" y="185" text-anchor="middle" class="pf-s-sub" style="font-size:9px">(50% cols)</text>
+  <text x="151" y="198" text-anchor="middle" class="pf-s-sub" style="font-size:9px">test counts B</text>
 
-  <text x="116" y="216" text-anchor="middle" class="pf-s-sub">For cv_folds=0: uses full-cohort</text>
-  <text x="116" y="232" text-anchor="middle" class="pf-s-sub">W directly (fast post-selection)</text>
+  <text x="105" y="232" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">RNA: random 50/50 genes</text>
+  <text x="105" y="248" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">ATAC: 1 Mb alt. blocks</text>
+  <text x="105" y="268" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">Fold 2 swaps Train ↔ Test</text>
+  <text x="105" y="294" text-anchor="middle" class="pf-s-sub" style="font-size:9px">(cv_folds=0 skips cell split)</text>
 
-  <line x1="222" y1="132" x2="248" y2="132" class="pf-s-line" marker-end="url(#arr-vg1)"/>
+  <!-- Step 2: Opposite-half activities & candidate features -->
+  <rect x="224" y="12" width="204" height="308" rx="7" class="pf-s-card"/>
+  <text x="326" y="32" text-anchor="middle" class="pf-s-tpurple">Step 2 · Project test halves</text>
+  <text x="326" y="47" text-anchor="middle" class="pf-s-sub">at final fitted rank K</text>
 
-  <!-- Step 2: Feature-half readout on held-out nuclei -->
-  <rect x="252" y="12" width="262" height="240" rx="8" class="pf-s-card"/>
-  <text x="383" y="34" text-anchor="middle" class="pf-s-tamber">2. Opposite-Half Readout (Test)</text>
-  <text x="383" y="49" text-anchor="middle" class="pf-s-sub">split tested modality 50/50 (partner kept intact)</text>
+  <rect x="236" y="56" width="180" height="56" rx="4" class="pf-s-purple"/>
+  <text x="326" y="74" text-anchor="middle" class="pf-s-label">Frozen train weights W</text>
+  <text x="326" y="89" text-anchor="middle" class="pf-s-sub">align IC order on train cells</text>
+  <text x="326" y="103" text-anchor="middle" class="pf-s-sub">(partner modality kept intact)</text>
 
-  <rect x="268" y="62" width="110" height="56" rx="5" class="pf-s-amber"/>
-  <text x="323" y="82" text-anchor="middle" class="pf-s-tamber">Weights W_A</text>
-  <text x="323" y="97" text-anchor="middle" class="pf-s-sub">(zero half B)</text>
-  <text x="323" y="111" text-anchor="middle" class="pf-s-label">→ activities_A</text>
+  <line x1="314" y1="112" x2="314" y2="133" class="pf-s-line" marker-end="url(#arr-vg1)"/>
+  <text x="319" y="126" class="pf-s-sub" style="font-size:8.5px">project each half</text>
 
-  <rect x="388" y="62" width="110" height="56" rx="5" class="pf-s-green"/>
-  <text x="443" y="82" text-anchor="middle" class="pf-s-tgreen">Weights W_B</text>
-  <text x="443" y="97" text-anchor="middle" class="pf-s-sub">(zero half A)</text>
-  <text x="443" y="111" text-anchor="middle" class="pf-s-label">→ activities_B</text>
+  <rect x="236" y="136" width="154" height="78" rx="4" class="pf-s-card"/>
+  <text x="251" y="173" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px" transform="rotate(-90 251 173)">cells</text>
+  <line x1="258" y1="151" x2="258" y2="195" class="pf-s-dash"/>
+  <text x="287" y="147" text-anchor="middle" class="pf-s-sub" style="font-size:9px">K</text>
+  <rect x="270" y="151" width="34" height="44" rx="3" class="pf-s-amber"/>
+  <text x="287" y="177" text-anchor="middle" class="pf-s-tamber" style="font-size:9.5px">act_A</text>
+  <text x="349" y="147" text-anchor="middle" class="pf-s-sub" style="font-size:9px">K</text>
+  <rect x="332" y="151" width="34" height="44" rx="3" class="pf-s-green"/>
+  <text x="349" y="177" text-anchor="middle" class="pf-s-tgreen" style="font-size:9.5px">act_B</text>
+  <text x="313" y="208" text-anchor="middle" class="pf-s-sub" style="font-size:9px">half agreement: r_ab</text>
 
-  <!-- Cross arrows into opposite feature halves -->
-  <line x1="336" y1="118" x2="430" y2="152" class="pf-s-line" marker-end="url(#arr-vg1)"/>
-  <line x1="430" y1="118" x2="336" y2="152" class="pf-s-line" marker-end="url(#arr-vg1)"/>
+  <!-- Two explicit arrows Step 1 -> Step 2 (drawn after cards so arrowheads stay on top) -->
+  <line x1="192" y1="84" x2="233" y2="84" class="pf-s-line" marker-end="url(#arr-vg1)"/>
+  <text x="213" y="78" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">train W</text>
 
-  <rect x="268" y="156" width="110" height="44" rx="5" class="pf-s-card"/>
-  <text x="323" y="175" text-anchor="middle" class="pf-s-label">Test half-A</text>
-  <text x="323" y="191" text-anchor="middle" class="pf-s-sub">features via B</text>
+  <line x1="192" y1="172" x2="233" y2="172" class="pf-s-line" marker-end="url(#arr-vg1)"/>
+  <text x="213" y="166" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">test A,B</text>
 
-  <rect x="388" y="156" width="110" height="44" rx="5" class="pf-s-card"/>
-  <text x="443" y="175" text-anchor="middle" class="pf-s-label">Test half-B</text>
-  <text x="443" y="191" text-anchor="middle" class="pf-s-sub">features via A</text>
+  <!-- Straight vertical arrow from train weights down open right lane to Target feature scope -->
+  <line x1="406" y1="112" x2="406" y2="227" class="pf-s-line" marker-end="url(#arr-vg1)"/>
+  <text x="414" y="172" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px" transform="rotate(-90 414 172)">train loadings</text>
 
-  <text x="383" y="220" text-anchor="middle" class="pf-s-sub">Records split reliability r_ab &amp; r_ab_modality</text>
-  <text x="383" y="236" text-anchor="middle" class="pf-s-sub">1-gene NB spikes vanish from opposite half</text>
+  <rect x="236" y="230" width="180" height="76" rx="4" class="pf-s-card"/>
+  <text x="326" y="249" text-anchor="middle" class="pf-s-label">Candidate target features</text>
+  <text x="326" y="265" text-anchor="middle" class="pf-s-sub">top_union: top ±100 per IC</text>
+  <text x="326" y="280" text-anchor="middle" class="pf-s-sub">selected on train loadings only</text>
+  <text x="326" y="295" text-anchor="middle" class="pf-s-sub">or scope="all" genome-wide</text>
 
-  <line x1="514" y1="132" x2="540" y2="132" class="pf-s-line" marker-end="url(#arr-vg1)"/>
+  <!-- Step 3: Opposite-half joint GLM + combine folds -->
+  <rect x="450" y="12" width="188" height="308" rx="7" class="pf-s-card"/>
+  <text x="544" y="32" text-anchor="middle" class="pf-s-tamber">Step 3 · Held-out GLM</text>
+  <text x="544" y="47" text-anchor="middle" class="pf-s-sub">strictly on unseen test cells</text>
 
-  <!-- Step 3: Joint within-sample cuglm & pooling -->
-  <rect x="544" y="12" width="266" height="240" rx="8" class="pf-s-card"/>
-  <text x="677" y="34" text-anchor="middle" class="pf-s-tgreen">3. Joint cuglm &amp; Meta-Pool</text>
+  <text x="500" y="57" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">K</text>
+  <rect x="483" y="61" width="34" height="40" rx="3" class="pf-s-amber"/>
+  <text x="500" y="85" text-anchor="middle" class="pf-s-tamber" style="font-size:9.5px">act_A</text>
 
-  <rect x="560" y="50" width="234" height="68" rx="5" class="pf-s-blue"/>
-  <text x="677" y="69" text-anchor="middle" class="pf-s-label">Within-sample joint GLM</text>
-  <text x="677" y="86" text-anchor="middle" class="pf-s-sub">RNA: NB (dispersion="glmgampoi")</text>
-  <text x="677" y="102" text-anchor="middle" class="pf-s-sub">ATAC: binomial (link="cloglog")</text>
+  <text x="588" y="57" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">K</text>
+  <rect x="571" y="61" width="34" height="40" rx="3" class="pf-s-green"/>
+  <text x="588" y="85" text-anchor="middle" class="pf-s-tgreen" style="font-size:9.5px">act_B</text>
 
-  <line x1="677" y1="118" x2="677" y2="138" class="pf-s-line" marker-end="url(#arr-vg1)"/>
+  <!-- Cross arrows -->
+  <line x1="510" y1="101" x2="578" y2="128" class="pf-s-line" marker-end="url(#arr-vg1)"/>
+  <line x1="578" y1="101" x2="510" y2="128" class="pf-s-line" marker-end="url(#arr-vg1)"/>
 
-  <rect x="560" y="142" width="234" height="54" rx="5" class="pf-s-green"/>
-  <text x="677" y="162" text-anchor="middle" class="pf-s-tgreen">Inverse-variance pool + BH FDR</text>
-  <text x="677" y="179" text-anchor="middle" class="pf-s-sub">n_sig • glm_frac • matched null=True</text>
+  <rect x="458" y="132" width="84" height="40" rx="4" class="pf-s-card"/>
+  <text x="500" y="149" text-anchor="middle" class="pf-s-tamber" style="font-size:10px">Features A</text>
+  <text x="500" y="164" text-anchor="middle" class="pf-s-sub" style="font-size:9px"><tspan class="pf-s-tamber" style="font-size:9px">counts_A</tspan> ~ <tspan class="pf-s-tgreen" style="font-size:9px">act_B</tspan></text>
 
-  <text x="677" y="216" text-anchor="middle" class="pf-s-sub">scope="top_union" (fast IC screen)</text>
-  <text x="677" y="232" text-anchor="middle" class="pf-s-sub">scope="all" (full-genome targets)</text>
+  <rect x="546" y="132" width="84" height="40" rx="4" class="pf-s-card"/>
+  <text x="588" y="149" text-anchor="middle" class="pf-s-tgreen" style="font-size:10px">Features B</text>
+  <text x="588" y="164" text-anchor="middle" class="pf-s-sub" style="font-size:9px"><tspan class="pf-s-tgreen" style="font-size:9px">counts_B</tspan> ~ <tspan class="pf-s-tamber" style="font-size:9px">act_A</tspan></text>
+
+  <text x="544" y="191" text-anchor="middle" class="pf-s-sub">RNA: Neg. Binomial GLM</text>
+  <text x="544" y="206" text-anchor="middle" class="pf-s-sub">ATAC: Binomial (cloglog)</text>
+
+  <line x1="544" y1="213" x2="544" y2="228" class="pf-s-line" marker-end="url(#arr-vg1)"/>
+
+  <rect x="462" y="232" width="164" height="74" rx="4" class="pf-s-red"/>
+  <text x="544" y="250" text-anchor="middle" class="pf-s-tred">Combine CV folds + FDR</text>
+  <text x="544" y="266" text-anchor="middle" class="pf-s-sub">merge fold β &amp; SE (all cells)</text>
+  <text x="544" y="281" text-anchor="middle" class="pf-s-sub">adjust FDR across genome</text>
+  <text x="544" y="296" text-anchor="middle" class="pf-s-sub">optional shuffled-IC control</text>
+
+  <!-- Arrow Step 2 -> Step 3 (drawn after cards) -->
+  <line x1="428" y1="166" x2="446" y2="166" class="pf-s-line" marker-end="url(#arr-vg1)"/>
+
+  <!-- Step 4: Validation & target outputs -->
+  <rect x="660" y="12" width="152" height="308" rx="7" class="pf-s-card"/>
+  <text x="736" y="32" text-anchor="middle" class="pf-s-tgreen">Step 4 · Validation</text>
+  <text x="736" y="47" text-anchor="middle" class="pf-s-sub">per-IC &amp; per-feature stats</text>
+
+  <rect x="671" y="56" width="130" height="78" rx="4" class="pf-s-green"/>
+  <text x="736" y="74" text-anchor="middle" class="pf-s-tgreen">Per-IC summary</text>
+  <text x="736" y="90" text-anchor="middle" class="pf-s-sub">n_sig &amp; n_sig_fc hits</text>
+  <text x="736" y="105" text-anchor="middle" class="pf-s-sub">tail confirm: glm_frac</text>
+  <text x="736" y="120" text-anchor="middle" class="pf-s-sub">r_ab &amp; cv_train_r</text>
+
+  <rect x="671" y="144" width="130" height="72" rx="4" class="pf-s-blue"/>
+  <text x="736" y="162" text-anchor="middle" class="pf-s-tblue">Target features</text>
+  <text x="736" y="178" text-anchor="middle" class="pf-s-sub">effect β, SE, p &amp; q</text>
+  <text x="736" y="193" text-anchor="middle" class="pf-s-sub">for every gene / peak</text>
+  <text x="736" y="207" text-anchor="middle" class="pf-s-sub">per validated IC</text>
+
+  <rect x="671" y="226" width="130" height="80" rx="4" class="pf-s-amber"/>
+  <text x="736" y="244" text-anchor="middle" class="pf-s-tamber">Quality flags</text>
+  <text x="736" y="260" text-anchor="middle" class="pf-s-sub">effective_support &lt; 100</text>
+  <text x="736" y="275" text-anchor="middle" class="pf-s-sub">between_sample_share</text>
+  <text x="736" y="290" text-anchor="middle" class="pf-s-sub">shuffled-IC null hits</text>
+
+  <!-- Arrow Step 3 -> Step 4 (drawn after cards) -->
+  <line x1="638" y1="166" x2="656" y2="166" class="pf-s-line" marker-end="url(#arr-vg1)"/>
 </svg>
-<figcaption><strong>Held-out CV feature-split joint GLM (<code>tl.feature_split_glm</code>).</strong> Splitting features across halves prevents 1-gene overdispersion spikes and works natively on binary ATAC peaks, while <code>cv_folds=2</code> eliminates in-sample SVD selection leakage.</figcaption>
+<figcaption><strong>Held-out CV feature-split joint GLM (<code>tl.feature_split_glm</code>).</strong> Splitting features across halves prevents 1-gene overdispersion spikes and works natively on binary ATAC peaks, while <code>cv_folds=2</code> eliminates in-sample SVD selection leakage and combines fold effects via inverse-variance meta-analysis.</figcaption>
 </figure>
 ```
 
@@ -128,7 +196,7 @@ the UMI / fragment depth** in the GLM response matrix.
 
 ### Operating modes & controls
 
-- **`cv_folds=2` (default — held-out nuclei CV):** Refits residual nulls, PCA,
+- **`cv_folds=2` (default — held-out nuclei CV):** Refits residual models, PCA,
   and gICA strictly on each training fold (replaying stored PCA method,
   modality weighting, and gICA hyperparameters), projects unseen held-out
   nuclei through the frozen training $W$ (with alive-feature slicing for both
@@ -162,16 +230,19 @@ the UMI / fragment depth** in the GLM response matrix.
   (total UMI count across all genes), a tested gene still contributes slightly
   to cell depth scaling of opposite-half residuals.
 
-**Why Feature-Split GLM complements Binomial Count-Thinning (`tl.rank_screen`):**
-- Works **natively on binarized 0/1 ATAC peaks** (where Binomial thinning
-  cannot split binary observations into two independent copies).
-- **Eliminates 1-gene NB overdispersion spikes**, where Binomial thinning of a
-  heavily overdispersed burst still leaks correlated counts into both halves,
-  whereas feature splitting puts the spike gene strictly in one half so it
-  vanishes from the opposite-half activity (`r_ab_modality ≈ 0`).
-- **Preserves 100% UMI / fragment depth** in the GLM response matrix.
-- With `cv_folds=2` (default), provides **out-of-sample held-out validation**
-  aligned to the full-cohort IC numbering (`cv_train_r`).
+**How `tl.feature_split_glm` relates to `tl.rank_screen(method="glm")`:**
+- Both use the same **held-out CV + disjoint feature-half** `cuglm` engine—working
+  natively on NB RNA and binarized 0/1 ATAC peaks (1 Mb alternating blocks),
+  preserving **100% UMI / fragment depth**, and eliminating 1-gene NB
+  overdispersion spikes (`r_ab_modality ≈ 0`).
+- {func}`~programfinder.tl.rank_screen` sweeps candidate ranks (computing fold
+  PCAs and feature-half projections once at $\max(\text{ranks})$ and reusing
+  them across all smaller ranks) to select `plateau_rank` before the final fit.
+- {func}`~programfinder.tl.feature_split_glm` runs **after** your final
+  full-cohort `tl.pca` / `tl.joint_pca` + `tl.gica` fit to validate every
+  extracted IC, support **joint multi-modal fits** (`adatas={...}`), and store
+  full per-feature effect sizes, standard errors, p/q-values, tail confirmation
+  (`glm_frac`), and support diagnostics.
 
 ---
 

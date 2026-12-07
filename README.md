@@ -10,7 +10,7 @@ counts (AnnData)
   -> tl.pca                matrix-free, explicitly centred randomized PCA of the Pearson residual
   -> tl.gica               feature-whitened ICA of the leading PCs; contrast "jade" (or modality_weights="balanced") / "picard"
   -> tl.rank_scan          unimodal held-out feature-half prefix CCA vs. permutation null (RNA or ATAC)
-  -> tl.rank_screen        count-split GLM-hit plateau (cuglm) and/or cell-split cross-projection ICA
+  -> tl.rank_screen        feature-split CV GLM-hit plateau (cuglm) and/or cell-split cross-projection ICA
   -> tl.mcv_weight_sweep   zero-prior Molecular Cross-Validation modality weight sweep (RNA + ATAC)
   -> tl.joint_rank_scan    held-out feature-half prefix CCA vs. permutation null for joint PCA rank
   -> tl.joint_pca          matrix-free weighted stacked multi-modal randomized PCA
