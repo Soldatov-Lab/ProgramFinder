@@ -61,7 +61,8 @@ def effective_support(activities):
     """Inverse participation ratio of each activity column, in cells."""
     weight = np.asarray(activities, np.float64) ** 2
     share = weight / np.maximum(weight.sum(0, keepdims=True), 1e-300)
-    return 1.0 / (share ** 2).sum(0)
+    denom = (share ** 2).sum(0)
+    return np.where(denom > 0.0, 1.0 / np.where(denom > 0.0, denom, 1.0), 0.0)
 
 
 def _activities(scores_c, K_inv, W):

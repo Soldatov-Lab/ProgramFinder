@@ -471,12 +471,12 @@ def pole_table(
     key="pf_gica",
     *,
     poles_key="poles",
-    min_tail_symmetry: float = 0.70,
-    min_tail_reach: float | None = None,
-    min_beta_within: float = 0.055,
-    min_conf: float = 0.40,
-    min_n_sig: int = 10,
-    sample_level_share: float = 0.80,
+    min_tail_symmetry: float = _poles.DEFAULTS["min_tail_symmetry"],
+    min_tail_reach: float | None = _poles.DEFAULTS["min_tail_reach"],
+    min_beta_within: float = _poles.DEFAULTS["min_beta_within"],
+    min_conf: float = _poles.DEFAULTS["min_conf"],
+    min_n_sig: int = _poles.DEFAULTS["min_n_sig"],
+    sample_level_share: float = _poles.DEFAULTS["sample_level_share"],
     spike_support: float = 100.0,
 ):
     """One row per IC summarizing :func:`programfinder.tl.classify_poles`.
@@ -485,25 +485,6 @@ def pole_table(
     ``one_tail``, ``unassessable_sample``, ``unconfirmed``, or ``symmetric`` in
     cell-only mode) are computed from stored continuous statistics so thresholds
     can be tuned without refitting.
-
-    Parameters
-    ----------
-    adata : AnnData
-        AnnData processed by :func:`programfinder.tl.classify_poles`.
-    key, poles_key : str
-        Keys under ``adata.uns`` locating gICA and pole statistics.
-    min_tail_symmetry, min_tail_reach, min_beta_within, min_conf, min_n_sig : float or int
-        View-time architecture thresholds (``min_tail_reach`` defaults to ``2.50``
-        at ``tail_q=0.01`` in cell-only mode and is unset in GLM mode).
-    sample_level_share : float, default ``0.80``
-        ``between_sample_share`` cutoff for ``unassessable_sample`` (matches
-        :func:`feature_split_glm_table`).
-    spike_support : float, default ``100.0``
-        ``effective_support`` threshold for the boolean ``spike`` flag.
-
-    Returns
-    -------
-    pandas.DataFrame
     """
     import pandas as pd
 
@@ -515,24 +496,11 @@ def pole_table(
     spec = adata.uns[key]
     p = spec[poles_key]
     mod_sup = p.get("modality_support", {})
-
-    tail_pos = np.asarray(p["tail_pos"], dtype=np.float64)
-    tail_neg = np.asarray(p["tail_neg"], dtype=np.float64)
-    tail_symmetry = np.asarray(p["tail_symmetry"], dtype=np.float64)
-    orientation = np.asarray(p["orientation"], dtype=np.int8)
-    bshare = np.asarray(p["between_sample_share"], dtype=np.float64)
     eff = np.asarray(p["effective_support"], dtype=np.float64)
-    tail_q = float(p.get("params", {}).get("tail_q", 0.01))
-    K = len(tail_pos)
+    bshare = np.asarray(p["between_sample_share"], dtype=np.float64)
 
     cls = _poles.classify_architecture(
-        tail_pos,
-        tail_neg,
-        tail_symmetry,
-        orientation,
-        bshare,
-        mod_sup,
-        tail_q=tail_q,
+        p,
         min_tail_symmetry=min_tail_symmetry,
         min_tail_reach=min_tail_reach,
         min_beta_within=min_beta_within,
@@ -541,14 +509,15 @@ def pole_table(
         sample_level_share=sample_level_share,
     )
 
+    K = len(p["tail_pos"])
     table = pd.DataFrame(
         {
             "architecture": cls["architecture"],
-            "orientation": orientation.astype(np.int64),
+            "orientation": np.asarray(p["orientation"], dtype=np.int64),
             "primary_pole": cls["primary_pole"],
-            "tail_pos": tail_pos,
-            "tail_neg": tail_neg,
-            "tail_symmetry": tail_symmetry,
+            "tail_pos": np.asarray(p["tail_pos"], dtype=np.float64),
+            "tail_neg": np.asarray(p["tail_neg"], dtype=np.float64),
+            "tail_symmetry": np.asarray(p["tail_symmetry"], dtype=np.float64),
             "effective_support": eff,
             "spike": eff < float(spike_support),
         },
@@ -565,17 +534,18 @@ def pole_table(
     if mod_sup:
         table["pos_supported"] = cls["pos_supported"]
         table["neg_supported"] = cls["neg_supported"]
-        multi = len(mod_sup) > 1 or (len(mod_sup) == 1 and next(iter(mod_sup)) != "features")
+        multi = list(mod_sup) != ["features"]
         for label, sup in mod_sup.items():
             sfx = f"_{label}" if multi else ""
-            table[f"n_sig_pos{sfx}"] = np.asarray(sup["n_sig_pos"], dtype=np.int64)
-            table[f"n_sig_neg{sfx}"] = np.asarray(sup["n_sig_neg"], dtype=np.int64)
-            table[f"beta_within_pos{sfx}"] = np.asarray(sup["beta_within_pos"], dtype=np.float64)
-            table[f"beta_within_neg{sfx}"] = np.asarray(sup["beta_within_neg"], dtype=np.float64)
-            table[f"conf_top_pos{sfx}"] = np.asarray(sup["conf_top_pos"], dtype=np.float64)
-            table[f"conf_top_neg{sfx}"] = np.asarray(sup["conf_top_neg"], dtype=np.float64)
-            if "r_ab" in sup:
-                table[f"r_ab{sfx}"] = np.asarray(sup["r_ab"], dtype=np.float64)
+            for col, dt in (
+                ("n_sig_pos", np.int64),
+                ("n_sig_neg", np.int64),
+                ("beta_within_pos", np.float64),
+                ("beta_within_neg", np.float64),
+                ("conf_top_pos", np.float64),
+                ("conf_top_neg", np.float64),
+            ):
+                table[f"{col}{sfx}"] = np.asarray(sup[col], dtype=dt)
 
     if "copy_number" in spec:
         table["copy_number"] = np.asarray(spec["copy_number"]["copy_number"], dtype=bool)
@@ -594,111 +564,80 @@ def program_features(
     only_sig: bool = True,
     alpha: float | None = None,
     min_beta_within: float = 0.0,
-    table=None,
+    **pole_kwargs,
 ):
     """Oriented per-feature within-sample GLM table for one component.
 
     Uses non-destructive orientation from :func:`programfinder.tl.classify_poles`
     so ``pole="primary"`` returns the active pole and ``pole="opposite"`` (or
     ``"repressed"``) returns the opposing pole regardless of raw ICA sign.
-
-    Parameters
-    ----------
-    adata : AnnData
-        AnnData with ``feature_split_glm`` (and optionally ``tl.classify_poles``).
-    component : int or str
-        Component index (``7`` or ``"c7"``).
-    key, poles_key, modality, result_key : str or None
-        Keys locating gICA, pole results, and optional GLM modality/subkey.
-    pole : {"primary", "opposite", "repressed", "+", "-", "both"}, default ``"primary"``
-        Pole to select and orient positively in ``signed_beta_within``.
-    only_sig, alpha, min_beta_within : bool or float or None
-        FDR filter (defaults to ``poles`` / ``glm`` ``alpha``) and effect-size cutoff.
-    table : pandas.DataFrame or None
-        Optional precomputed :func:`pole_table`.
-
-    Returns
-    -------
-    pandas.DataFrame
+    Extra ``**pole_kwargs`` are forwarded to :func:`pole_table`.
     """
     import pandas as pd
 
     valid_poles = ("primary", "opposite", "repressed", "+", "-", "both")
     if pole not in valid_poles:
         raise ValueError(f"pole must be one of {valid_poles!r}, got {pole!r}")
+    if key not in adata.uns:
+        raise KeyError(f"adata.uns[{key!r}] not found; run tl.gica and tl.feature_split_glm first")
 
-    poles_spec = adata.uns.get(key, {}).get(poles_key)
-    res, _, _ = _poles.resolve_glm_for_poles(
-        adata, key, poles_spec, modality=modality, result_key=result_key, allow_first=False
+    spec = adata.uns[key]
+    poles_spec = spec.get(poles_key)
+    subkey, _ = _poles.resolve_glm_subkey(
+        spec, poles_spec, modality=modality, result_key=result_key, allow_first=False
     )
-    K = len(res["r_ab"])
+    res = _resolve_feature_split_glm(adata, key, result_key=subkey)
+    K = int(np.asarray(res["coef"]).shape[1])
     k = _poles.parse_component_index(component, K)
 
-    L_mod, var_names_mod = _poles.loadings_for_glm(adata, key, res)
-    L_fit = _poles.aligned_feature_loadings(L_mod, res, var_names=var_names_mod)
-    L_sd = _poles.loading_sd(L_mod, L_fit, k)
-
-    feats = np.asarray(res["features"], dtype=np.int64)
+    _, L_sd_all = _poles.glm_fitted_loadings(adata, key, res)
+    L_sd = L_sd_all[:, k]
     coef = np.asarray(res["coef"][:, k], dtype=np.float64)
-    se = np.asarray(res["se"][:, k], dtype=np.float64)
     scale_w = float(_poles.within_sample_scale(res, K)[k])
     beta_w = coef * scale_w
-    se_w = se * scale_w
-    pval = np.asarray(res["pvalue"][:, k], dtype=np.float64)
     qval = np.asarray(res["qvalue"][:, k], dtype=np.float64)
-
     fin_c = np.isfinite(coef)
-    pole_col = np.where(fin_c, np.where(coef >= 0.0, "+", "-"), "")
-    df = pd.DataFrame({
-        "feature": np.asarray(res["feature_names"], dtype=str),
-        "feature_index": feats,
-        "pole": pole_col,
-        "loading_sd": L_sd,
-        "beta_within": beta_w,
-        "se_within": se_w,
-        "coef": coef,
-        "pvalue": pval,
-        "qvalue": qval,
-    })
 
     if pole == "both":
-        df["signed_beta_within"] = df["beta_within"].abs()
-        df["signed_loading_sd"] = np.where(
-            fin_c, L_sd * np.where(coef >= 0.0, 1.0, -1.0), np.nan
-        )
+        sign = np.where(coef >= 0.0, 1.0, -1.0)
+        keep = np.ones(len(coef), dtype=bool)
     else:
         if pole in ("primary", "opposite", "repressed"):
-            if table is not None:
-                ptbl = _poles.align_pole_table(table, K)
-            elif poles_spec is not None:
-                ptbl = pole_table(adata, key=key, poles_key=poles_key)
-            else:
-                raise KeyError(
-                    f"pole={pole!r} requires tl.classify_poles under "
-                    f"adata.uns[{key!r}][{poles_key!r}] (or pass pole='+'/'-' or table=)"
-                )
-            prim_sign = float(_poles.primary_sign(ptbl)[k])
-            sign = prim_sign if pole == "primary" else -prim_sign
+            ptbl = pole_table(adata, key=key, poles_key=poles_key, **pole_kwargs)
+            prim = float(_poles.primary_sign(ptbl)[k])
+            sign = prim if pole == "primary" else -prim
         else:
             sign = 1.0 if pole == "+" else -1.0
-        df = df.loc[(sign * df["coef"]) > 0.0].copy()
-        df["signed_beta_within"] = sign * df["beta_within"]
-        df["signed_loading_sd"] = sign * df["loading_sd"]
+        keep = (sign * coef) > 0.0
+
+    signed_beta = np.where(fin_c, sign * beta_w, np.nan)
+    signed_lsd = np.where(fin_c, sign * L_sd, np.nan)
 
     if only_sig:
-        a_cut = (
-            float(alpha)
+        a_cut = float(
+            alpha
             if alpha is not None
-            else float(
-                (poles_spec or {}).get("params", {}).get(
-                    "alpha", res.get("params", {}).get("alpha", 0.05)
-                )
+            else (poles_spec or {}).get("params", {}).get(
+                "alpha", res.get("params", {}).get("alpha", 0.05)
             )
         )
-        df = df.loc[np.isfinite(df["qvalue"]) & (df["qvalue"] < a_cut)].copy()
+        keep &= np.isfinite(qval) & (qval < a_cut)
     if float(min_beta_within) > 0.0:
-        df = df.loc[df["signed_beta_within"] >= float(min_beta_within)].copy()
+        keep &= signed_beta >= float(min_beta_within)
 
+    df = pd.DataFrame({
+        "feature": np.asarray(res["feature_names"], dtype=str)[keep],
+        "feature_index": np.asarray(res["features"], dtype=np.int64)[keep],
+        "pole": np.where(fin_c[keep], np.where(coef[keep] >= 0.0, "+", "-"), ""),
+        "loading_sd": L_sd[keep],
+        "beta_within": beta_w[keep],
+        "se_within": (np.asarray(res["se"][:, k], dtype=np.float64) * scale_w)[keep],
+        "coef": coef[keep],
+        "pvalue": np.asarray(res["pvalue"][:, k], dtype=np.float64)[keep],
+        "qvalue": qval[keep],
+        "signed_beta_within": signed_beta[keep],
+        "signed_loading_sd": signed_lsd[keep],
+    })
     return df.sort_values(
         ["qvalue", "signed_beta_within"], ascending=[True, False], na_position="last"
     ).reset_index(drop=True)
