@@ -8,10 +8,10 @@ from scipy.stats import norm
 from ._feature_split import between_sample_share
 
 __all__ = [
-    "aligned_feature_loadings", "bootstrap_activity_tails", "classify_architecture",
-    "default_reach_cut", "loadings_for_glm", "mad_tail_reach",
-    "pole_feature_support", "primary_sign", "sample_tail_dominance",
-    "within_sample_scale",
+    "align_pole_table", "aligned_feature_loadings", "bootstrap_activity_tails",
+    "classify_architecture", "default_reach_cut", "loading_sd", "loadings_for_glm",
+    "mad_tail_reach", "parse_component_index", "pole_feature_support", "primary_sign",
+    "resolve_glm_for_poles", "sample_tail_dominance", "within_sample_scale",
 ]
 
 _MAD_SCALE = 1.4826
@@ -21,6 +21,28 @@ _DEFAULT_REACH_MARGIN = 0.174  # gives 2.50 at tail_q=0.01 (norm.ppf(0.99) = 2.3
 def default_reach_cut(tail_q: float = 0.01) -> float:
     """Default cell-only tail reach cutoff in MAD-``z`` units (``2.50`` at ``tail_q=0.01``)."""
     return float(norm.ppf(1.0 - float(tail_q))) + _DEFAULT_REACH_MARGIN
+
+
+def parse_component_index(component, K: int) -> int:
+    """Parse ``7`` or ``"c7"`` into a validated component index in ``0 .. K-1``."""
+    if isinstance(component, str) and component.startswith("c") and component[1:].isdigit():
+        k = int(component[1:])
+    else:
+        k = int(component)
+    if not (0 <= k < K):
+        raise IndexError(f"component {component!r} out of range for K={K}")
+    return k
+
+
+def align_pole_table(table, K: int):
+    """Reindex a precomputed ``pole_table`` to canonical ``c0..c{K-1}`` row order."""
+    expected = [f"c{k}" for k in range(K)]
+    if list(table.index) == expected:
+        return table
+    missing = [cid for cid in expected if cid not in table.index]
+    if missing:
+        raise KeyError(f"pole_table is missing components: {missing[:5]}")
+    return table.loc[expected]
 
 
 def _mad_center_scale(A: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -36,7 +58,10 @@ def _reach_from_quantiles(
     A: np.ndarray, q: float, med: np.ndarray, scale: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     q_lo, q_hi = np.quantile(A, [q, 1.0 - q], axis=0)
-    return np.maximum((q_hi - med[0]) / scale[0], 0.0), np.maximum((med[0] - q_lo) / scale[0], 0.0)
+    return (
+        np.maximum((q_hi - med[0]) / scale[0], 0.0),
+        np.maximum((med[0] - q_lo) / scale[0], 0.0),
+    )
 
 
 def mad_tail_reach(
@@ -92,7 +117,13 @@ def bootstrap_activity_tails(
         diff_lo, diff_hi = np.quantile(diff_b, [alpha_half, 1.0 - alpha_half], axis=0)
         orient = np.where(diff_lo > 0.0, 1, np.where(diff_hi < 0.0, -1, 0)).astype(np.int8)
 
-    return {"tail_pos": tp, "tail_neg": tn, "tail_symmetry": tsym, "orientation": orient, "z_mad": z_mad}
+    return {
+        "tail_pos": tp,
+        "tail_neg": tn,
+        "tail_symmetry": tsym,
+        "orientation": orient,
+        "z_mad": z_mad,
+    }
 
 
 def sample_tail_dominance(
@@ -160,18 +191,21 @@ def within_sample_scale(glm_res: dict, K: int) -> np.ndarray:
 
 
 def loadings_for_glm(adata, gica_key: str, glm_res: dict) -> tuple[np.ndarray, np.ndarray]:
-    """Slice ``adata.varm[f'{gica_key}_loadings']`` and ``var_names`` for ``glm_res``."""
+    """Slice ``adata.varm[f'{gica_key}_loadings']`` and modality-local feature names."""
     loadings_all = np.asarray(adata.varm[f"{gica_key}_loadings"], dtype=np.float64)
-    var_names = np.asarray(adata.var_names, dtype=str)
     mod = glm_res.get("params", {}).get("modality")
     if mod is None:
-        return loadings_all, var_names
+        return loadings_all, np.asarray(adata.var_names, dtype=str)
     pca_key = adata.uns[gica_key]["params"]["use_key"]
     offsets = adata.uns.get(pca_key, {}).get("feature_offsets", {})
     if mod not in offsets:
         raise KeyError(f"modality {mod!r} not found in adata.uns[{pca_key!r}]['feature_offsets']")
     lo, hi = int(offsets[mod][0]), int(offsets[mod][1])
-    return loadings_all[lo:hi], var_names[lo:hi]
+    if "feature_name" in adata.var:
+        names = np.asarray(adata.var["feature_name"].iloc[lo:hi], dtype=str)
+    else:
+        names = np.asarray(adata.var_names[lo:hi], dtype=str)
+    return loadings_all[lo:hi], names
 
 
 def aligned_feature_loadings(
@@ -196,6 +230,57 @@ def aligned_feature_loadings(
                 "features may have been reordered or subsetted after tl.feature_split_glm"
             )
     return L[feats]
+
+
+def loading_sd(L_mod: np.ndarray, L_fit: np.ndarray, k: int) -> np.ndarray:
+    """Fitted feature loadings for component ``k`` scaled by full-modality loading SD."""
+    return L_fit[:, k] / max(float(L_mod[:, k].std()), 1e-12)
+
+
+def resolve_glm_for_poles(
+    adata,
+    key: str,
+    poles_spec: dict | None,
+    *,
+    modality: str | None = None,
+    result_key: str | None = None,
+    allow_first: bool = False,
+) -> tuple[dict | None, str | None, str | None]:
+    """Resolve ``(glm_res, mod_label, subkey)`` consistently across ``get`` and ``pl``."""
+    if key not in adata.uns:
+        raise KeyError(f"adata.uns[{key!r}] not found; run tl.gica and tl.feature_split_glm first")
+    spec = adata.uns[key]
+    gkeys = (poles_spec or {}).get("glm_keys", {})
+
+    if result_key is not None:
+        if result_key not in spec:
+            raise KeyError(f"no {result_key!r} under adata.uns[{key!r}]")
+        res = spec[result_key]
+        label = res.get("params", {}).get("modality") or modality or "features"
+        return res, str(label), str(result_key)
+
+    if modality is not None:
+        subkey = gkeys.get(modality, f"feature_split_glm_{modality}")
+        if subkey not in spec:
+            avail = f"; available: {sorted(gkeys)}" if gkeys else ""
+            raise KeyError(f"no {subkey!r} under adata.uns[{key!r}]{avail}")
+        return spec[subkey], str(modality), str(subkey)
+
+    if len(gkeys) == 1:
+        lbl, subkey = next(iter(gkeys.items()))
+        return spec[subkey], str(lbl), str(subkey)
+    if len(gkeys) > 1:
+        if allow_first:
+            lbl, subkey = next(iter(gkeys.items()))
+            return spec[subkey], str(lbl), str(subkey)
+        raise ValueError(
+            f"multiple GLM modalities found ({sorted(gkeys)}); pass modality= or result_key="
+        )
+    if allow_first:
+        return None, None, None
+    if "feature_split_glm" not in spec:
+        raise KeyError(f"no 'feature_split_glm' under adata.uns[{key!r}]; run tl.feature_split_glm")
+    return spec["feature_split_glm"], "features", "feature_split_glm"
 
 
 def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
@@ -249,7 +334,7 @@ def pole_feature_support(
             sig = fin_q & (qk < a_cut) & ((sign * ck) > 0.0)
             out[f"n_sig_{pfx}"][k] = int(sig.sum())
             slk = sign * lk
-            cand = np.flatnonzero((slk > 0.0) & fin_c)
+            cand = np.flatnonzero((slk > 0.0) & fin_c & fin_q)
             if cand.size == 0:
                 continue
             top_local = cand[np.argsort(-slk[cand])[: min(m_take, cand.size)]]
@@ -257,6 +342,13 @@ def pole_feature_support(
             out[f"beta_within_{pfx}"][k] = _weighted_median(sign * cwk[top_local], w)
             out[f"conf_top_{pfx}"][k] = float((sig[top_local] * w).sum() / float(w.sum()))
     return out
+
+
+def _pole_passes(sup: dict, pfx: str, min_beta: float, min_conf: float, min_n_sig: int):
+    bw = np.asarray(sup[f"beta_within_{pfx}"], dtype=np.float64)
+    conf = np.asarray(sup[f"conf_top_{pfx}"], dtype=np.float64)
+    nsig = np.asarray(sup[f"n_sig_{pfx}"], dtype=np.int64)
+    return np.isfinite(bw) & (bw >= min_beta) & (conf >= min_conf) & (nsig >= min_n_sig)
 
 
 def classify_architecture(
@@ -292,7 +384,11 @@ def classify_architecture(
         two_tails = (tsym >= float(min_tail_symmetry)) & (np.minimum(tp, tn) >= reach_cut)
         pos_sup, neg_sup = tp >= reach_cut, tn >= reach_cut
         one_pos, one_neg = (orient > 0) & pos_sup, (orient < 0) & neg_sup
-        arch = np.select([two_tails, one_pos, one_neg], ["two_tail_axis", "one_tail", "one_tail"], default="symmetric")
+        arch = np.select(
+            [two_tails, one_pos, one_neg],
+            ["two_tail_axis", "one_tail", "one_tail"],
+            default="symmetric",
+        )
         primary = np.select([two_tails, one_pos, one_neg], ["+/-", "+", "-"], default="+/-")
     else:
         two_tails = tsym >= float(min_tail_symmetry)
@@ -301,11 +397,10 @@ def classify_architecture(
 
         pos_sup = np.zeros(K, dtype=bool)
         neg_sup = np.zeros(K, dtype=bool)
+        mb, mc, mn = float(min_beta_within), float(min_conf), int(min_n_sig)
         for sup in modality_support.values():
-            bp = np.asarray(sup["beta_within_pos"], dtype=np.float64)
-            bn = np.asarray(sup["beta_within_neg"], dtype=np.float64)
-            pos_sup |= np.isfinite(bp) & (bp >= float(min_beta_within)) & (np.asarray(sup["conf_top_pos"]) >= float(min_conf)) & (np.asarray(sup["n_sig_pos"]) >= int(min_n_sig))
-            neg_sup |= np.isfinite(bn) & (bn >= float(min_beta_within)) & (np.asarray(sup["conf_top_neg"]) >= float(min_conf)) & (np.asarray(sup["n_sig_neg"]) >= int(min_n_sig))
+            pos_sup |= _pole_passes(sup, "pos", mb, mc, mn)
+            neg_sup |= _pole_passes(sup, "neg", mb, mc, mn)
 
         bsh = np.asarray(between_sample_share_arr, dtype=np.float64)
         both_sup, neither = pos_sup & neg_sup, ~pos_sup & ~neg_sup
@@ -316,10 +411,12 @@ def classify_architecture(
             ["unassessable_sample", "unconfirmed", "two_tail_axis", "one_tail_repressed"],
             default="one_tail",
         )
-        prim_rep = np.where(orient < 0, "-", np.where(orient > 0, "+", np.where(tp >= tn, "+", "-")))
+        prim_by_tail = np.where(
+            orient < 0, "-", np.where(orient > 0, "+", np.where(tp >= tn, "+", "-"))
+        )
         primary = np.select(
             [neither, is_two, is_rep, pos_sup],
-            [np.where(orient < 0, "-", "+"), "+/-", prim_rep, "+"],
+            [prim_by_tail, "+/-", prim_by_tail, "+"],
             default="-",
         )
 

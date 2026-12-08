@@ -444,7 +444,7 @@ def feature_split_glm_features(
 
     res = _resolve_feature_split_glm(adata, key, modality=modality, result_key=result_key)
     K = len(res["r_ab"])
-    k = _parse_component_index(component, K)
+    k = _poles.parse_component_index(component, K)
 
     feats = np.asarray(res["features"], dtype=np.int64)
     df = pd.DataFrame({
@@ -464,16 +464,6 @@ def feature_split_glm_features(
         ["qvalue", "_abs_coef"], ascending=[True, False], na_position="last"
     )
     return df.drop(columns=["_abs_coef"]).reset_index(drop=True)
-
-
-def _parse_component_index(component, K: int) -> int:
-    if isinstance(component, str) and component.startswith("c") and component[1:].isdigit():
-        k = int(component[1:])
-    else:
-        k = int(component)
-    if not (0 <= k < K):
-        raise IndexError(f"component {component!r} out of range for K={K}")
-    return k
 
 
 def pole_table(
@@ -565,8 +555,10 @@ def pole_table(
         index=pd.Index([f"c{k}" for k in range(K)], name="ic"),
     )
 
-    if p.get("params", {}).get("sample_key") is not None:
+    has_sample_key = p.get("params", {}).get("sample_key") is not None
+    if has_sample_key or np.any(np.isfinite(bshare)):
         table["between_sample_share"] = bshare
+    if has_sample_key:
         table["top_sample"] = np.asarray(p["top_sample"], dtype=str)
         table["top_sample_tail_share"] = np.asarray(p["top_sample_tail_share"], dtype=np.float64)
 
@@ -636,19 +628,15 @@ def program_features(
         raise ValueError(f"pole must be one of {valid_poles!r}, got {pole!r}")
 
     poles_spec = adata.uns.get(key, {}).get(poles_key)
-    resolved_rkey = result_key
-    if resolved_rkey is None and modality is None and poles_spec:
-        gkeys = poles_spec.get("glm_keys", {})
-        if len(gkeys) == 1:
-            resolved_rkey = next(iter(gkeys.values()))
-
-    res = _resolve_feature_split_glm(adata, key, modality=modality, result_key=resolved_rkey)
+    res, _, _ = _poles.resolve_glm_for_poles(
+        adata, key, poles_spec, modality=modality, result_key=result_key, allow_first=False
+    )
     K = len(res["r_ab"])
-    k = _parse_component_index(component, K)
+    k = _poles.parse_component_index(component, K)
 
     L_mod, var_names_mod = _poles.loadings_for_glm(adata, key, res)
     L_fit = _poles.aligned_feature_loadings(L_mod, res, var_names=var_names_mod)
-    L_sd = L_fit[:, k] / max(float(L_mod[:, k].std()), 1e-12)
+    L_sd = _poles.loading_sd(L_mod, L_fit, k)
 
     feats = np.asarray(res["features"], dtype=np.int64)
     coef = np.asarray(res["coef"][:, k], dtype=np.float64)
@@ -659,7 +647,8 @@ def program_features(
     pval = np.asarray(res["pvalue"][:, k], dtype=np.float64)
     qval = np.asarray(res["qvalue"][:, k], dtype=np.float64)
 
-    pole_col = np.where(np.isfinite(coef), np.where(coef >= 0.0, "+", "-"), "")
+    fin_c = np.isfinite(coef)
+    pole_col = np.where(fin_c, np.where(coef >= 0.0, "+", "-"), "")
     df = pd.DataFrame({
         "feature": np.asarray(res["feature_names"], dtype=str),
         "feature_index": feats,
@@ -674,15 +663,21 @@ def program_features(
 
     if pole == "both":
         df["signed_beta_within"] = df["beta_within"].abs()
-        df["signed_loading_sd"] = df["loading_sd"] * np.where(df["coef"] >= 0.0, 1.0, -1.0)
+        df["signed_loading_sd"] = np.where(
+            fin_c, L_sd * np.where(coef >= 0.0, 1.0, -1.0), np.nan
+        )
     else:
         if pole in ("primary", "opposite", "repressed"):
-            ptbl = (
-                table
-                if table is not None
-                else (pole_table(adata, key=key, poles_key=poles_key) if poles_spec is not None else None)
-            )
-            prim_sign = float(_poles.primary_sign(ptbl)[k]) if ptbl is not None else 1.0
+            if table is not None:
+                ptbl = _poles.align_pole_table(table, K)
+            elif poles_spec is not None:
+                ptbl = pole_table(adata, key=key, poles_key=poles_key)
+            else:
+                raise KeyError(
+                    f"pole={pole!r} requires tl.classify_poles under "
+                    f"adata.uns[{key!r}][{poles_key!r}] (or pass pole='+'/'-' or table=)"
+                )
+            prim_sign = float(_poles.primary_sign(ptbl)[k])
             sign = prim_sign if pole == "primary" else -prim_sign
         else:
             sign = 1.0 if pole == "+" else -1.0
