@@ -24,131 +24,131 @@ calls so thresholds can be tuned without refitting.
 ```{raw} html
 <figure class="pf-schematic pf-sch-4">
 <div class="pf-sch-panels" role="img" aria-label="Four-step schematic of pole classification and orientation">
-<svg viewBox="0 0 212 316" style="flex-grow: 212; --pf-b: 49.30%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<svg viewBox="0 0 216 316" style="flex-grow: 216; --pf-b: 50%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <defs>
     <marker id="arr-pc1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" class="pf-s-arrow-head"/>
     </marker>
   </defs>
   <!-- Step 1: Cell-space tail reach & bootstrap orientation -->
-  <rect x="8" y="12" width="194" height="292" rx="7" class="pf-s-card"/>
-  <text x="105" y="32" text-anchor="middle" class="pf-s-tblue">Step 1 · Cell-space reach</text>
-  <text x="105" y="47" text-anchor="middle" class="pf-s-sub">MAD-standardised activity z</text>
+  <rect x="11" y="12" width="194" height="292" rx="7" class="pf-s-card"/>
+  <text x="108" y="32" text-anchor="middle" class="pf-s-tblue">Step 1 · Cell-space reach</text>
+  <text x="108" y="47" text-anchor="middle" class="pf-s-sub">MAD-standardised activity z</text>
   <!-- Mini density schematic -->
-  <rect x="20" y="56" width="170" height="104" rx="4" class="pf-s-card"/>
+  <rect x="23" y="56" width="170" height="104" rx="4" class="pf-s-card"/>
   <!-- Baseline & zero line -->
-  <line x1="28" y1="142" x2="182" y2="142" class="pf-s-line"/>
-  <line x1="84" y1="64" x2="84" y2="142" class="pf-s-dash"/>
+  <line x1="31" y1="142" x2="185" y2="142" class="pf-s-line"/>
+  <line x1="87" y1="64" x2="87" y2="142" class="pf-s-dash"/>
   <!-- Dashed Gaussian N(0,1) reference -->
-  <path d="M 46 142 Q 66 138 74 96 Q 84 62 94 96 Q 102 138 122 142" class="pf-s-dash"/>
+  <path d="M 49 142 Q 69 138 77 96 Q 87 62 97 96 Q 105 138 125 142" class="pf-s-dash"/>
   <!-- Skewed IC density with heavy + tail -->
-  <path d="M 48 142 Q 67 136 75 94 Q 84 66 96 102 Q 112 126 144 134 Q 166 139 178 142 Z" class="pf-s-blue" style="opacity:0.55"/>
-  <path d="M 48 142 Q 67 136 75 94 Q 84 66 96 102 Q 112 126 144 134 Q 166 139 178 142" style="fill:none;stroke:var(--pf-sch-blue-stroke);stroke-width:1.6"/>
+  <path d="M 51 142 Q 70 136 78 94 Q 87 66 99 102 Q 115 126 147 134 Q 169 139 181 142 Z" class="pf-s-blue" style="opacity:0.55"/>
+  <path d="M 51 142 Q 70 136 78 94 Q 87 66 99 102 Q 115 126 147 134 Q 169 139 181 142" style="fill:none;stroke:var(--pf-sch-blue-stroke);stroke-width:1.6"/>
   <!-- r_- and r_+ callout ticks -->
-  <line x1="56" y1="138" x2="56" y2="148" style="stroke:var(--pf-sch-purple-stroke);stroke-width:1.6"/>
-  <text x="56" y="156" text-anchor="middle" class="pf-s-tpurple" style="font-size:9px">r₋ (q₁)</text>
-  <line x1="164" y1="138" x2="164" y2="148" style="stroke:var(--pf-sch-blue-stroke);stroke-width:1.6"/>
-  <text x="164" y="156" text-anchor="middle" class="pf-s-tblue" style="font-size:9px">r₊ (q₉₉)</text>
-  <text x="84" y="156" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">0</text>
-  <text x="148" y="76" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">dashed: N(0,1)</text>
-  <text x="148" y="88" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">(reach = 2.33)</text>
+  <line x1="59" y1="138" x2="59" y2="148" style="stroke:var(--pf-sch-purple-stroke);stroke-width:1.6"/>
+  <text x="59" y="156" text-anchor="middle" class="pf-s-tpurple" style="font-size:9px">r₋ (q₁)</text>
+  <line x1="167" y1="138" x2="167" y2="148" style="stroke:var(--pf-sch-blue-stroke);stroke-width:1.6"/>
+  <text x="167" y="156" text-anchor="middle" class="pf-s-tblue" style="font-size:9px">r₊ (q₉₉)</text>
+  <text x="87" y="156" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">0</text>
+  <text x="151" y="76" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">dashed: N(0,1)</text>
+  <text x="151" y="88" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">(reach = 2.33)</text>
   <!-- Formulas -->
-  <rect x="20" y="170" width="170" height="54" rx="4" class="pf-s-blue"/>
-  <text x="105" y="187" text-anchor="middle" class="pf-s-tblue" style="font-size:10.5px">Symmetry ratio</text>
-  <text x="105" y="203" text-anchor="middle" class="pf-s-label" style="font-size:10px">sym = min(r₊, r₋) / max(r₊, r₋)</text>
-  <text x="105" y="217" text-anchor="middle" class="pf-s-sub" style="font-size:9px">bounded in [0, 1]</text>
-  <rect x="20" y="234" width="170" height="58" rx="4" class="pf-s-card"/>
-  <text x="105" y="251" text-anchor="middle" class="pf-s-label" style="font-size:10.5px">Cell bootstrap (n = 200)</text>
-  <text x="105" y="266" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">95% CI of (r₊ − r₋) vs 0</text>
-  <text x="105" y="281" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">→ orientation ∈ {+1, 0, −1}</text>
+  <rect x="23" y="170" width="170" height="54" rx="4" class="pf-s-blue"/>
+  <text x="108" y="187" text-anchor="middle" class="pf-s-tblue" style="font-size:10.5px">Symmetry ratio</text>
+  <text x="108" y="203" text-anchor="middle" class="pf-s-label" style="font-size:10px">sym = min(r₊, r₋) / max(r₊, r₋)</text>
+  <text x="108" y="217" text-anchor="middle" class="pf-s-sub" style="font-size:9px">bounded in [0, 1]</text>
+  <rect x="23" y="234" width="170" height="58" rx="4" class="pf-s-card"/>
+  <text x="108" y="251" text-anchor="middle" class="pf-s-label" style="font-size:10.5px">Cell bootstrap (n = 200)</text>
+  <text x="108" y="266" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">95% CI of (r₊ − r₋) vs 0</text>
+  <text x="108" y="281" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">→ orientation ∈ {+1, 0, −1}</text>
 </svg>
-<svg viewBox="212 0 218 316" style="flex-grow: 218; --pf-b: 50.70%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<svg viewBox="216 0 216 316" style="flex-grow: 216; --pf-b: 50%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Step 2: Sample recurrence (optional) -->
-  <rect x="224" y="12" width="194" height="292" rx="7" class="pf-s-card"/>
-  <text x="321" y="32" text-anchor="middle" class="pf-s-tred">Step 2 · Sample recurrence</text>
-  <text x="321" y="47" text-anchor="middle" class="pf-s-sub">when sample_key has ≥ 2 donors</text>
+  <rect x="227" y="12" width="194" height="292" rx="7" class="pf-s-card"/>
+  <text x="324" y="32" text-anchor="middle" class="pf-s-tred">Step 2 · Sample recurrence</text>
+  <text x="324" y="47" text-anchor="middle" class="pf-s-sub">when sample_key has ≥ 2 donors</text>
   <!-- Recurrent vs donor-specific illustration -->
-  <rect x="236" y="56" width="170" height="96" rx="4" class="pf-s-card"/>
-  <text x="321" y="72" text-anchor="middle" class="pf-s-label" style="font-size:10px">Tail cells across donors</text>
+  <rect x="239" y="56" width="170" height="96" rx="4" class="pf-s-card"/>
+  <text x="324" y="72" text-anchor="middle" class="pf-s-label" style="font-size:10px">Tail cells across donors</text>
   <!-- Row A: recurrent -->
-  <text x="242" y="96" class="pf-s-tgreen" style="font-size:9px">Recurrent</text>
-  <rect x="294" y="86" width="24" height="14" rx="2" class="pf-s-blue"/>
-  <rect x="321" y="86" width="24" height="14" rx="2" class="pf-s-green"/>
-  <rect x="348" y="86" width="24" height="14" rx="2" class="pf-s-amber"/>
-  <rect x="375" y="86" width="24" height="14" rx="2" class="pf-s-purple"/>
-  <text x="346" y="111" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">low bshare · shared tail</text>
+  <text x="245" y="96" class="pf-s-tgreen" style="font-size:9px">Recurrent</text>
+  <rect x="297" y="86" width="24" height="14" rx="2" class="pf-s-blue"/>
+  <rect x="324" y="86" width="24" height="14" rx="2" class="pf-s-green"/>
+  <rect x="351" y="86" width="24" height="14" rx="2" class="pf-s-amber"/>
+  <rect x="378" y="86" width="24" height="14" rx="2" class="pf-s-purple"/>
+  <text x="349" y="111" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">low bshare · shared tail</text>
   <!-- Row B: donor shift -->
-  <text x="242" y="131" class="pf-s-tred" style="font-size:9px">1-donor</text>
-  <rect x="294" y="121" width="105" height="14" rx="2" class="pf-s-red"/>
-  <text x="346" y="146" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">high bshare (≥ 0.80)</text>
+  <text x="245" y="131" class="pf-s-tred" style="font-size:9px">1-donor</text>
+  <rect x="297" y="121" width="105" height="14" rx="2" class="pf-s-red"/>
+  <text x="349" y="146" text-anchor="middle" class="pf-s-sub" style="font-size:8.5px">high bshare (≥ 0.80)</text>
   <!-- Stored stats -->
-  <rect x="236" y="164" width="170" height="58" rx="4" class="pf-s-red"/>
-  <text x="321" y="181" text-anchor="middle" class="pf-s-tred" style="font-size:10px">between_sample_share (bₖ)</text>
-  <text x="321" y="197" text-anchor="middle" class="pf-s-sub" style="font-size:9px">Var(donor means) / Var(total)</text>
-  <text x="321" y="212" text-anchor="middle" class="pf-s-sub" style="font-size:9px">feeds FWL &amp; donor flag</text>
-  <rect x="236" y="232" width="170" height="60" rx="4" class="pf-s-card"/>
-  <text x="321" y="249" text-anchor="middle" class="pf-s-label" style="font-size:10px">top_sample_tail_share</text>
-  <text x="321" y="264" text-anchor="middle" class="pf-s-sub" style="font-size:9px">top-1 donor share of tail cells</text>
-  <text x="321" y="279" text-anchor="middle" class="pf-s-sub" style="font-size:9px">(o·z &gt; z_thresh, or |z| if o = 0)</text>
+  <rect x="239" y="164" width="170" height="58" rx="4" class="pf-s-red"/>
+  <text x="324" y="181" text-anchor="middle" class="pf-s-tred" style="font-size:10px">between_sample_share (bₖ)</text>
+  <text x="324" y="197" text-anchor="middle" class="pf-s-sub" style="font-size:9px">Var(donor means) / Var(total)</text>
+  <text x="324" y="212" text-anchor="middle" class="pf-s-sub" style="font-size:9px">feeds FWL &amp; donor flag</text>
+  <rect x="239" y="232" width="170" height="60" rx="4" class="pf-s-card"/>
+  <text x="324" y="249" text-anchor="middle" class="pf-s-label" style="font-size:10px">top_sample_tail_share</text>
+  <text x="324" y="264" text-anchor="middle" class="pf-s-sub" style="font-size:9px">top-1 donor share of tail cells</text>
+  <text x="324" y="279" text-anchor="middle" class="pf-s-sub" style="font-size:9px">(o·z &gt; z_thresh, or |z| if o = 0)</text>
   <!-- Link arrow Step 1 -> Step 2 -->
-  <line x1="202" y1="158" x2="221" y2="158" class="pf-s-link pf-s-line" marker-end="url(#arr-pc1)"/>
+  <line x1="205" y1="158" x2="224" y2="158" class="pf-s-link pf-s-line" marker-end="url(#arr-pc1)"/>
 </svg>
-<div class="pf-sch-break" style="--pf-from: 74.6%; --pf-to: 25.4%; --pf-up: 2.8cqw; --pf-down: 3.1cqw"><span class="pf-sch-head"></span></div>
-<svg class="pf-sch-row-start" viewBox="430 0 218 316" style="flex-grow: 218; --pf-b: 50.70%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<div class="pf-sch-break" style="--pf-from: 75%; --pf-to: 25%; --pf-up: 2.78cqw; --pf-down: 2.78cqw"><span class="pf-sch-head"></span></div>
+<svg class="pf-sch-row-start" viewBox="432 0 216 316" style="flex-grow: 216; --pf-b: 50%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Step 3: Per-pole within-sample GLM support -->
-  <rect x="442" y="12" width="194" height="292" rx="7" class="pf-s-card"/>
-  <text x="539" y="32" text-anchor="middle" class="pf-s-tpurple">Step 3 · GLM pole support</text>
-  <text x="539" y="47" text-anchor="middle" class="pf-s-sub">unimodal or pooled RNA + ATAC</text>
+  <rect x="443" y="12" width="194" height="292" rx="7" class="pf-s-card"/>
+  <text x="540" y="32" text-anchor="middle" class="pf-s-tpurple">Step 3 · GLM pole support</text>
+  <text x="540" y="47" text-anchor="middle" class="pf-s-sub">unimodal or pooled RNA + ATAC</text>
   <!-- FWL rescaling box -->
-  <rect x="454" y="56" width="170" height="58" rx="4" class="pf-s-purple"/>
-  <text x="539" y="73" text-anchor="middle" class="pf-s-tpurple" style="font-size:10px">FWL within-sample rescale</text>
-  <text x="539" y="90" text-anchor="middle" class="pf-s-label" style="font-size:10.5px">β_within = β · √(1 − bₖ)</text>
-  <text x="539" y="105" text-anchor="middle" class="pf-s-sub" style="font-size:9px">1 within-sample SD scale</text>
-  <line x1="539" y1="114" x2="539" y2="132" class="pf-s-line" marker-end="url(#arr-pc1)"/>
+  <rect x="455" y="56" width="170" height="58" rx="4" class="pf-s-purple"/>
+  <text x="540" y="73" text-anchor="middle" class="pf-s-tpurple" style="font-size:10px">FWL within-sample rescale</text>
+  <text x="540" y="90" text-anchor="middle" class="pf-s-label" style="font-size:10.5px">β_within = β · √(1 − bₖ)</text>
+  <text x="540" y="105" text-anchor="middle" class="pf-s-sub" style="font-size:9px">1 within-sample SD scale</text>
+  <line x1="540" y1="114" x2="540" y2="132" class="pf-s-line" marker-end="url(#arr-pc1)"/>
   <!-- Split + and - poles -->
-  <rect x="454" y="136" width="81" height="80" rx="4" class="pf-s-green"/>
-  <text x="494" y="153" text-anchor="middle" class="pf-s-tgreen" style="font-size:10px">+ pole</text>
-  <text x="494" y="168" text-anchor="middle" class="pf-s-sub" style="font-size:8.8px">top m = 50</text>
-  <text x="494" y="182" text-anchor="middle" class="pf-s-sub" style="font-size:8.8px">L &gt; 0 genes</text>
-  <text x="494" y="198" text-anchor="middle" class="pf-s-label" style="font-size:8.8px">n_sig, β_w</text>
-  <text x="494" y="210" text-anchor="middle" class="pf-s-label" style="font-size:8.8px">conf_top</text>
-  <rect x="543" y="136" width="81" height="80" rx="4" class="pf-s-amber"/>
-  <text x="583" y="153" text-anchor="middle" class="pf-s-tamber" style="font-size:10px">− pole</text>
-  <text x="583" y="168" text-anchor="middle" class="pf-s-sub" style="font-size:8.8px">top m = 50</text>
-  <text x="583" y="182" text-anchor="middle" class="pf-s-sub" style="font-size:8.8px">L &lt; 0 genes</text>
-  <text x="583" y="198" text-anchor="middle" class="pf-s-label" style="font-size:8.8px">n_sig, β_w</text>
-  <text x="583" y="210" text-anchor="middle" class="pf-s-label" style="font-size:8.8px">conf_top</text>
+  <rect x="455" y="136" width="81" height="80" rx="4" class="pf-s-green"/>
+  <text x="495" y="153" text-anchor="middle" class="pf-s-tgreen" style="font-size:10px">+ pole</text>
+  <text x="495" y="168" text-anchor="middle" class="pf-s-sub" style="font-size:8.8px">top m = 50</text>
+  <text x="495" y="182" text-anchor="middle" class="pf-s-sub" style="font-size:8.8px">L &gt; 0 genes</text>
+  <text x="495" y="198" text-anchor="middle" class="pf-s-label" style="font-size:8.8px">n_sig, β_w</text>
+  <text x="495" y="210" text-anchor="middle" class="pf-s-label" style="font-size:8.8px">conf_top</text>
+  <rect x="544" y="136" width="81" height="80" rx="4" class="pf-s-amber"/>
+  <text x="584" y="153" text-anchor="middle" class="pf-s-tamber" style="font-size:10px">− pole</text>
+  <text x="584" y="168" text-anchor="middle" class="pf-s-sub" style="font-size:8.8px">top m = 50</text>
+  <text x="584" y="182" text-anchor="middle" class="pf-s-sub" style="font-size:8.8px">L &lt; 0 genes</text>
+  <text x="584" y="198" text-anchor="middle" class="pf-s-label" style="font-size:8.8px">n_sig, β_w</text>
+  <text x="584" y="210" text-anchor="middle" class="pf-s-label" style="font-size:8.8px">conf_top</text>
   <!-- Weighting & pooling note -->
-  <rect x="454" y="226" width="170" height="66" rx="4" class="pf-s-card"/>
-  <text x="539" y="243" text-anchor="middle" class="pf-s-label" style="font-size:10px">L²-weighted median β_w</text>
-  <text x="539" y="258" text-anchor="middle" class="pf-s-sub" style="font-size:9px">ignores non-sig outliers &amp;</text>
-  <text x="539" y="271" text-anchor="middle" class="pf-s-sub" style="font-size:9px">SINGULAR (NaN q) fits;</text>
-  <text x="539" y="284" text-anchor="middle" class="pf-s-sub" style="font-size:9px">multimodal: OR across modes</text>
+  <rect x="455" y="226" width="170" height="66" rx="4" class="pf-s-card"/>
+  <text x="540" y="243" text-anchor="middle" class="pf-s-label" style="font-size:10px">L²-weighted median β_w</text>
+  <text x="540" y="258" text-anchor="middle" class="pf-s-sub" style="font-size:9px">ignores non-sig outliers &amp;</text>
+  <text x="540" y="271" text-anchor="middle" class="pf-s-sub" style="font-size:9px">SINGULAR (NaN q) fits;</text>
+  <text x="540" y="284" text-anchor="middle" class="pf-s-sub" style="font-size:9px">multimodal: OR across modes</text>
   <!-- Link arrow Step 2 -> Step 3 -->
-  <line x1="418" y1="158" x2="439" y2="158" class="pf-s-link pf-s-line" marker-end="url(#arr-pc1)"/>
+  <line x1="421" y1="158" x2="440" y2="158" class="pf-s-link pf-s-line" marker-end="url(#arr-pc1)"/>
 </svg>
-<svg viewBox="648 0 212 316" style="flex-grow: 212; --pf-b: 49.30%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<svg viewBox="648 0 216 316" style="flex-grow: 216; --pf-b: 50%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <!-- Step 4: View-time calls & outputs -->
-  <rect x="660" y="12" width="192" height="292" rx="7" class="pf-s-card"/>
+  <rect x="659" y="12" width="194" height="292" rx="7" class="pf-s-card"/>
   <text x="756" y="32" text-anchor="middle" class="pf-s-tgreen">Step 4 · View-time calls</text>
   <text x="756" y="47" text-anchor="middle" class="pf-s-sub">tunable without refitting</text>
-  <rect x="672" y="56" width="168" height="72" rx="4" class="pf-s-green"/>
+  <rect x="671" y="56" width="170" height="72" rx="4" class="pf-s-green"/>
   <text x="756" y="73" text-anchor="middle" class="pf-s-tgreen" style="font-size:10.5px">get.pole_table</text>
   <text x="756" y="89" text-anchor="middle" class="pf-s-sub" style="font-size:9.2px">architecture &amp; primary_pole</text>
   <text x="756" y="103" text-anchor="middle" class="pf-s-sub" style="font-size:9.2px">tail reach, symmetry, bshare</text>
   <text x="756" y="117" text-anchor="middle" class="pf-s-sub" style="font-size:9.2px">per-pole n_sig, β_w, conf_top</text>
-  <rect x="672" y="138" width="168" height="72" rx="4" class="pf-s-blue"/>
+  <rect x="671" y="138" width="170" height="72" rx="4" class="pf-s-blue"/>
   <text x="756" y="155" text-anchor="middle" class="pf-s-tblue" style="font-size:10.5px">get.program_features</text>
   <text x="756" y="171" text-anchor="middle" class="pf-s-sub" style="font-size:9.2px">oriented primary / repressed</text>
   <text x="756" y="185" text-anchor="middle" class="pf-s-sub" style="font-size:9.2px">signed_beta_within targets</text>
   <text x="756" y="199" text-anchor="middle" class="pf-s-sub" style="font-size:9.2px">X_pf_gica never mutated</text>
-  <rect x="672" y="220" width="168" height="72" rx="4" class="pf-s-amber"/>
+  <rect x="671" y="220" width="170" height="72" rx="4" class="pf-s-amber"/>
   <text x="756" y="237" text-anchor="middle" class="pf-s-tamber" style="font-size:10.5px">Diagnostic plots</text>
   <text x="756" y="253" text-anchor="middle" class="pf-s-sub" style="font-size:9.2px">pl.pole_summary (2-panel)</text>
   <text x="756" y="267" text-anchor="middle" class="pf-s-sub" style="font-size:9.2px">pl.pole_diagnostics (per IC)</text>
   <text x="756" y="281" text-anchor="middle" class="pf-s-sub" style="font-size:9.2px">cell density + loading vs β_w</text>
   <!-- Link arrow Step 3 -> Step 4 -->
-  <line x1="636" y1="158" x2="657" y2="158" class="pf-s-link pf-s-line" marker-end="url(#arr-pc1)"/>
+  <line x1="637" y1="158" x2="656" y2="158" class="pf-s-link pf-s-line" marker-end="url(#arr-pc1)"/>
 </svg>
 </div>
 <figcaption><strong>End-to-end pole classification pipeline (<code>tl.classify_poles</code>).</strong> Continuous cell-space reach, sample recurrence, and per-pole FWL-rescaled GLM support are computed once on CPU and stored under <code>adata.uns[gica_key]["poles"]</code>; view-time thresholds in <code>get.pole_table</code>, <code>get.program_features</code>, and <code>pl.pole_*</code> can be adjusted without refitting.</figcaption>
