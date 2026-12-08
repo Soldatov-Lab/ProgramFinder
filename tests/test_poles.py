@@ -239,8 +239,8 @@ def test_classify_poles_unimodal_and_program_features():
     assert tbl.loc["c4", "between_sample_share"] > 0.80
     # Outlier-robust median beta_within keeps c2- flat despite 3 non-sig -0.45 outliers
     assert tbl.loc["c2", "beta_within_neg"] < 0.05
-    # FWL rescaling collapsed c4+ below 0.06
-    assert tbl.loc["c4", "beta_within_pos"] < 0.06
+    # FWL rescaling collapsed c4+ below 0.055
+    assert tbl.loc["c4", "beta_within_pos"] < 0.055
 
     # View-time threshold override without re-running tl.classify_poles
     strict = pf.get.pole_table(adata, min_tail_symmetry=0.999)

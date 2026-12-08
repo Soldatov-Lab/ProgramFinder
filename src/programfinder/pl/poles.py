@@ -142,9 +142,9 @@ def pole_summary(
     key: str = "pf_gica",
     poles_key: str = "poles",
     modality: str | None = None,
-    min_tail_symmetry: float = 0.60,
+    min_tail_symmetry: float = 0.70,
     min_tail_reach: float | None = None,
-    min_beta_within: float = 0.06,
+    min_beta_within: float = 0.055,
     min_conf: float = 0.40,
     min_n_sig: int = 10,
     sample_level_share: float = 0.75,
@@ -224,13 +224,18 @@ def pole_summary(
     y_lo = max(0.8, min(1.4, float(np.min(t_opp)) * 0.85))
     x_lo = max(1.5, min(2.0, float(np.min(t_prim)) * 0.90))
 
-    # Gaussian crosshair + two-tail symmetry wedge
+    # Gaussian crosshair + two-tail symmetry boundary
     ax1.axvline(z_gauss, color=MUTED, ls=":", lw=0.9, alpha=0.8, zorder=1)
     ax1.axhline(z_gauss, color=MUTED, ls=":", lw=0.9, alpha=0.8, zorder=1)
-    xs_cone = np.geomspace(reach_cut, x_hi, 80)
-    ys_cone = np.maximum(reach_cut, float(min_tail_symmetry) * xs_cone)
+    use_reach_floor = (not has_glm) or (min_tail_reach is not None)
+    if use_reach_floor:
+        xs_cone = np.geomspace(reach_cut, x_hi, 80)
+        ys_cone = np.maximum(reach_cut, float(min_tail_symmetry) * xs_cone)
+        ax1.plot([reach_cut, reach_cut], [reach_cut, y_hi], color=MUTED, ls="--", lw=1.0, zorder=1)
+    else:
+        xs_cone = np.geomspace(x_lo, x_hi, 80)
+        ys_cone = float(min_tail_symmetry) * xs_cone
     ax1.plot(xs_cone, ys_cone, color=MUTED, ls="--", lw=1.0, zorder=1)
-    ax1.plot([reach_cut, reach_cut], [reach_cut, y_hi], color=MUTED, ls="--", lw=1.0, zorder=1)
     ax1.fill_between(
         xs_cone,
         np.minimum(ys_cone, y_hi),
@@ -345,9 +350,9 @@ def pole_diagnostics(
     labels: dict | None = None,
     n_top_features: int = 60,
     n_bg_features: int = 25,
-    min_tail_symmetry: float = 0.60,
+    min_tail_symmetry: float = 0.70,
     min_tail_reach: float | None = None,
-    min_beta_within: float = 0.06,
+    min_beta_within: float = 0.055,
     min_conf: float = 0.40,
     min_n_sig: int = 10,
     sample_level_share: float = 0.75,

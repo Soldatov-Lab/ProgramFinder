@@ -109,7 +109,7 @@ def bootstrap_activity_tails(
     if n_b <= 0:
         diff = tail_pos - tail_neg
         orient = np.where(
-            tail_symmetry >= 0.60, 0, np.where(diff > 0.0, 1, np.where(diff < 0.0, -1, 0))
+            tail_symmetry >= 0.70, 0, np.where(diff > 0.0, 1, np.where(diff < 0.0, -1, 0))
         ).astype(np.int8)
         return {
             "tail_pos": tail_pos,
@@ -313,9 +313,9 @@ def classify_architecture(
     modality_support: dict[str, dict[str, np.ndarray]],
     *,
     tail_q: float = 0.01,
-    min_tail_symmetry: float = 0.60,
+    min_tail_symmetry: float = 0.70,
     min_tail_reach: float | None = None,
-    min_beta_within: float = 0.06,
+    min_beta_within: float = 0.055,
     min_conf: float = 0.40,
     min_n_sig: int = 10,
     sample_level_share: float = 0.75,
@@ -324,17 +324,17 @@ def classify_architecture(
     K = len(tail_pos)
     arch = np.empty(K, dtype=object)
     primary = np.empty(K, dtype=object)
-    reach_cut = (
-        float(norm.ppf(1.0 - float(tail_q))) + 0.174
-        if min_tail_reach is None
-        else float(min_tail_reach)
-    )
     tp = np.asarray(tail_pos, dtype=np.float64)
     tn = np.asarray(tail_neg, dtype=np.float64)
     tsym = np.asarray(tail_symmetry, dtype=np.float64)
-    two_cell_tails = (tsym >= float(min_tail_symmetry)) & (np.minimum(tp, tn) >= reach_cut)
 
     if not modality_support:
+        reach_cut = (
+            float(norm.ppf(1.0 - float(tail_q))) + 0.174
+            if min_tail_reach is None
+            else float(min_tail_reach)
+        )
+        two_cell_tails = (tsym >= float(min_tail_symmetry)) & (np.minimum(tp, tn) >= reach_cut)
         pos_sup = tp >= reach_cut
         neg_sup = tn >= reach_cut
         for k in range(K):
@@ -356,6 +356,13 @@ def classify_architecture(
             "pos_supported": pos_sup,
             "neg_supported": neg_sup,
         }
+
+    # With GLM support already filtering out Gaussian noise, symmetric continuous
+    # gradients (e.g. Mitochondrial / Ribosomal) qualify as two_tail_axis by
+    # tail_symmetry alone unless an explicit min_tail_reach is requested.
+    two_cell_tails = tsym >= float(min_tail_symmetry)
+    if min_tail_reach is not None:
+        two_cell_tails = two_cell_tails & (np.minimum(tp, tn) >= float(min_tail_reach))
 
     pos_sup = np.zeros(K, dtype=bool)
     neg_sup = np.zeros(K, dtype=bool)
