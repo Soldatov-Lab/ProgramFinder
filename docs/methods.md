@@ -13,6 +13,7 @@ Unimodal workflow (RNA or ATAC)
     -> tl.pca                explicitly centred Block Krylov PCA + Ritz checks
     -> tl.gica               feature-whitened ICA (JADE or Picard)
     -> tl.feature_split_glm  held-out CV feature-split joint GLM & target discovery
+    -> tl.classify_poles     tail geometry, orientation & per-pole within-sample support
     -> tl.gica_dependence    residual 4th-order dependence & candidate subspaces
     -> tl.gica_stability     schedules / restarts, bootstraps, split halves, group spans
     -> tl.genomic_*          chromosome-scale dosage read-outs (ATAC / multiome)

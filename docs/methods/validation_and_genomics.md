@@ -254,3 +254,39 @@ summaries, not formal statistical tests of DNA copy number):
   piecewise-constant segmentation in the whitened activity metric, with
   regularisation selected by held-out block split and a one-SE rule
   ({func}`~programfinder.pl.genome_profiles`).
+
+## Pole classification & orientation (`tl.classify_poles`)
+
+ICA components are defined only up to sign, and their biological geometry falls
+into distinct regimes: two opposing cell states (`two_tail_axis`), one active
+cell state that also represses an opposing gene/peak set (`one_tail_repressed`),
+a single active state with no coherent opposite pole (`one_tail`), or
+sample-confounded / unconfirmed axes.
+
+{func}`~programfinder.tl.classify_poles` runs strictly on CPU after
+{func}`~programfinder.tl.gica` (and optionally
+{func}`~programfinder.tl.feature_split_glm`, auto-discovering unimodal or
+multimodal GLM keys) without mutating `X_pf_gica`:
+
+1. **Cell-space tail geometry & orientation:** standardises each IC by its
+   median and MAD ($z = (a - \operatorname{med}) / (1.4826\,\operatorname{MAD})$),
+   computes one-sided quantile reaches $r_+ = Q_{1-q}(z)$ and $r_- = -Q_q(z)$
+   (default $q = 0.01$, where $\mathcal{N}(0, 1)$ reaches $2.33$ on both sides),
+   their bounded symmetry ratio $\text{tail\_symmetry} = \min(r_+, r_-) / \max(r_+, r_-)$,
+   and a cell-level bootstrap orientation $\in \{+1, 0, -1\}$. When
+   `sample_key` is present, it also records `between_sample_share` and the
+   top-1 sample's share of tail cells (`top_sample_tail_share`).
+2. **Per-pole within-sample feature support:** rescales sample-fixed-effect
+   GLM coefficients back to 1 within-sample SD via Frisch–Waugh–Lovell
+   ($\hat{\beta}_{\text{within}} = \hat{\beta}\sqrt{1 - b_k}$), then summarises
+   each pole by its significant feature count `n_sig`, squared-loading-weighted
+   median `beta_within`, and weighted confirmation fraction `conf_top` over the
+   top `m_top` loaded fitted features.
+3. **View-time architecture & oriented features:**
+   {func}`~programfinder.get.pole_table` turns the stored continuous statistics
+   into transparent, threshold-overridable architecture labels,
+   {func}`~programfinder.get.program_features` extracts oriented primary or
+   repressed feature lists, and {func}`~programfinder.pl.pole_summary` /
+   {func}`~programfinder.pl.pole_diagnostics` render cohort-wide and
+   per-component cell-density + loading-vs-$\hat{\beta}_{\text{within}}$
+   diagnostics.

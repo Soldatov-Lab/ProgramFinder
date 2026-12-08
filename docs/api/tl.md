@@ -33,7 +33,7 @@ chromosome-scale dosage read-outs on `AnnData`.
    joint_rank_screen
 ```
 
-## Rank screening
+## Rank screening & pole classification
 
 ```{eval-rst}
 .. currentmodule:: programfinder.tl
@@ -45,6 +45,7 @@ chromosome-scale dosage read-outs on `AnnData`.
    rank_scan
    rank_screen
    feature_split_glm
+   classify_poles
 ```
 
 ## Genomic read-outs
