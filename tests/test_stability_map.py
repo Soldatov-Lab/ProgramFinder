@@ -185,7 +185,16 @@ def test_unimodal_feature_and_cell_bootstrap_end_to_end():
     plt.close(fig1)
     plt.close(fig2)
 
-    # Cell bootstrap + built-in IC map
+    # Cell bootstrap + built-in IC map (including an ultra-rare gene that goes all-zero in some draws)
+    X_lil = adata.X.tolil()
+    X_lil[:, -1] = 0.0
+    X_lil[0, -1] = 1.0
+    X_lil[1, -1] = 1.0
+    adata.X = X_lil.tocsr()
+    pf.pp.residual_null(adata, model="nb", depth_bins=8, device="cpu")
+    pf.tl.pca(adata, n_comps=4, device="cpu", probe_blocks=0, n_power=6)
+    pf.tl.gica(adata, n_comps=4, contrast="jade", device="cpu")
+
     pf.tl.gica_stability(
         adata,
         schedules=(),

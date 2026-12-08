@@ -522,7 +522,7 @@ def build_ic_map(
     refit_activities: np.ndarray,
     reference: np.ndarray,
     effective_support: np.ndarray,
-    bootstrap_worst: np.ndarray,
+    bootstrap_matched_r: np.ndarray,
     *,
     n_neighbors: int = 15,
     leiden_resolution: float = 1.0,
@@ -531,6 +531,7 @@ def build_ic_map(
     fa2_backend: str = "auto",
     min_support: int = 100,
     group_gate: float = 0.9,
+    max_below_fraction: float = 0.10,
     seed: int = 0,
     use_gpu: bool = True,
 ) -> tuple[dict, dict]:
@@ -543,11 +544,14 @@ def build_ic_map(
     B, _, r = refits.shape
     n_nodes = B * r
     min_b = (
-        max(2, int(round(0.10 * B))) if bridge_min_edges is None else max(1, int(bridge_min_edges))
+        max(2, int(round(0.25 * B)))
+        if bridge_min_edges is None
+        else max(1, int(bridge_min_edges))
     )
+    k_eff = min(int(n_neighbors), max(1, B - 1)) if B > 1 else 1
 
     R, run_idx, slot_idx = abs_corr_matrix(refits, use_gpu=use_gpu)
-    edges, weights = knn_union_graph(R, n_neighbors=n_neighbors)
+    edges, weights = knn_union_graph(R, n_neighbors=k_eff)
     membership, modularity, cluster_method = cluster_ic_graph(
         n_nodes, edges, weights, resolution=leiden_resolution, seed=seed
     )
@@ -646,14 +650,20 @@ def build_ic_map(
                 if chosen[m] is None or merged["worst"] > chosen[m]["worst"]:
                     chosen[m] = merged
 
-    axis_worst = np.asarray(bootstrap_worst, dtype=np.float64)
+    max_below = float(max_below_fraction) * B + 1e-12
+    matched_r = np.asarray(bootstrap_matched_r, dtype=np.float64)
+    if matched_r.ndim == 2:
+        axis_below = (matched_r < group_gate).sum(axis=0)
+    else:
+        axis_below = np.where(matched_r < group_gate, B, 0)
+
     verdict = []
     for k in range(r):
         if not supported[k]:
             verdict.append("low support")
-        elif axis_worst[k] >= group_gate:
+        elif axis_below[k] <= max_below:
             verdict.append("axis")
-        elif chosen[k] is not None and chosen[k]["worst"] >= group_gate:
+        elif chosen[k] is not None and chosen[k]["below_gate"] <= max_below:
             verdict.append("group")
         else:
             verdict.append("unresolved")
@@ -680,7 +690,7 @@ def build_ic_map(
         "cluster_method": cluster_method,
         "layout_backend": layout_backend,
         "params": {
-            "n_neighbors": int(n_neighbors),
+            "n_neighbors": int(k_eff),
             "leiden_resolution": float(leiden_resolution),
             "bridge_min_edges": int(min_b),
             "fa2_max_iter": int(fa2_max_iter),
@@ -690,6 +700,8 @@ def build_ic_map(
     groups_res = {
         "mode": "ic_map",
         "gate": float(group_gate),
+        "max_below_fraction": float(max_below_fraction),
+        "n_runs": int(B),
         "bridge_min_edges": int(min_b),
         "records": records,
         "group_of": [None if g is None else list(g["members"]) for g in chosen],

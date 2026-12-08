@@ -56,9 +56,10 @@ scATAC-seq) and **paired multi-modal** (RNA + ATAC Multiome) count matrices:
 
   <rect x="586" y="24" width="260" height="94" rx="7" class="pf-s-blue"/>
   <text x="598" y="44" class="pf-s-tblue">3. Leak-free rank selection</text>
-  <text x="598" y="62" class="pf-s-fn">tl.rank_scan → r*</text>
-  <text x="598" y="79" class="pf-s-sub">Fast 2-fold CV feature-half prefix-CCA</text>
-  <text x="598" y="96" class="pf-s-note">+ tl.rank_screen (GLM / cross_split) → plateau</text>
+  <text x="598" y="61" class="pf-s-fn">tl.rank_scan → r*</text>
+  <text x="598" y="75" class="pf-s-sub">Fast 2-fold CV feature-half prefix-CCA</text>
+  <text x="598" y="92" class="pf-s-fn">tl.rank_screen(method="glm") → plateau</text>
+  <text x="598" y="106" class="pf-s-sub">IC-space held-out CV GLM (or cross_split)</text>
 
   <path d="M 716 118 L 716 138 L 111 138 L 111 196" class="pf-s-line" marker-end="url(#pf-ov-arr1)"/>
 

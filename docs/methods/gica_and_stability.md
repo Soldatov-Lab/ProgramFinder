@@ -99,13 +99,28 @@ bootstrap resampling, and **IC-graph connected-component** checks (tabulated via
      when RAPIDS is installed, or ProgramFinder's vectorized NumPy / CuPy
      ForceAtlas2 solver).
   4. Count inter-cluster kNN *bridge* edges; clusters joined by at least
-     `bridge_min_edges` bridges—as well as multi-program merged or ring Leiden
-     clusters—form connected-component groups whose joint subspace recovery is
-     scored by worst smallest canonical correlation against `group_gate`
-     (default `0.9`), assigning every component a clear `verdict`:
-     - `axis`: the individual axis is reproducible (`worst >= group_gate`);
+     `bridge_min_edges` bridges (default `max(2, round(0.25 * B))`)—as well as
+     multi-program merged or ring Leiden clusters—form connected-component
+     groups whose joint subspace recovery is scored against `group_gate`
+     (default `0.9`, allowing up to `max_below_fraction=0.10` outlier draws),
+     assigning every component a clear `verdict`:
+     - `axis`: the individual axis clears `group_gate` in at least
+       `1 - max_below_fraction` of refits;
      - `group`: the axis rotates inside a reproducible multi-component
        connected-component subspace;
-     - `unresolved`: neither the axis nor its connected-component group reached
-       `group_gate`;
+     - `unresolved`: neither the axis nor its connected-component group cleared
+       the gate;
      - `low support`: below `min_support` cells.
+
+:::{note} Choosing between `bootstrap_axis="features"` and `bootstrap_axis="cells"`
+Because gICA runs ICA in feature space, **`bootstrap_axis="features"`** is the
+fast default for testing **rotation identifiability** on the fixed rank-$r$ PCA
+span (proving an axis is uniquely oriented, not that the PCA span itself is
+real; pair with `split_mask=alternating_blocks(...)` on ATAC to guard against
+local co-accessibility). Use **`bootstrap_axis="cells"`** as a confirmatory
+full-pipeline check (when testing edge-of-rank or low-support components, when
+rank was not checked with `cross_split`, or whenever `contrast="picard"`). Note
+that cell-bootstrap `|r|` sits on a slightly lower scale than feature-bootstrap
+`|r|`, and i.i.d. cell resampling does not replace donor-level generalization
+checks.
+:::

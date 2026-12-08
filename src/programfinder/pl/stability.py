@@ -33,8 +33,8 @@ def stability_map(
     labels: dict[int, str] | None = None,
     show_bridges: bool = True,
     show_labels: bool = True,
-    point_size: float = 16.0,
-    figsize: tuple[float, float] = (8.0, 6.2),
+    point_size: float = 24.0,
+    figsize: tuple[float, float] = (8.8, 6.6),
     ax=None,
 ):
     """Plot the ForceAtlas2 IC stability map with Leiden clusters and bridge edges.
@@ -145,8 +145,9 @@ def stability_map(
                 coords[mask, 1],
                 s=point_size,
                 color=_VERDICT_COLORS[label],
-                alpha=0.78,
-                edgecolors="none",
+                alpha=0.82,
+                edgecolors="white",
+                linewidths=0.3,
                 label=f"{label} ({n_comp_in_class})",
                 zorder=3,
             )
@@ -178,7 +179,7 @@ def stability_map(
             zorder=3,
         )
 
-    # 3. Annotate cluster centroids with home reference component(s)
+    # 3. Annotate cluster centroids (offset slightly above so point clouds stay visible)
     if show_labels:
         cluster_members: dict[int, list[int]] = {c: [] for c in range(n_clusters)}
         for k, c in enumerate(home_cluster):
@@ -188,18 +189,21 @@ def stability_map(
                 continue
             if labels is not None and len(members) == 1 and members[0] in labels:
                 txt = f"c{members[0]}: {labels[members[0]]}"
-            else:
+            elif len(members) <= 3:
                 txt = "+".join(f"c{m}" for m in members)
-            ax.text(
-                centroids[c, 0],
-                centroids[c, 1],
+            else:
+                txt = "+".join(f"c{m}" for m in members[:3]) + f"+({len(members) - 3})"
+            ax.annotate(
                 txt,
-                fontsize=8.0,
+                xy=(centroids[c, 0], centroids[c, 1]),
+                xytext=(0, 7),
+                textcoords="offset points",
+                fontsize=7.6,
                 fontweight="semibold",
                 color="#0f172a",
                 ha="center",
-                va="center",
-                bbox=dict(boxstyle="round,pad=0.18", fc="white", ec="#cbd5e1", lw=0.6, alpha=0.85),
+                va="bottom",
+                bbox=dict(boxstyle="round,pad=0.16", fc="white", ec="#cbd5e1", lw=0.6, alpha=0.82),
                 zorder=4,
             )
 

@@ -95,10 +95,18 @@ def stability_groups(adata, key="pf_gica"):
         )
     grp = spec["stability"]["groups"]
     gate = float(grp.get("gate", 0.9))
+    max_frac = float(grp.get("max_below_fraction", 0.0))
+    n_runs = int(grp.get("n_runs", 0))
+    max_below = max_frac * n_runs + 1e-12
     rows = []
     for idx, rec in enumerate(grp.get("records", [])):
         members = [int(m) for m in rec["members"]]
         clusters = rec.get("clusters", [])
+        passes = (
+            bool(int(rec["below_gate"]) <= max_below)
+            if n_runs > 0
+            else bool(float(rec["worst"]) >= gate)
+        )
         rows.append(
             {
                 "group": "+".join(f"c{m}" for m in members),
@@ -108,7 +116,7 @@ def stability_groups(adata, key="pf_gica"):
                 "worst_min_cancorr": float(rec["worst"]),
                 "median_min_cancorr": float(rec["median"]),
                 "refits_below_gate": int(rec["below_gate"]),
-                "passes_gate": bool(float(rec["worst"]) >= gate),
+                "passes_gate": passes,
             }
         )
     cols = [

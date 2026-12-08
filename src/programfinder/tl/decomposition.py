@@ -396,6 +396,7 @@ def gica_stability(
     fa2_backend="auto",
     groups=None,
     group_gate=0.9,
+    max_below_fraction=0.10,
     keep_refits=None,
     copy=False,
 ):
@@ -547,7 +548,7 @@ def gica_stability(
                 refits,
                 activities,
                 out["effective_support"],
-                boot["worst_abs_r"],
+                boot["matched_abs_r"],
                 n_neighbors=n_neighbors,
                 leiden_resolution=leiden_resolution,
                 bridge_min_edges=bridge_min_edges,
@@ -555,6 +556,7 @@ def gica_stability(
                 fa2_backend=fa2_backend,
                 min_support=min_support,
                 group_gate=group_gate,
+                max_below_fraction=max_below_fraction,
                 seed=seed,
                 use_gpu=use_gpu,
             )
@@ -566,10 +568,11 @@ def gica_stability(
             out["groups"] = _score_custom_groups(
                 activities,
                 refits,
-                boot["worst_abs_r"],
+                boot["matched_abs_r"],
                 out["effective_support"] >= min_support,
                 groups,
                 group_gate,
+                max_below_fraction,
                 use_gpu,
             )
 
@@ -585,8 +588,13 @@ def gica_stability(
     return adata if copy else None
 
 
-def _score_custom_groups(activities, refits, axis_worst, supported, groups, gate, use_gpu):
+def _score_custom_groups(
+    activities, refits, matched_abs_r, supported, groups, gate, max_below_fraction, use_gpu
+):
     r = activities.shape[1]
+    B = int(refits.shape[0])
+    max_below = float(max_below_fraction) * B + 1e-12
+    axis_below = (np.asarray(matched_abs_r, dtype=np.float64) < gate).sum(axis=0)
     gs = [list(map(int, g)) for g in groups]
     chosen = [None] * r
     records = []
@@ -599,15 +607,17 @@ def _score_custom_groups(activities, refits, axis_worst, supported, groups, gate
     for c in range(r):
         if not supported[c]:
             verdict.append("low support")
-        elif axis_worst[c] >= gate:
+        elif axis_below[c] <= max_below:
             verdict.append("axis")
-        elif chosen[c] is not None and chosen[c]["worst"] >= gate:
+        elif chosen[c] is not None and chosen[c]["below_gate"] <= max_below:
             verdict.append("group")
         else:
             verdict.append("unresolved")
     return {
         "mode": "given",
         "gate": float(gate),
+        "max_below_fraction": float(max_below_fraction),
+        "n_runs": B,
         "records": records,
         "group_of": [None if g is None else list(g["members"]) for g in chosen],
         "group_worst": np.array([np.nan if g is None else g["worst"] for g in chosen]),
