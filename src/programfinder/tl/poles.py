@@ -13,58 +13,43 @@ def _is_glm_result(obj) -> bool:
     return isinstance(obj, dict) and "coef" in obj and "features" in obj and "qvalue" in obj
 
 
+def _glm_label(sk: str, res: dict) -> str:
+    mod = res.get("params", {}).get("modality")
+    if mod is not None:
+        return str(mod)
+    return "features" if sk == "feature_split_glm" else sk.removeprefix("feature_split_glm_")
+
+
 def _discover_glm_keys(gica_spec: dict, glm_keys) -> dict[str, str]:
     """Resolve modality-label -> subkey mapping inside ``adata.uns[gica_key]``."""
-    if glm_keys is None:
-        found: dict[str, str] = {}
-        if "feature_split_glm" in gica_spec and _is_glm_result(gica_spec["feature_split_glm"]):
-            mod = gica_spec["feature_split_glm"].get("params", {}).get("modality")
-            found[str(mod) if mod is not None else "features"] = "feature_split_glm"
-        for sk in sorted(gica_spec):
-            if sk.startswith("feature_split_glm_") and _is_glm_result(gica_spec[sk]):
-                mod = gica_spec[sk].get("params", {}).get("modality")
-                label = str(mod) if mod is not None else sk.removeprefix("feature_split_glm_")
-                found[label] = sk
-        return found
-
-    if isinstance(glm_keys, str):
-        if glm_keys not in gica_spec or not _is_glm_result(gica_spec[glm_keys]):
-            raise KeyError(f"no feature_split_glm result at adata.uns[gica_key][{glm_keys!r}]")
-        mod = gica_spec[glm_keys].get("params", {}).get("modality")
-        return {str(mod) if mod is not None else "features": glm_keys}
-
     if isinstance(glm_keys, dict):
-        out = {}
-        for label, sk in glm_keys.items():
-            if sk not in gica_spec or not _is_glm_result(gica_spec[sk]):
-                raise KeyError(f"no feature_split_glm result at adata.uns[gica_key][{sk!r}]")
-            out[str(label)] = str(sk)
-        return out
+        items = [(str(lbl), str(sk)) for lbl, sk in glm_keys.items()]
+    else:
+        if glm_keys is None:
+            keys = [
+                sk
+                for sk in (
+                    "feature_split_glm",
+                    *(k for k in sorted(gica_spec) if k.startswith("feature_split_glm_")),
+                )
+                if sk in gica_spec and _is_glm_result(gica_spec[sk])
+            ]
+        else:
+            keys = [glm_keys] if isinstance(glm_keys, str) else [str(sk) for sk in glm_keys]
+        items = [(None, sk) for sk in keys]
 
-    out = {}
-    for sk in glm_keys:
+    out: dict[str, str] = {}
+    for raw_label, sk in items:
         if sk not in gica_spec or not _is_glm_result(gica_spec[sk]):
             raise KeyError(f"no feature_split_glm result at adata.uns[gica_key][{sk!r}]")
-        mod = gica_spec[sk].get("params", {}).get("modality")
-        label = str(mod) if mod is not None else sk.removeprefix("feature_split_glm_")
-        out[label] = str(sk)
+        label = _glm_label(sk, gica_spec[sk]) if raw_label is None else raw_label
+        if label in out:
+            raise ValueError(
+                f"duplicate GLM modality label {label!r} from {out[label]!r} and {sk!r}; "
+                "pass explicit glm_keys={label: subkey}"
+            )
+        out[label] = sk
     return out
-
-
-def _loadings_for_glm(adata, gica_key: str, glm_res: dict) -> np.ndarray:
-    loadings_all = np.asarray(adata.varm[f"{gica_key}_loadings"], dtype=np.float64)
-    mod = glm_res.get("params", {}).get("modality")
-    if mod is None:
-        return loadings_all
-    pca_key = adata.uns[gica_key]["params"]["use_key"]
-    jp = adata.uns.get(pca_key, {})
-    offsets = jp.get("feature_offsets", {})
-    if mod not in offsets:
-        raise KeyError(
-            f"modality {mod!r} not found in adata.uns[{pca_key!r}]['feature_offsets']"
-        )
-    lo, hi = offsets[mod]
-    return loadings_all[int(lo) : int(hi)]
 
 
 def classify_poles(
@@ -88,7 +73,8 @@ def classify_poles(
     ``adata.varm[f"{gica_key}_loadings"]``. Continuous statistics are stored under
     ``adata.uns[gica_key][key_added]`` and converted to view-time architecture
     calls (``two_tail_axis``, ``one_tail_repressed``, ``one_tail``,
-    ``unassessable_sample``, ``unconfirmed``) by :func:`programfinder.get.pole_table`.
+    ``unassessable_sample``, ``unconfirmed``, or ``symmetric`` in cell-only mode)
+    by :func:`programfinder.get.pole_table`.
 
     Works both right after :func:`programfinder.tl.gica` (cell-space tails and
     orientation only) and after :func:`programfinder.tl.feature_split_glm`
@@ -139,12 +125,10 @@ def classify_poles(
 
     gica_spec = adata.uns[gica_key]
     A = np.asarray(adata.obsm[act_key], dtype=np.float64)
-    _, _, _, z_mad = _poles.mad_tail_reach(A, tail_q=float(tail_q))
     boot = _poles.bootstrap_activity_tails(
         A, tail_q=float(tail_q), n_boot=int(n_boot), seed=int(seed)
     )
     eff_supp = _stability.effective_support(A)
-
     glm_map = _discover_glm_keys(gica_spec, glm_keys)
 
     resolved_sample_key = sample_key
@@ -162,29 +146,21 @@ def classify_poles(
         samples = adata.obs[resolved_sample_key].astype(str).to_numpy()
 
     dom = _poles.sample_tail_dominance(
-        A, z_mad, samples, boot["orientation"], z_thresh=float(z_thresh)
+        A, boot["z_mad"], samples, boot["orientation"], z_thresh=float(z_thresh)
     )
 
     modality_support: dict[str, dict[str, np.ndarray]] = {}
     for label, sk in glm_map.items():
         glm_res = gica_spec[sk]
-        L_mod = _loadings_for_glm(adata, gica_key, glm_res)
+        L_mod, var_names_mod = _poles.loadings_for_glm(adata, gica_key, glm_res)
         modality_support[label] = _poles.pole_feature_support(
-            L_mod, glm_res, m_top=int(m_top), alpha=float(alpha)
+            L_mod, glm_res, m_top=int(m_top), alpha=float(alpha), var_names=var_names_mod
         )
-
-    is_joint = any(
-        gica_spec[sk].get("params", {}).get("modality") is not None for sk in glm_map.values()
-    )
 
     gica_spec[key_added] = {
         "tail_pos": boot["tail_pos"],
         "tail_neg": boot["tail_neg"],
         "tail_symmetry": boot["tail_symmetry"],
-        "tail_pos_lo": boot["tail_pos_lo"],
-        "tail_neg_lo": boot["tail_neg_lo"],
-        "diff_lo": boot["diff_lo"],
-        "diff_hi": boot["diff_hi"],
         "orientation": boot["orientation"],
         "effective_support": eff_supp,
         "between_sample_share": dom["between_sample_share"],
@@ -192,7 +168,6 @@ def classify_poles(
         "top_sample_tail_share": dom["top_sample_tail_share"],
         "modality_support": modality_support,
         "glm_keys": glm_map,
-        "is_joint": bool(is_joint),
         "params": {
             "gica_key": gica_key,
             "sample_key": resolved_sample_key,

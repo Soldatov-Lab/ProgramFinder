@@ -2046,7 +2046,6 @@ def _run_feature_split_glm_cv(
     tested_union = np.zeros(Y_csc.shape[1], dtype=bool)
     fold_glms, fold_null_glms = [], []
     fold_r_ab, fold_r_ab_mod, fold_train_r = [], [], []
-    fold_r_ab_within = []
     fold_n_sig, fold_glm_frac = [], []
     null_seeds = np.random.SeedSequence([int(seed), 1]).spawn(cv_folds)
     rng_null_cap = np.random.default_rng(np.random.SeedSequence([int(seed), 2]))
@@ -2090,10 +2089,6 @@ def _run_feature_split_glm_cv(
         fold_glms.append(fg)
         fold_r_ab.append(np.asarray(split_te["r_ab"], dtype=np.float64))
         fold_r_ab_mod.append(np.asarray(split_te["r_ab_modality"], dtype=np.float64))
-        if samp_te is not None:
-            fold_r_ab_within.append(
-                _feature_split.within_sample_col_corr(split_te["A"], split_te["B"], samp_te)
-            )
         fold_train_r.append(tr_r)
         ns_f, _, _ = _summarize_glm(fg, alpha=alpha, min_abs_coef=min_abs_coef)
         fold_n_sig.append(ns_f.astype(np.float64))
@@ -2148,9 +2143,6 @@ def _run_feature_split_glm_cv(
             "train_r": np.vstack(fold_train_r),
         },
     }
-    if fold_r_ab_within:
-        out["r_ab_within"] = np.nanmean(np.vstack(fold_r_ab_within), axis=0)
-        out["cv_folds_summary"]["r_ab_within"] = np.vstack(fold_r_ab_within)
     if null:
         meta_null = _meta_combine_fold_glms(
             fold_null_glms, K=K, scope=scope, n_genome=n_genome_union, mask_a=mask_a,
@@ -2454,7 +2446,6 @@ def feature_split_glm(
         real_glm = cv_out["glm"]
         tested_out = cv_out["tested_mask"]
         r_ab_out, r_ab_mod_out = cv_out["r_ab"], cv_out["r_ab_modality"]
-        r_ab_within_out = cv_out.get("r_ab_within")
         n_sig, n_sig_fc, min_p = cv_out["n_sig"], cv_out["n_sig_fc"], cv_out["min_p"]
         tail_stats = cv_out["tail_stats"]
     else:
@@ -2468,11 +2459,6 @@ def feature_split_glm(
         )
         tested_out = tested_mask
         r_ab_out, r_ab_mod_out = split_act["r_ab"], split_act["r_ab_modality"]
-        r_ab_within_out = (
-            _feature_split.within_sample_col_corr(split_act["A"], split_act["B"], samples)
-            if samples is not None
-            else None
-        )
         n_sig, n_sig_fc, min_p = _summarize_glm(
             real_glm, alpha=float(alpha), min_abs_coef=float(min_abs_coef)
         )
@@ -2534,8 +2520,6 @@ def feature_split_glm(
             "device": dev,
         },
     }
-    if r_ab_within_out is not None:
-        result["r_ab_within"] = r_ab_within_out
     if cv_folds >= 2:
         result["cv_train_r"] = cv_out["cv_train_r"]
         result["cv_folds_summary"] = cv_out["cv_folds_summary"]

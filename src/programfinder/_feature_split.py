@@ -38,7 +38,6 @@ __all__ = [
     "sample_dummies",
     "shuffle_within",
     "wald_pvalues",
-    "within_sample_col_corr",
 ]
 
 # cuglm.Status codes representing valid MLE fits (CONVERGED=0, SINGULAR=8;
@@ -105,28 +104,6 @@ def between_sample_share(activities: np.ndarray, samples) -> np.ndarray:
     between = (means ** 2 * counts[:, None]).sum(axis=0)
     share = np.where(tot > 1e-24, between / np.where(tot > 1e-24, tot, 1.0), np.nan)
     return np.clip(share, 0.0, 1.0)
-
-
-def within_sample_col_corr(X: np.ndarray, Y: np.ndarray, samples) -> np.ndarray:
-    """Column-wise Pearson correlation after removing per-sample means from ``X`` and ``Y``."""
-    X = np.asarray(X, dtype=np.float64)
-    Y = np.asarray(Y, dtype=np.float64)
-    if X.shape != Y.shape or X.ndim != 2:
-        raise ValueError(f"X and Y must be matching 2-D arrays, got {X.shape} vs {Y.shape}")
-    if samples is None:
-        return col_corr(X, Y)
-    _, codes = np.unique(np.asarray(samples), return_inverse=True)
-    n_groups = int(codes.max()) + 1 if codes.size else 0
-    if n_groups <= 1:
-        return col_corr(X, Y)
-    counts = np.bincount(codes, minlength=n_groups).astype(np.float64)
-    mx = np.zeros((n_groups, X.shape[1]), dtype=np.float64)
-    my = np.zeros((n_groups, Y.shape[1]), dtype=np.float64)
-    np.add.at(mx, codes, X)
-    np.add.at(my, codes, Y)
-    mx /= np.maximum(counts[:, None], 1.0)
-    my /= np.maximum(counts[:, None], 1.0)
-    return col_corr(X - mx[codes], Y - my[codes])
 
 
 def shuffle_within(A: np.ndarray, samples=None, *, seed=0) -> np.ndarray:

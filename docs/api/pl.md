@@ -1,6 +1,6 @@
 # Plotting — `programfinder.pl`
 
-Matplotlib figures for rank screening and chromosome-scale dosage read-outs.
+Matplotlib figures for rank screening, pole diagnostics, and chromosome-scale dosage read-outs.
 
 ```{eval-rst}
 .. currentmodule:: programfinder.pl

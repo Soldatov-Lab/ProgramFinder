@@ -1,21 +1,4 @@
-"""Numeric core for component tail geometry, orientation, and pole classification.
-
-Operates strictly on CPU arrays (no ``anndata`` or ``matplotlib`` dependency):
-
-- :func:`mad_tail_reach`: robust MAD-standardized quantile reach on both poles
-  (default 99th / 1st percentiles in MAD-``z`` units, where :math:`\\mathcal{N}(0, 1)`
-  equals ``2.33``) and their symmetry ratio ``min(q_pos, q_neg) / max(q_pos, q_neg)``.
-- :func:`bootstrap_activity_tails`: cell-level bootstrap intervals and
-  non-destructive canonical sign orientation (``+1``, ``-1``, or ``0``).
-- :func:`sample_tail_dominance`: ``between_sample_share`` and top-sample share
-  of tail cells (``|z| > z_thresh``) when sample labels are supplied.
-- :func:`pole_feature_support`: per-pole within-sample feature support from
-  :func:`programfinder.tl.feature_split_glm`, correcting sample-fixed-effect
-  coefficient inflation via :math:`\\hat{\\beta}_{\\text{within}} = \\hat{\\beta}\\sqrt{1 - b_k}`.
-- :func:`classify_architecture`: view-time discrete architecture call
-  (``two_tail_axis``, ``one_tail_repressed``, ``one_tail``,
-  ``unassessable_sample``, ``unconfirmed``).
-"""
+"""CPU numeric core for component tail geometry, orientation, and pole classification."""
 
 from __future__ import annotations
 
@@ -25,43 +8,42 @@ from scipy.stats import norm
 from ._feature_split import between_sample_share
 
 __all__ = [
-    "bootstrap_activity_tails",
-    "classify_architecture",
-    "mad_tail_reach",
-    "pole_feature_support",
-    "sample_tail_dominance",
+    "aligned_feature_loadings", "bootstrap_activity_tails", "classify_architecture",
+    "default_reach_cut", "loadings_for_glm", "mad_tail_reach",
+    "pole_feature_support", "primary_sign", "sample_tail_dominance",
     "within_sample_scale",
 ]
 
 _MAD_SCALE = 1.4826
+_DEFAULT_REACH_MARGIN = 0.174  # gives 2.50 at tail_q=0.01 (norm.ppf(0.99) = 2.326)
+
+
+def default_reach_cut(tail_q: float = 0.01) -> float:
+    """Default cell-only tail reach cutoff in MAD-``z`` units (``2.50`` at ``tail_q=0.01``)."""
+    return float(norm.ppf(1.0 - float(tail_q))) + _DEFAULT_REACH_MARGIN
+
+
+def _mad_center_scale(A: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    med = np.median(A, axis=0, keepdims=True)
+    scale = _MAD_SCALE * np.median(np.abs(A - med), axis=0, keepdims=True)
+    zero_mad = scale <= 1e-12
+    if np.any(zero_mad):
+        scale = np.where(zero_mad, np.maximum(np.std(A, axis=0, keepdims=True), 1e-12), scale)
+    return med, scale
+
+
+def _reach_from_quantiles(
+    A: np.ndarray, q: float, med: np.ndarray, scale: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    q_lo, q_hi = np.quantile(A, [q, 1.0 - q], axis=0)
+    return np.maximum((q_hi - med[0]) / scale[0], 0.0), np.maximum((med[0] - q_lo) / scale[0], 0.0)
 
 
 def mad_tail_reach(
-    activities: np.ndarray,
-    *,
-    tail_q: float = 0.01,
+    activities: np.ndarray, *, tail_q: float = 0.01
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """One-sided MAD-standardized quantile reach on both poles.
-
-    For each component column :math:`a`, defines
-    :math:`z = (a - \\operatorname{med}(a)) / (1.4826\\,\\operatorname{MAD}(a))`
-    (falling back to column SD if ``MAD == 0``) and computes the positive and
-    negative ``tail_q`` reach from the median:
-
-    .. math::
-
-        r_+ = \\max(Q_{1-q}(z),\\, 0), \\qquad
-        r_- = \\max(-Q_{q}(z),\\, 0),
-
-    together with the bounded symmetry ratio
-    ``tail_symmetry = min(r_+, r_-) / max(max(r_+, r_-), 1e-6)``.
-    For :math:`\\mathcal{N}(0, 1)` at ``tail_q = 0.01``, ``r_+ = r_- = 2.33``.
-
-    Returns
-    -------
-    tail_pos, tail_neg, tail_symmetry : ``(K,)`` float64 arrays
-    z_mad : ``(n_obs, K)`` float64 array
-    """
+    """One-sided MAD-standardized quantile reach ``r_+ = max(Q_{1-q}(z), 0)``,
+    ``r_- = max(-Q_q(z), 0)``, symmetry ratio ``min/max``, and ``z_mad``."""
     A = np.asarray(activities, dtype=np.float64)
     if A.ndim != 2 or A.shape[0] == 0:
         raise ValueError(f"activities must be a non-empty 2-D array, got shape {A.shape}")
@@ -69,20 +51,11 @@ def mad_tail_reach(
     if not (0.0 < q < 0.5):
         raise ValueError(f"tail_q must lie strictly in (0, 0.5), got {tail_q!r}")
 
-    med = np.median(A, axis=0, keepdims=True)
-    mad = np.median(np.abs(A - med), axis=0, keepdims=True)
-    scale = _MAD_SCALE * mad
-    zero_mad = scale <= 1e-12
-    if np.any(zero_mad):
-        sd = np.std(A, axis=0, keepdims=True)
-        scale = np.where(zero_mad, np.maximum(sd, 1e-12), scale)
-    z = (A - med) / scale
-    tail_pos = np.maximum(np.quantile(z, 1.0 - q, axis=0), 0.0)
-    tail_neg = np.maximum(-np.quantile(z, q, axis=0), 0.0)
-    hi = np.maximum(tail_pos, tail_neg)
-    lo = np.minimum(tail_pos, tail_neg)
-    tail_symmetry = np.where(hi > 1e-6, lo / np.where(hi > 1e-6, hi, 1.0), 0.0)
-    return tail_pos, tail_neg, np.clip(tail_symmetry, 0.0, 1.0), z
+    med, scale = _mad_center_scale(A)
+    tp, tn = _reach_from_quantiles(A, q, med, scale)
+    hi, lo = np.maximum(tp, tn), np.minimum(tp, tn)
+    tsym = np.where(hi > 1e-6, lo / np.where(hi > 1e-6, hi, 1.0), 0.0)
+    return tp, tn, np.clip(tsym, 0.0, 1.0), (A - med) / scale
 
 
 def bootstrap_activity_tails(
@@ -93,60 +66,33 @@ def bootstrap_activity_tails(
     seed: int = 0,
     ci: float = 0.95,
 ) -> dict[str, np.ndarray]:
-    """Cell-level bootstrap intervals for one-sided quantile reach and sign orientation.
-
-    Resamples cells with replacement so single-donor programs remain cleanly
-    oriented (donor recurrence is tracked separately via ``between_sample_share``
-    and ``top_sample_tail_share``). Returns non-destructive ``orientation`` in
-    ``{+1, 0, -1}`` where ``+1``/``-1`` require the bootstrap CI of
-    ``tail_pos - tail_neg`` to exclude ``0``.
-    """
-    A = np.asarray(activities, dtype=np.float64)
-    n_obs, K = A.shape
-    tail_pos, tail_neg, tail_symmetry, _ = mad_tail_reach(A, tail_q=tail_q)
-
+    """Cell-level bootstrap orientation (``{+1, 0, -1}``) and MAD-``z`` tail reach."""
     n_b = int(n_boot)
-    if n_b <= 0:
-        diff = tail_pos - tail_neg
-        orient = np.where(
-            tail_symmetry >= 0.70, 0, np.where(diff > 0.0, 1, np.where(diff < 0.0, -1, 0))
-        ).astype(np.int8)
-        return {
-            "tail_pos": tail_pos,
-            "tail_neg": tail_neg,
-            "tail_symmetry": tail_symmetry,
-            "tail_pos_lo": tail_pos.copy(),
-            "tail_neg_lo": tail_neg.copy(),
-            "diff_lo": diff.copy(),
-            "diff_hi": diff.copy(),
-            "orientation": orient,
-        }
+    if n_b < 0:
+        raise ValueError(f"n_boot must be >= 0, got {n_boot!r}")
 
-    alpha_half = 0.5 * (1.0 - float(ci))
-    if not (0.0 < alpha_half < 0.5):
-        raise ValueError(f"ci must lie strictly in (0, 1), got {ci!r}")
+    A = np.asarray(activities, dtype=np.float64)
+    tp, tn, tsym, z_mad = mad_tail_reach(A, tail_q=tail_q)
+    n_obs, K = A.shape
 
-    rng = np.random.default_rng(int(seed))
-    rp_b = np.empty((n_b, K), dtype=np.float64)
-    rn_b = np.empty((n_b, K), dtype=np.float64)
-    for b in range(n_b):
-        idx = rng.integers(0, n_obs, size=n_obs)
-        rp_b[b], rn_b[b], _, _ = mad_tail_reach(A[idx], tail_q=tail_q)
+    if n_b == 0:
+        orient = np.where(tp > tn, 1, np.where(tn > tp, -1, 0)).astype(np.int8)
+    else:
+        alpha_half = 0.5 * (1.0 - float(ci))
+        if not (0.0 < alpha_half < 0.5):
+            raise ValueError(f"ci must lie strictly in (0, 1), got {ci!r}")
+        q = float(tail_q)
+        rng = np.random.default_rng(int(seed))
+        diff_b = np.empty((n_b, K), dtype=np.float64)
+        for b in range(n_b):
+            Ab = A[rng.integers(0, n_obs, size=n_obs)]
+            med_b, scale_b = _mad_center_scale(Ab)
+            rp_b, rn_b = _reach_from_quantiles(Ab, q, med_b, scale_b)
+            diff_b[b] = rp_b - rn_b
+        diff_lo, diff_hi = np.quantile(diff_b, [alpha_half, 1.0 - alpha_half], axis=0)
+        orient = np.where(diff_lo > 0.0, 1, np.where(diff_hi < 0.0, -1, 0)).astype(np.int8)
 
-    diff_b = rp_b - rn_b
-    diff_lo = np.quantile(diff_b, alpha_half, axis=0)
-    diff_hi = np.quantile(diff_b, 1.0 - alpha_half, axis=0)
-    orient = np.where(diff_lo > 0.0, 1, np.where(diff_hi < 0.0, -1, 0)).astype(np.int8)
-    return {
-        "tail_pos": tail_pos,
-        "tail_neg": tail_neg,
-        "tail_symmetry": tail_symmetry,
-        "tail_pos_lo": np.quantile(rp_b, alpha_half, axis=0),
-        "tail_neg_lo": np.quantile(rn_b, alpha_half, axis=0),
-        "diff_lo": diff_lo,
-        "diff_hi": diff_hi,
-        "orientation": orient,
-    }
+    return {"tail_pos": tp, "tail_neg": tn, "tail_symmetry": tsym, "orientation": orient, "z_mad": z_mad}
 
 
 def sample_tail_dominance(
@@ -157,42 +103,40 @@ def sample_tail_dominance(
     *,
     z_thresh: float = 3.0,
 ) -> dict[str, np.ndarray]:
-    """Compute ``between_sample_share`` and top-sample share of tail cells."""
-    K = activities.shape[1]
-    if samples is None:
-        return {
-            "between_sample_share": np.full(K, np.nan, dtype=np.float64),
-            "top_sample": np.full(K, "", dtype=str),
-            "top_sample_tail_share": np.full(K, np.nan, dtype=np.float64),
-        }
+    """Compute ``between_sample_share`` and top-sample share of tail cells
+    (active tail when ``orientation != 0``, two-sided ``|z| > z_thresh`` when ``0``)."""
+    z_cut = float(z_thresh)
+    if z_cut <= 0.0:
+        raise ValueError(f"z_thresh must be > 0, got {z_thresh!r}")
 
+    K = activities.shape[1]
+    empty = {
+        "between_sample_share": np.full(K, np.nan, dtype=np.float64),
+        "top_sample": np.full(K, "", dtype=str),
+        "top_sample_tail_share": np.full(K, np.nan, dtype=np.float64),
+    }
+    if samples is None:
+        return empty
     s_arr = np.asarray(samples, dtype=str)
     if s_arr.shape != (activities.shape[0],):
         raise ValueError(f"samples length {s_arr.shape} != n_obs {activities.shape[0]}")
     uniq, codes = np.unique(s_arr, return_inverse=True)
-    n_groups = uniq.size
-    if n_groups <= 1:
-        return {
-            "between_sample_share": np.full(K, np.nan, dtype=np.float64),
-            "top_sample": np.full(K, "", dtype=str),
-            "top_sample_tail_share": np.full(K, np.nan, dtype=np.float64),
-        }
+    if uniq.size <= 1:
+        return empty
 
     bshare = between_sample_share(activities, s_arr)
-    top_sample = np.empty(K, dtype=object)
+    top_sample = np.full(K, "", dtype=object)
     top_tail_share = np.full(K, np.nan, dtype=np.float64)
-    z_cut = float(z_thresh)
-
     for k in range(K):
-        sgn = -1.0 if int(orientation[k]) < 0 else 1.0
-        zk = sgn * z_mad[:, k]
-        mass = np.bincount(codes, weights=np.maximum(zk, 0.0), minlength=n_groups)
-        top_g = int(np.argmax(mass))
-        top_sample[k] = str(uniq[top_g])
-        tail_mask = zk > z_cut
-        n_tail = int(tail_mask.sum())
+        o = int(orientation[k])
+        zk = z_mad[:, k]
+        mask = np.abs(zk) > z_cut if o == 0 else (((-1.0 if o < 0 else 1.0) * zk) > z_cut)
+        n_tail = int(mask.sum())
         if n_tail > 0:
-            top_tail_share[k] = float(((codes == top_g) & tail_mask).sum()) / float(n_tail)
+            counts = np.bincount(codes[mask], minlength=uniq.size)
+            top_g = int(np.argmax(counts))
+            top_sample[k] = str(uniq[top_g])
+            top_tail_share[k] = float(counts[top_g]) / float(n_tail)
 
     return {
         "between_sample_share": bshare,
@@ -204,26 +148,61 @@ def sample_tail_dominance(
 def within_sample_scale(glm_res: dict, K: int) -> np.ndarray:
     """Frisch-Waugh-Lovell rescaling factor ``sqrt(1 - between_sample_share)``.
 
-    Because :func:`programfinder._feature_split.fit_feature_split_glm` standardizes
-    each IC globally before adding sample fixed effects, fitted coefficients on
-    sample-collinear axes are inflated by ``1 / sqrt(1 - between_sample_share)``.
-    Multiplying ``coef`` by this factor puts effects on the 1 within-sample SD
-    scale (and equals ``1.0`` when no sample fixed effects were included).
+    Uses full-activity ``between_sample_share`` stored on ``glm_res`` as a
+    single-factor unit conversion to 1 within-sample SD (exact when split halves
+    or CV folds share the full-fit sample variance share; ``1.0`` without sample
+    fixed effects).
     """
-    params = glm_res.get("params", {})
-    if params.get("sample_key") is None or "between_sample_share" not in glm_res:
+    if glm_res.get("params", {}).get("sample_key") is None or "between_sample_share" not in glm_res:
         return np.ones(K, dtype=np.float64)
     bsh = np.asarray(glm_res["between_sample_share"], dtype=np.float64)
     return np.where(np.isfinite(bsh), np.sqrt(np.maximum(1.0 - bsh, 0.0)), 1.0)
 
 
+def loadings_for_glm(adata, gica_key: str, glm_res: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Slice ``adata.varm[f'{gica_key}_loadings']`` and ``var_names`` for ``glm_res``."""
+    loadings_all = np.asarray(adata.varm[f"{gica_key}_loadings"], dtype=np.float64)
+    var_names = np.asarray(adata.var_names, dtype=str)
+    mod = glm_res.get("params", {}).get("modality")
+    if mod is None:
+        return loadings_all, var_names
+    pca_key = adata.uns[gica_key]["params"]["use_key"]
+    offsets = adata.uns.get(pca_key, {}).get("feature_offsets", {})
+    if mod not in offsets:
+        raise KeyError(f"modality {mod!r} not found in adata.uns[{pca_key!r}]['feature_offsets']")
+    lo, hi = int(offsets[mod][0]), int(offsets[mod][1])
+    return loadings_all[lo:hi], var_names[lo:hi]
+
+
+def aligned_feature_loadings(
+    loadings: np.ndarray, glm_res: dict, var_names: np.ndarray | None = None
+) -> np.ndarray:
+    """Index ``loadings`` by ``glm_res['features']`` after validating feature alignment."""
+    L = np.asarray(loadings, dtype=np.float64)
+    feats = np.asarray(glm_res["features"], dtype=np.int64)
+    if feats.size == 0:
+        return np.empty((0, L.shape[1]), dtype=np.float64)
+    if int(feats.min()) < 0 or int(feats.max()) >= L.shape[0]:
+        raise ValueError(
+            f"glm_res['features'] indices [{int(feats.min())}, {int(feats.max())}] "
+            f"out of bounds for loadings with {L.shape[0]} features"
+        )
+    if var_names is not None and "feature_names" in glm_res:
+        vnames = np.asarray(var_names, dtype=str)
+        fnames = np.asarray(glm_res["feature_names"], dtype=str)
+        if vnames.shape[0] != L.shape[0] or not np.array_equal(vnames[feats], fnames):
+            raise ValueError(
+                "glm_res['feature_names'] do not match adata.var_names at glm_res['features']; "
+                "features may have been reordered or subsetted after tl.feature_split_glm"
+            )
+    return L[feats]
+
+
 def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
-    """Weighted median of finite 1-D ``values`` with strictly positive ``weights``."""
     order = np.argsort(values, kind="mergesort")
-    v = values[order]
     cw = np.cumsum(weights[order])
     idx = int(np.searchsorted(cw, 0.5 * cw[-1]))
-    return float(v[min(idx, v.size - 1)])
+    return float(values[order[min(idx, values.size - 1)]])
 
 
 def pole_feature_support(
@@ -232,30 +211,23 @@ def pole_feature_support(
     *,
     m_top: int = 50,
     alpha: float = 0.05,
+    var_names: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
-    """Per-pole within-sample feature support from a ``feature_split_glm`` result.
+    """Per-pole ``n_sig``, weighted median ``beta_within``, and ``conf_top`` from GLM."""
+    m_take = int(m_top)
+    if m_take < 1:
+        raise ValueError(f"m_top must be >= 1, got {m_top!r}")
+    a_cut = float(alpha)
+    if not (0.0 < a_cut < 1.0):
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
 
-    For each IC ``k`` and pole ``s in {+1, -1}``, computes:
-
-    - ``n_sig_{pos,neg}``: number of fitted features with ``q < alpha`` and
-      sign-concordant ``s * coef > 0``.
-    - ``beta_within_{pos,neg}``: squared-loading-weighted median of signed
-      within-sample effects ``s * coef * scale_within`` over the top ``m_top``
-      fitted features loaded on pole ``s`` (robust both to tight ~15-gene
-      programs and to low-count non-significant outliers).
-    - ``conf_top_{pos,neg}``: squared-loading-weighted fraction of those top
-      ``m_top`` fitted features confirmed at ``q < alpha`` with concordant sign.
-    """
     L = np.asarray(loadings, dtype=np.float64)
     K = L.shape[1]
-    feats = np.asarray(glm_res["features"], dtype=np.int64)
     coef = np.asarray(glm_res["coef"], dtype=np.float64)
     qval = np.asarray(glm_res["qvalue"], dtype=np.float64)
-    scale_w = within_sample_scale(glm_res, K)
-    coef_w = coef * scale_w[None, :]
+    coef_w = coef * within_sample_scale(glm_res, K)[None, :]
 
-    out = {
-        "scale_within": scale_w,
+    out: dict[str, np.ndarray] = {
         "n_sig_pos": np.zeros(K, dtype=np.int64),
         "n_sig_neg": np.zeros(K, dtype=np.int64),
         "beta_within_pos": np.full(K, np.nan, dtype=np.float64),
@@ -265,42 +237,25 @@ def pole_feature_support(
     }
     if "r_ab" in glm_res:
         out["r_ab"] = np.asarray(glm_res["r_ab"], dtype=np.float64)
-    if "r_ab_within" in glm_res:
-        out["r_ab_within"] = np.asarray(glm_res["r_ab_within"], dtype=np.float64)
-    if "cv_train_r" in glm_res:
-        out["cv_train_r"] = np.asarray(glm_res["cv_train_r"], dtype=np.float64)
 
-    if feats.size == 0:
+    L_fit = aligned_feature_loadings(L, glm_res, var_names=var_names)
+    if L_fit.shape[0] == 0:
         return out
 
-    L_fit = L[feats]
-    m_take = max(1, int(m_top))
-    a_cut = float(alpha)
-
     for k in range(K):
-        lk = L_fit[:, k]
-        ck = coef[:, k]
-        cwk = coef_w[:, k]
-        qk = qval[:, k]
-        fin_q = np.isfinite(qk)
-        fin_c = np.isfinite(cwk)
-
+        lk, ck, cwk, qk = L_fit[:, k], coef[:, k], coef_w[:, k], qval[:, k]
+        fin_q, fin_c = np.isfinite(qk), np.isfinite(cwk)
         for sign, pfx in ((1.0, "pos"), (-1.0, "neg")):
             sig = fin_q & (qk < a_cut) & ((sign * ck) > 0.0)
             out[f"n_sig_{pfx}"][k] = int(sig.sum())
-
             slk = sign * lk
             cand = np.flatnonzero((slk > 0.0) & fin_c)
             if cand.size == 0:
                 continue
             top_local = cand[np.argsort(-slk[cand])[: min(m_take, cand.size)]]
             w = slk[top_local] ** 2
-            w_sum = float(w.sum())
-            if w_sum <= 0.0:
-                continue
             out[f"beta_within_{pfx}"][k] = _weighted_median(sign * cwk[top_local], w)
-            out[f"conf_top_{pfx}"][k] = float((sig[top_local] * w).sum() / w_sum)
-
+            out[f"conf_top_{pfx}"][k] = float((sig[top_local] * w).sum() / float(w.sum()))
     return out
 
 
@@ -318,102 +273,55 @@ def classify_architecture(
     min_beta_within: float = 0.055,
     min_conf: float = 0.40,
     min_n_sig: int = 10,
-    sample_level_share: float = 0.75,
+    sample_level_share: float = 0.80,
 ) -> dict[str, np.ndarray]:
-    """Assign view-time component architecture and primary pole from continuous stats."""
-    K = len(tail_pos)
-    arch = np.empty(K, dtype=object)
-    primary = np.empty(K, dtype=object)
+    """Assign view-time component architecture and primary pole from continuous stats.
+
+    In GLM mode, ``one_tail`` assigns ``primary_pole`` to the feature-supported pole.
+    In cell-only mode, calls require reach >= ``min_tail_reach`` (default
+    :func:`default_reach_cut`), else ``symmetric``.
+    """
     tp = np.asarray(tail_pos, dtype=np.float64)
     tn = np.asarray(tail_neg, dtype=np.float64)
     tsym = np.asarray(tail_symmetry, dtype=np.float64)
+    orient = np.asarray(orientation, dtype=np.int64)
+    K = len(tp)
 
     if not modality_support:
-        reach_cut = (
-            float(norm.ppf(1.0 - float(tail_q))) + 0.174
-            if min_tail_reach is None
-            else float(min_tail_reach)
-        )
-        two_cell_tails = (tsym >= float(min_tail_symmetry)) & (np.minimum(tp, tn) >= reach_cut)
-        pos_sup = tp >= reach_cut
-        neg_sup = tn >= reach_cut
-        for k in range(K):
-            if bool(two_cell_tails[k]):
-                arch[k] = "two_tail_axis"
-                primary[k] = "+/-"
-            elif int(orientation[k]) > 0:
-                arch[k] = "one_tail"
-                primary[k] = "+"
-            elif int(orientation[k]) < 0:
-                arch[k] = "one_tail"
-                primary[k] = "-"
-            else:
-                arch[k] = "symmetric"
-                primary[k] = "+/-"
-        return {
-            "architecture": np.asarray(arch, dtype=str),
-            "primary_pole": np.asarray(primary, dtype=str),
-            "pos_supported": pos_sup,
-            "neg_supported": neg_sup,
-        }
+        reach_cut = default_reach_cut(tail_q) if min_tail_reach is None else float(min_tail_reach)
+        two_tails = (tsym >= float(min_tail_symmetry)) & (np.minimum(tp, tn) >= reach_cut)
+        pos_sup, neg_sup = tp >= reach_cut, tn >= reach_cut
+        one_pos, one_neg = (orient > 0) & pos_sup, (orient < 0) & neg_sup
+        arch = np.select([two_tails, one_pos, one_neg], ["two_tail_axis", "one_tail", "one_tail"], default="symmetric")
+        primary = np.select([two_tails, one_pos, one_neg], ["+/-", "+", "-"], default="+/-")
+    else:
+        two_tails = tsym >= float(min_tail_symmetry)
+        if min_tail_reach is not None:
+            two_tails &= np.minimum(tp, tn) >= float(min_tail_reach)
 
-    # With GLM support already filtering out Gaussian noise, symmetric continuous
-    # gradients (e.g. Mitochondrial / Ribosomal) qualify as two_tail_axis by
-    # tail_symmetry alone unless an explicit min_tail_reach is requested.
-    two_cell_tails = tsym >= float(min_tail_symmetry)
-    if min_tail_reach is not None:
-        two_cell_tails = two_cell_tails & (np.minimum(tp, tn) >= float(min_tail_reach))
+        pos_sup = np.zeros(K, dtype=bool)
+        neg_sup = np.zeros(K, dtype=bool)
+        for sup in modality_support.values():
+            bp = np.asarray(sup["beta_within_pos"], dtype=np.float64)
+            bn = np.asarray(sup["beta_within_neg"], dtype=np.float64)
+            pos_sup |= np.isfinite(bp) & (bp >= float(min_beta_within)) & (np.asarray(sup["conf_top_pos"]) >= float(min_conf)) & (np.asarray(sup["n_sig_pos"]) >= int(min_n_sig))
+            neg_sup |= np.isfinite(bn) & (bn >= float(min_beta_within)) & (np.asarray(sup["conf_top_neg"]) >= float(min_conf)) & (np.asarray(sup["n_sig_neg"]) >= int(min_n_sig))
 
-    pos_sup = np.zeros(K, dtype=bool)
-    neg_sup = np.zeros(K, dtype=bool)
-    for sup in modality_support.values():
-        bp = np.asarray(sup["beta_within_pos"], dtype=np.float64)
-        bn = np.asarray(sup["beta_within_neg"], dtype=np.float64)
-        cp = np.asarray(sup["conf_top_pos"], dtype=np.float64)
-        cn = np.asarray(sup["conf_top_neg"], dtype=np.float64)
-        np_ = np.asarray(sup["n_sig_pos"], dtype=np.int64)
-        nn_ = np.asarray(sup["n_sig_neg"], dtype=np.int64)
-        pos_sup |= (
-            np.isfinite(bp)
-            & (bp >= float(min_beta_within))
-            & (cp >= float(min_conf))
-            & (np_ >= int(min_n_sig))
+        bsh = np.asarray(between_sample_share_arr, dtype=np.float64)
+        both_sup, neither = pos_sup & neg_sup, ~pos_sup & ~neg_sup
+        is_sample = neither & np.isfinite(bsh) & (bsh >= float(sample_level_share))
+        is_two, is_rep = both_sup & two_tails, both_sup & ~two_tails
+        arch = np.select(
+            [is_sample, neither, is_two, is_rep],
+            ["unassessable_sample", "unconfirmed", "two_tail_axis", "one_tail_repressed"],
+            default="one_tail",
         )
-        neg_sup |= (
-            np.isfinite(bn)
-            & (bn >= float(min_beta_within))
-            & (cn >= float(min_conf))
-            & (nn_ >= int(min_n_sig))
+        prim_rep = np.where(orient < 0, "-", np.where(orient > 0, "+", np.where(tp >= tn, "+", "-")))
+        primary = np.select(
+            [neither, is_two, is_rep, pos_sup],
+            [np.where(orient < 0, "-", "+"), "+/-", prim_rep, "+"],
+            default="-",
         )
-
-    bsh = np.asarray(between_sample_share_arr, dtype=np.float64)
-    for k in range(K):
-        p_ok = bool(pos_sup[k])
-        n_ok = bool(neg_sup[k])
-        if not p_ok and not n_ok:
-            if np.isfinite(bsh[k]) and bsh[k] >= float(sample_level_share):
-                arch[k] = "unassessable_sample"
-            else:
-                arch[k] = "unconfirmed"
-            primary[k] = "-" if int(orientation[k]) < 0 else "+"
-        elif p_ok and n_ok:
-            if bool(two_cell_tails[k]):
-                arch[k] = "two_tail_axis"
-                primary[k] = "+/-"
-            else:
-                arch[k] = "one_tail_repressed"
-                if int(orientation[k]) < 0:
-                    primary[k] = "-"
-                elif int(orientation[k]) > 0:
-                    primary[k] = "+"
-                else:
-                    primary[k] = "+" if float(tp[k]) >= float(tn[k]) else "-"
-        elif p_ok:
-            arch[k] = "one_tail"
-            primary[k] = "+"
-        else:
-            arch[k] = "one_tail"
-            primary[k] = "-"
 
     return {
         "architecture": np.asarray(arch, dtype=str),
@@ -421,3 +329,13 @@ def classify_architecture(
         "pos_supported": pos_sup,
         "neg_supported": neg_sup,
     }
+
+
+def primary_sign(ptbl) -> np.ndarray:
+    """Canonical ``+1.0`` / ``-1.0`` primary pole sign per component from ``pole_table``."""
+    prim = np.asarray(ptbl["primary_pole"], dtype=str)
+    orient = np.asarray(ptbl["orientation"], dtype=np.int64)
+    tp = np.asarray(ptbl["tail_pos"], dtype=np.float64)
+    tn = np.asarray(ptbl["tail_neg"], dtype=np.float64)
+    flip = (prim == "-") | ((prim == "+/-") & ((orient < 0) | ((orient == 0) & (tn > tp))))
+    return np.where(flip, -1.0, 1.0)

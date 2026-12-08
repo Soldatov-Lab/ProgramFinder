@@ -26,6 +26,7 @@ Multi-modal workflow (paired RNA + ATAC)
     -> tl.joint_pca          bulk-noise-weighted stacked Block Krylov PCA
     -> tl.gica               modality-balanced JADE (modality_weights="balanced")
     -> tl.feature_split_glm  per-modality held-out CV GLM (RNA NB + ATAC binomial)
+    -> tl.classify_poles     tail geometry, orientation & pooled per-pole support
     -> tl.gica_stability / tl.genomic_*
 ```
 
@@ -91,7 +92,8 @@ bootstrap, split-half, and subspace-span stability (`tl.gica_stability`).
 :shadow: none
 
 Leak-free `cv_folds=2` feature-split joint GLM screening and target discovery
-(`tl.feature_split_glm`), plus chromosome-scale dosage and TV segmentation
+(`tl.feature_split_glm`), pole classification and orientation
+(`tl.classify_poles`), plus chromosome-scale dosage and TV segmentation
 read-outs (`tl.genomic_*`).
 :::
 
@@ -113,4 +115,4 @@ For end-to-end worked examples on real data, see the
 | `uns["pf_joint_rank_scan"]` *(optional `target` or returned dict)* | Multi-modal prefix-CCA joint PCA rank scan (`selected_rank`, `scopes`, `counts`, `spectra`, `weights`) | `get.joint_rank_scan_table`, `get.joint_rank_spectra_table`, `pl.joint_rank_scan` |
 | `joint.obsm["X_pf_joint_pca"]`, `joint.varm["pf_joint_pca_components"]`, `joint.var["modality"]`, `joint.uns["pf_joint_pca"]` | Lightweight joint `AnnData` returned by `tl.joint_pca` (scores, loadings, `feature_offsets`, `noise_energy`, `modality_variance_nu`, Ritz provenance) | `get.pcs(..., key="pf_joint_pca")` |
 | `uns["pf_rank_screen"]` | Unimodal ICA rank-screen summary (`method`, `plateau_rank`, `n_plateau_programs`, `per_rank`) for GLM and/or cross-split | `get.rank_screen_table`, `get.screen_table`, `pl.rank_screen` |
-| `obsm["X_pf_gica"]`, `varm["pf_gica_loadings"]`, `uns["pf_gica"]` | Unit-SD positive-skew activities, feature loadings, `W`, `K`, kurtosis, diagnostics, plus subkeys `feature_split_glm` (or `feature_split_glm_<modality>`), `stability`, `dependence`, `genomic_autocorr`, `chromosome_effects` / `arm_effects`, `copy_number`, `genome_profiles` | `get.activities`, `get.loadings`, `get.feature_split_glm_table`, `get.feature_split_glm_features`, `get.stability_table`, `get.copy_number_table` |
+| `obsm["X_pf_gica"]`, `varm["pf_gica_loadings"]`, `uns["pf_gica"]` | Unit-SD positive-skew activities, feature loadings, `W`, `K`, kurtosis, diagnostics, plus subkeys `feature_split_glm` (or `feature_split_glm_<modality>`), `poles`, `stability`, `dependence`, `genomic_autocorr`, `chromosome_effects` / `arm_effects`, `copy_number`, `genome_profiles` | `get.activities`, `get.loadings`, `get.feature_split_glm_table`, `get.feature_split_glm_features`, `get.pole_table`, `get.program_features`, `pl.pole_summary`, `pl.pole_diagnostics`, `get.stability_table`, `get.copy_number_table` |
