@@ -1,10 +1,9 @@
 # Development
 
-Clone `ProgramFinder` beside `cuglm` (referenced as a `uv` editable path source
-at `../cuglm`), then install the development and test extras:
+Install the development and test extras (add `--extra glm` for `cuglm`):
 
 ```bash
-uv sync --extra rapids-cu12 --extra graph --extra io --extra plot --extra test
+uv sync --extra rapids-cu12 --extra glm --extra graph --extra io --extra plot --extra test
 pytest
 ```
 

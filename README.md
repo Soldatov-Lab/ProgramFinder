@@ -145,35 +145,38 @@ Where results land:
   for a new dataset from `pl.copy_number_routes`. chrY is excluded by default
   (donor sex).
 
-## Groups of components
+## Groups of components (IC stability map)
 
 Inside an independent subspace the ICA axes are not identifiable (Theis 2006):
-the group's span comes back across refits, its axes do not. `tl.gica_dependence`
-reads which components belong together from ONE fit -- the residual fourth-order
-dependence of the whitened sources (cross-cumulant energy `zD`, energy
-correlation `zE`) against a feature-permutation null; `zE` uses the exact
-permutation moments (deterministic), `zD` sampled draws. On the rank-50 tumour
-bases it recovers the partners of the 50-refit bootstrap (AUC 0.96 RNA, 0.91 ATAC).
+the group's span comes back across refits, its axes do not. `tl.gica_stability`
+runs `B` bootstrap refits along either features (`bootstrap_axis="features"`,
+fast JADE default) or cells (`bootstrap_axis="cells"`, full null → PCA → gICA
+refit; works for JADE and Picard), then builds the **IC stability map** across
+all `B * r` refit ICs:
 
-Its `groups` are a proposal. Any global threshold chains unrelated programs
-through a few technical hub components (mitochondrial reads, depth), so the
-stored groups use mutual top-2 partners, and `gica_stability(groups=...)` then
-scores whether each group's span comes back: the smallest canonical correlation
-between the stored and matched refit columns, on the same scale as an axis's
-|r|. The per-component `verdict` is `axis`, `group` (report the group, not the
-axis), `unresolved` or `low support`, all at `group_gate` (0.9). With
-`groups="partners"` the partner identities come from the one fit and only the
-number of partners (one or two) from the refits.
+1. Cross-run `|Pearson r|` union `k`-NN graph over refit IC cell activities.
+2. Deterministic Leiden clustering (`igraph` + `leidenalg`, with a sparse
+   pure-NumPy greedy modularity fallback) and 2-D **ForceAtlas2** layout
+   (`cugraph` on GPU or vectorized NumPy/CuPy).
+3. Connected components of bridged/merged clusters scored for joint subspace
+   recovery against `group_gate` (default `0.90`, allowing up to
+   `max_below_fraction=0.10` outlier draws), assigning each component a
+   per-component `verdict`: `axis`, `group`, `unresolved`, or `low support`.
+
+Inspect with `pf.get.stability_table(adata)`, `pf.get.stability_groups(adata)`,
+and `pf.pl.stability_map(adata)`.
 
 ## Layout
 
 ```
 programfinder/
   pp.py            residual_null, residual_operator, feature_coordinates
-  tl/decomposition pca, gica, gica_stability, gica_dependence
-  tl/screen        rank_screen, feature_split_glm
-  tl/genomic       genomic_autocorr, chromosome_effects, genome_profiles
-  pl/genomic, pl/screen   the matching figures
+  tl/decomposition pca, gica, gica_stability
+  tl/joint         joint_pca, mcv_weight_sweep, joint_rank_scan, rank_scan
+  tl/screen        rank_screen, joint_rank_screen, feature_split_glm
+  tl/poles         classify_poles
+  tl/genomic       genomic_autocorr, chromosome_effects, copy_number_routes, genome_profiles
+  pl/              genomic, joint, poles, screen, stability figures
   io.py, get.py
-  _residual, _pca, _basis, _jade, _stability, _dependence, _screen, _cin, _genome   numeric cores
+  _residual, _pca, _basis, _jade, _stability, _ic_map, _joint, _screen, _poles, _cin, _genome
 ```

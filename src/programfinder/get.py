@@ -73,12 +73,15 @@ def stability_table(adata, key="pf_gica"):
         table["ic_cluster_purity"] = np.asarray(imap["home_fraction"], float)
     if "groups" in stab:
         grp = stab["groups"]
-        table["group"] = [
-            "" if g is None else "+".join(f"c{m}" for m in g) for g in grp["group_of"]
-        ]
+        if "group_of" in grp:
+            gof = grp["group_of"]
+            table["group"] = [
+                "" if (g is None or g == "") else (g if isinstance(g, str) else "+".join(f"c{m}" for m in g))
+                for g in gof
+            ]
         table["group_worst_min_cancorr"] = np.asarray(grp["group_worst"], float)
         table["group_refits_below_gate"] = np.asarray(grp["group_below_gate"], int)
-        table["verdict"] = list(grp["verdict"])
+        table["verdict"] = [str(v) for v in grp["verdict"]]
     if "copy_number" in spec:
         table = table.join(copy_number_table(adata, key))
     return table
@@ -98,39 +101,37 @@ def stability_groups(adata, key="pf_gica"):
     max_frac = float(grp.get("max_below_fraction", 0.0))
     n_runs = int(grp.get("n_runs", 0))
     max_below = max_frac * n_runs + 1e-12
-    rows = []
-    for idx, rec in enumerate(grp.get("records", [])):
-        members = [int(m) for m in rec["members"]]
-        clusters = rec.get("clusters", [])
-        passes = (
-            bool(int(rec["below_gate"]) <= max_below)
-            if n_runs > 0
-            else bool(float(rec["worst"]) >= gate)
-        )
-        rows.append(
-            {
-                "group": "+".join(f"c{m}" for m in members),
-                "n_members": len(members),
-                "clusters": ",".join(str(int(c)) for c in clusters),
-                "bridge_edges": int(rec.get("bridge_edges", 0)),
-                "worst_min_cancorr": float(rec["worst"]),
-                "median_min_cancorr": float(rec["median"]),
-                "refits_below_gate": int(rec["below_gate"]),
-                "passes_gate": passes,
-            }
-        )
-    cols = [
-        "group",
-        "n_members",
-        "clusters",
-        "bridge_edges",
-        "worst_min_cancorr",
-        "median_min_cancorr",
-        "refits_below_gate",
-        "passes_gate",
-    ]
-    df = pd.DataFrame(rows, columns=cols)
-    df.index = [f"g{i}" for i in range(len(df))]
+
+    rec_group = np.asarray(grp.get("record_group", []), dtype=str)
+    rec_n = np.asarray(grp.get("record_n_members", []), dtype=np.int64)
+    rec_clusters = np.asarray(grp.get("record_clusters", []), dtype=str)
+    rec_bridges = np.asarray(grp.get("record_bridge_edges", []), dtype=np.int64)
+    rec_worst = np.asarray(grp.get("record_worst", []), dtype=np.float64)
+    rec_median = np.asarray(grp.get("record_median", []), dtype=np.float64)
+    rec_below = np.asarray(grp.get("record_below_gate", []), dtype=np.int64)
+    rec_full = np.asarray(
+        grp.get("record_full_span", np.zeros(len(rec_group), dtype=bool)), dtype=bool
+    )
+
+    passes = (
+        (~rec_full) & (rec_below <= max_below)
+        if n_runs > 0
+        else (~rec_full) & (rec_worst >= gate)
+    )
+    df = pd.DataFrame(
+        {
+            "group": rec_group.tolist(),
+            "n_members": rec_n,
+            "clusters": rec_clusters.tolist(),
+            "bridge_edges": rec_bridges,
+            "worst_min_cancorr": rec_worst,
+            "median_min_cancorr": rec_median,
+            "refits_below_gate": rec_below,
+            "full_span": rec_full,
+            "passes_gate": passes.astype(bool),
+        },
+        index=[f"g{i}" for i in range(len(rec_group))],
+    )
     return df
 
 

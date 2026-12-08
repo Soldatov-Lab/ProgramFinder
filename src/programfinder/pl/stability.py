@@ -24,18 +24,30 @@ def _quad_curve(p: np.ndarray, q: np.ndarray, rad: float = 0.14, n: int = 36):
     return pts, mid
 
 
+def _resolve_label(labels: dict | None, k: int) -> str | None:
+    if labels is None:
+        return None
+    if k in labels:
+        return str(labels[k])
+    ck = f"c{k}"
+    if ck in labels:
+        return str(labels[ck])
+    return None
+
+
 def stability_map(
     adata,
     *,
     key: str = "pf_gica",
     color_by: str = "verdict",
     bridge_min_edges: int | None = None,
-    labels: dict[int, str] | None = None,
+    labels: dict | None = None,
     show_bridges: bool = True,
     show_labels: bool = True,
     point_size: float = 24.0,
     figsize: tuple[float, float] = (8.8, 6.6),
     ax=None,
+    save=None,
 ):
     """Plot the ForceAtlas2 IC stability map with Leiden clusters and bridge edges.
 
@@ -48,26 +60,30 @@ def stability_map(
     ----------
     adata : AnnData
         AnnData on which :func:`programfinder.tl.gica_stability` was run with
-        ``bootstraps > 0`` and ``build_map=True``.
+        ``bootstraps >= 2`` and ``build_map=True``.
     key : str, default ``"pf_gica"``
         gICA key under ``adata.uns``.
     color_by : ``"verdict"``, ``"cluster"``, or ``"slot"``, default ``"verdict"``
         How to color refit IC points.
     bridge_min_edges : int or None, default ``None``
         Minimum inter-cluster bridge edges to draw; defaults to the threshold
-        recorded by :func:`programfinder.tl.gica_stability`.
-    labels : dict[int, str] or None, default ``None``
-        Optional human-readable program names keyed by component index ``k``.
+        recorded by :func:`programfinder.tl.gica_stability`. Note that
+        overriding this changes displayed bridge arcs only, not stored groups.
+    labels : dict[int | str, str] or None, default ``None``
+        Optional human-readable program names keyed by component index ``k`` or
+        ``"c{k}"``.
     show_bridges : bool, default ``True``
         Draw curved inter-cluster bridge arcs and bridge-count badges.
     show_labels : bool, default ``True``
         Annotate each Leiden cluster centroid with its home reference component(s).
-    point_size : float, default ``16.0``
+    point_size : float, default ``24.0``
         Marker area for refit IC points.
-    figsize : tuple[float, float], default ``(8.0, 6.2)``
+    figsize : tuple[float, float], default ``(8.8, 6.6)``
         Figure size when ``ax`` is ``None``.
     ax : matplotlib.axes.Axes or None, default ``None``
         Existing axes to draw onto.
+    save : str, Path, or None, default ``None``
+        Optional file path to save the figure.
     """
     import matplotlib.pyplot as plt
 
@@ -132,7 +148,12 @@ def stability_map(
                 )
 
     # 2. Scatter refit IC points
-    if color_by == "verdict" and "groups" in stab:
+    if color_by == "verdict":
+        if "groups" not in stab or "verdict" not in stab["groups"]:
+            raise KeyError(
+                f"color_by='verdict' requires stability['groups']['verdict'] under {key!r}; "
+                "use color_by='cluster' or 'slot', or rerun tl.gica_stability(..., build_map=True)"
+            )
         verdicts = np.asarray(stab["groups"]["verdict"], dtype=str)
         pt_verdict = verdicts[slot]
         for label in ("axis", "group", "unresolved", "low support"):
@@ -187,8 +208,9 @@ def stability_map(
         for c, members in cluster_members.items():
             if not members:
                 continue
-            if labels is not None and len(members) == 1 and members[0] in labels:
-                txt = f"c{members[0]}: {labels[members[0]]}"
+            first_lbl = _resolve_label(labels, members[0]) if len(members) == 1 else None
+            if first_lbl is not None:
+                txt = f"c{members[0]}: {first_lbl}"
             elif len(members) <= 3:
                 txt = "+".join(f"c{m}" for m in members)
             else:
@@ -209,7 +231,7 @@ def stability_map(
 
     boot = stab.get("bootstrap") or stab.get("feature_bootstrap") or stab.get("cell_bootstrap") or {}
     axis_name = boot.get("axis", "features")
-    n_groups = len(stab.get("groups", {}).get("records", []))
+    n_groups = len(stab.get("groups", {}).get("record_group", []))
     ax.set_title(
         f"IC stability map ({axis_name} bootstrap, B={n_runs}) · "
         f"{n_clusters} {imap['cluster_method']} clusters, {n_groups} groups "
@@ -220,4 +242,6 @@ def stability_map(
     ax.set_ylabel("FA2 2", fontsize=9.0)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
+    if save is not None:
+        fig.savefig(save, dpi=150, bbox_inches="tight")
     return fig

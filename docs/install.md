@@ -19,15 +19,15 @@ Binomial and Bernoulli GLMs used in {func}`~programfinder.tl.rank_screen` and
 {func}`~programfinder.tl.feature_split_glm`:
 
 ```bash
-pip install -e ".[rapids-cu12,graph,io,plot,test]"
+pip install -e ".[rapids-cu12,glm,graph,io,plot,test]"
 # or for CUDA 13:
-pip install -e ".[rapids-cu13,graph,io,plot,test]"
+pip install -e ".[rapids-cu13,glm,graph,io,plot,test]"
 ```
 
-With `uv` (assuming `cuglm` is checked out beside `ProgramFinder` as `../cuglm`):
+With `uv`:
 
 ```bash
-uv sync --extra rapids-cu12 --extra graph --extra io --extra plot --extra test
+uv sync --extra rapids-cu12 --extra glm --extra graph --extra io --extra plot --extra test
 ```
 
 ## Optional extras

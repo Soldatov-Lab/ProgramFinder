@@ -3,11 +3,12 @@
 Given ``B`` bootstrap gICA refits aligned to the stored reference basis
 ``(B, n_cells, r)``, every refit IC is a node (``M = B * r`` nodes):
 
-1. Build the undirected union ``k``-NN graph weighted by ``|Pearson r|`` of
-   cell activities across runs.
+1. Build the undirected union cross-run ``k``-NN graph weighted by
+   ``|Pearson r|`` of cell activities across runs (accumulated blockwise so
+   memmapped ``keep_refits`` arrays are never materialized whole in RAM).
 2. Partition the graph with deterministic Leiden (``igraph`` + ``leidenalg``;
-   falls back to deterministic greedy modularity when those optional packages
-   are absent) and number clusters by decreasing size.
+   falls back to deterministic sparse greedy modularity when those optional
+   packages are absent) and number clusters by decreasing size.
 3. Count inter-cluster kNN *bridge* edges; clusters linked by at least
    ``bridge_min_edges`` bridges (or multiple reference programs sharing one
    merged/ring Leiden cluster) form connected-component program groups whose
@@ -24,7 +25,7 @@ from collections import deque
 
 import numpy as np
 
-from ._backend import array_module, to_host
+from ._backend import array_module, gpu_available, to_host
 from ._stability import group_recovery
 
 __all__ = [
@@ -34,63 +35,84 @@ __all__ = [
     "connected_component_groups",
     "forceatlas2_layout",
     "knn_union_graph",
+    "pack_groups_result",
 ]
-
-
-def _scatter_add(xp, target, indices, values):
-    """In-place ``target[indices] += values`` for NumPy or CuPy."""
-    if xp is np:
-        np.add.at(target, indices, values)
-    else:
-        import cupyx
-
-        cupyx.scatter_add(target, indices, values)
 
 
 def abs_corr_matrix(refit_activities, *, use_gpu: bool = True):
     """Pairwise ``|Pearson r|`` between all ``B * r`` refit IC activity vectors.
 
-    Node index ``b * r + k`` corresponds to bootstrap ``b`` and reference slot ``k``.
-    Returns ``(R, run_idx, slot_idx)`` on the host.
+    Processes refits one run at a time so memmapped ``(B, n_cells, r)`` arrays
+    stay bounded in memory. Node index ``b * r + k`` corresponds to bootstrap
+    ``b`` and reference slot ``k``. Returns ``(R, run_idx, slot_idx)`` on host.
     """
-    refits = np.asarray(refit_activities, dtype=np.float64)
-    if refits.ndim != 3 or refits.shape[0] == 0 or refits.shape[2] == 0:
+    shape = getattr(refit_activities, "shape", None)
+    if shape is None:
+        refit_activities = np.asarray(refit_activities, dtype=np.float32)
+        shape = refit_activities.shape
+    if len(shape) != 3 or shape[0] == 0 or shape[2] == 0:
         raise ValueError(
-            f"refit_activities must have shape (B, n_cells, r) with B, r > 0, got {refits.shape}"
+            f"refit_activities must have shape (B, n_cells, r) with B, r > 0, got {shape}"
         )
-    B, n_cells, r = refits.shape
-    # (B, r, n_cells) -> (B * r, n_cells)
-    X_host = np.ascontiguousarray(refits.transpose(0, 2, 1).reshape(B * r, n_cells))
+    B, n_cells, r = int(shape[0]), int(shape[1]), int(shape[2])
     xp, _ = array_module(use_gpu)
-    X = xp.asarray(X_host, dtype=xp.float64)
-    X = X - X.mean(axis=1, keepdims=True)
-    norms = xp.linalg.norm(X, axis=1, keepdims=True)
-    X = X / xp.maximum(norms, 1e-300)
-    R = xp.abs(X @ X.T)
-    R = xp.clip(R, 0.0, 1.0)
-    xp.fill_diagonal(R, 1.0)
-    R_host = np.asarray(to_host(R, xp), dtype=np.float64)
+
+    # Normalize each run's (r, n_cells) block in float32, one run at a time
+    blocks = []
+    for b in range(B):
+        blk = np.asarray(refit_activities[b], dtype=np.float32).T  # (r, n_cells)
+        blk = blk - blk.mean(axis=1, keepdims=True)
+        norms = np.linalg.norm(blk, axis=1, keepdims=True)
+        blk = blk / np.maximum(norms, np.float32(1e-30))
+        blocks.append(blk)
+
+    n_nodes = B * r
+    R = np.empty((n_nodes, n_nodes), dtype=np.float64)
+    for b1 in range(B):
+        X1 = xp.asarray(blocks[b1], dtype=xp.float32)
+        s1, e1 = b1 * r, (b1 + 1) * r
+        for b2 in range(b1, B):
+            X2 = X1 if b2 == b1 else xp.asarray(blocks[b2], dtype=xp.float32)
+            G = np.asarray(to_host(xp.abs(X1 @ X2.T), xp), dtype=np.float64)
+            G = np.clip(G, 0.0, 1.0)
+            s2, e2 = b2 * r, (b2 + 1) * r
+            R[s1:e1, s2:e2] = G
+            if b2 != b1:
+                R[s2:e2, s1:e1] = G.T
+    np.fill_diagonal(R, 1.0)
     run_idx = np.repeat(np.arange(B, dtype=np.int64), r)
     slot_idx = np.tile(np.arange(r, dtype=np.int64), B)
-    return R_host, run_idx, slot_idx
+    return R, run_idx, slot_idx
 
 
-def knn_union_graph(R: np.ndarray, *, n_neighbors: int = 15):
-    """Undirected union ``k``-NN graph (``u < v``) weighted by ``|r|``, self excluded."""
+def knn_union_graph(R: np.ndarray, *, n_neighbors: int = 15, run_idx: np.ndarray | None = None):
+    """Undirected union ``k``-NN graph (``u < v``) weighted by ``|r|``.
+
+    When ``run_idx`` is provided, same-run ICs are masked out so neighbor edges
+    capture strictly cross-run recurrence.
+    """
     R = np.asarray(R, dtype=np.float64)
     n = R.shape[0]
     if n < 2:
         return np.empty((0, 2), dtype=np.int64), np.empty(0, dtype=np.float64)
-    k = min(max(int(n_neighbors), 1), n - 1)
     A = R.copy()
-    np.fill_diagonal(A, -np.inf)
-    # argpartition is O(n^2) and avoids full row sorting
+    if run_idx is not None:
+        ridx = np.asarray(run_idx, dtype=np.int64)
+        same_run = ridx[:, None] == ridx[None, :]
+        A[same_run] = -np.inf
+        valid_per_row = int((~same_run).sum(axis=1).min())
+        if valid_per_row <= 0:
+            return np.empty((0, 2), dtype=np.int64), np.empty(0, dtype=np.float64)
+        k = min(max(int(n_neighbors), 1), valid_per_row)
+    else:
+        np.fill_diagonal(A, -np.inf)
+        k = min(max(int(n_neighbors), 1), n - 1)
+
     part = np.argpartition(-A, kth=k - 1, axis=1)[:, :k]
     src = np.repeat(np.arange(n, dtype=np.int64), k)
     dst = part.ravel().astype(np.int64)
     u = np.minimum(src, dst)
     v = np.maximum(src, dst)
-    # Unique undirected pairs via packed 64-bit keys
     keys = u * np.int64(n) + v
     uniq = np.unique(keys)
     eu = uniq // np.int64(n)
@@ -114,42 +136,48 @@ def _relabel_by_size(membership: np.ndarray) -> np.ndarray:
 def _greedy_modularity_fallback(
     n_nodes: int, edges: np.ndarray, weights: np.ndarray, *, resolution: float = 1.0
 ) -> tuple[np.ndarray, float]:
-    """Deterministic greedy RB-modularity partitioning (pure NumPy fallback)."""
+    """Deterministic greedy RB-modularity partitioning on sparse adjacency lists."""
     if edges.shape[0] == 0:
         return np.arange(n_nodes, dtype=np.int64), 0.0
     m2 = float(2.0 * weights.sum())
     if m2 <= 0.0:
         return np.arange(n_nodes, dtype=np.int64), 0.0
 
-    # Symmetric weighted adjacency in dense form for fast community aggregation
-    W = np.zeros((n_nodes, n_nodes), dtype=np.float64)
-    W[edges[:, 0], edges[:, 1]] = weights
-    W[edges[:, 1], edges[:, 0]] = weights
-    deg = W.sum(axis=1)
+    # Sparse adjacency lists (O(|E|) memory and per-pass work)
+    nbr_lists: list[list[int]] = [[] for _ in range(n_nodes)]
+    w_lists: list[list[float]] = [[] for _ in range(n_nodes)]
+    deg = np.zeros(n_nodes, dtype=np.float64)
+    for (u, v), w in zip(edges, weights):
+        iu, iv, fw = int(u), int(v), float(w)
+        nbr_lists[iu].append(iv)
+        w_lists[iu].append(fw)
+        nbr_lists[iv].append(iu)
+        w_lists[iv].append(fw)
+        deg[iu] += fw
+        deg[iv] += fw
+
+    nbr_arr = [np.asarray(nl, dtype=np.int64) for nl in nbr_lists]
+    w_arr = [np.asarray(wl, dtype=np.float64) for wl in w_lists]
 
     memb = np.arange(n_nodes, dtype=np.int64)
     comm_deg = deg.copy()
 
-    # Local move passes (Louvain phase 1) until convergence
     for _ in range(50):
         moved = False
         for i in range(n_nodes):
-            ci = memb[i]
-            ki = deg[i]
-            nbrs = np.flatnonzero(W[i] > 0.0)
+            nbrs = nbr_arr[i]
             if nbrs.size == 0:
                 continue
+            ci = int(memb[i])
+            ki = float(deg[i])
             nbr_comms = memb[nbrs]
-            nbr_w = W[i, nbrs]
             uniq_c, inv = np.unique(nbr_comms, return_inverse=True)
-            w_to_c = np.bincount(inv, weights=nbr_w)
+            w_to_c = np.bincount(inv, weights=w_arr[i])
 
-            # Weight to current community (excluding self)
-            cur_idx = np.flatnonzero(uniq_c == ci)
-            w_cur = float(w_to_c[cur_idx[0]]) if cur_idx.size else 0.0
-            k_cur_without_i = comm_deg[ci] - ki
+            cur_pos = np.flatnonzero(uniq_c == ci)
+            w_cur = float(w_to_c[cur_pos[0]]) if cur_pos.size else 0.0
+            k_cur_without_i = float(comm_deg[ci]) - ki
 
-            # RB-modularity delta for moving i -> c
             k_target = np.where(uniq_c == ci, k_cur_without_i, comm_deg[uniq_c])
             delta = (w_to_c - w_cur) - resolution * ki * (k_target - k_cur_without_i) / m2
             best_pos = int(np.argmax(delta))
@@ -164,7 +192,6 @@ def _greedy_modularity_fallback(
             break
 
     memb = _relabel_by_size(memb)
-    # Compute RB modularity
     same = memb[edges[:, 0]] == memb[edges[:, 1]]
     in_w = float(weights[same].sum())
     c_deg = np.bincount(memb, weights=deg)
@@ -180,7 +207,7 @@ def cluster_ic_graph(
     resolution: float = 1.0,
     seed: int = 0,
 ) -> tuple[np.ndarray, float, str]:
-    """Deterministic Leiden clustering on the IC kNN graph (with pure-NumPy fallback).
+    """Deterministic Leiden clustering on the IC kNN graph (with sparse NumPy fallback).
 
     Returns ``(membership, modularity, method)`` with clusters numbered by
     decreasing size.
@@ -203,7 +230,7 @@ def cluster_ic_graph(
             seed=int(seed),
         )
         memb = _relabel_by_size(np.asarray(part.membership, dtype=np.int64))
-        mod = float(g.modularity(memb.tolist(), weights="weight"))
+        mod = float(g.modularity(memb.tolist(), weights="weight", resolution=float(resolution)))
         return memb, mod, "leiden"
     except ImportError:
         warnings.warn(
@@ -244,8 +271,8 @@ def _vectorized_forceatlas2(
     if n_nodes == 1:
         return np.zeros((1, 2), dtype=np.float64), "numpy_fa2"
 
-    xp, actual_device = array_module(use_gpu)
-    backend_name = "cupy_fa2" if actual_device == "gpu" else "numpy_fa2"
+    xp, on_gpu = array_module(use_gpu)
+    backend_name = "cupy_fa2" if on_gpu else "numpy_fa2"
 
     rng = np.random.default_rng(int(seed))
     scale_init = max(1.0, float(np.sqrt(n_nodes)))
@@ -286,7 +313,6 @@ def _vectorized_forceatlas2(
             dy = y_all[start:end, None] - y_all[None, :]
             dist2 = dx * dx + dy * dy
             m_prod = mass[start:end, None] * mass[None, :]
-            # Zero self-interaction on the block diagonal
             blk_idx = xp.arange(end - start)
             dist2[blk_idx, blk_idx + start] = 1.0
             m_prod[blk_idx, blk_idx + start] = 0.0
@@ -294,7 +320,7 @@ def _vectorized_forceatlas2(
             fx[start:end] = (inv_d2 * dx).sum(axis=1)
             fy[start:end] = (inv_d2 * dy).sum(axis=1)
 
-        # 2. Vectorized edge attraction
+        # 2. Vectorized edge attraction (xp.add.at works on both NumPy and CuPy 14+)
         if has_edges:
             edx = x_all[u] - x_all[v]
             edy = y_all[u] - y_all[v]
@@ -305,10 +331,10 @@ def _vectorized_forceatlas2(
                 att = w
             afx = att * edx
             afy = att * edy
-            _scatter_add(xp, fx, u, -afx)
-            _scatter_add(xp, fy, u, -afy)
-            _scatter_add(xp, fx, v, afx)
-            _scatter_add(xp, fy, v, afy)
+            xp.add.at(fx, u, -afx)
+            xp.add.at(fy, u, -afy)
+            xp.add.at(fx, v, afx)
+            xp.add.at(fy, v, afy)
 
         # 3. Central gravity
         if g_coeff > 0.0:
@@ -321,13 +347,12 @@ def _vectorized_forceatlas2(
                 fx -= inv_r * x_all
                 fy -= inv_r * y_all
 
-        # 4. Adaptive global speed & per-node swinging/traction damping (Jacomy 2014)
+        # 4. Adaptive global speed & per-node swinging/traction damping
         swing = xp.hypot(fx - fx_prev, fy - fy_prev)
         tract = 0.5 * xp.hypot(fx + fx_prev, fy + fy_prev)
         total_swing = float(to_host((mass * swing).sum(), xp))
         total_tract = float(to_host((mass * tract).sum(), xp))
 
-        # Target swinging proportional to traction
         target_jt = jt * max(0.05, min(1.0, np.sqrt(total_tract) / max(n_nodes, 1)))
         min_jt = 0.05
         if total_swing > 1e-12:
@@ -341,7 +366,6 @@ def _vectorized_forceatlas2(
         else:
             speed = float(min(1.5 * speed, 10.0))
 
-        # Per-node effective step capped to prevent numerical overshoot
         node_speed = speed / (1.0 + speed * xp.sqrt(xp.maximum(swing, 0.0)))
         step_x = fx * node_speed
         step_y = fy * node_speed
@@ -379,14 +403,25 @@ def forceatlas2_layout(
     Parameters
     ----------
     backend : ``"auto"``, ``"cugraph"``, or ``"vectorized"``
-        ``"auto"`` uses ``cugraph.force_atlas2`` when ``use_gpu=True`` and
-        RAPIDS (``cudf`` + ``cugraph``) is installed; otherwise runs the
-        built-in vectorized NumPy / CuPy ForceAtlas2 implementation.
+        ``"auto"`` uses ``cugraph.force_atlas2`` when ``use_gpu=True``, CUDA is
+        available, and RAPIDS (``cudf`` + ``cugraph``) is installed; otherwise
+        runs the built-in vectorized NumPy / CuPy ForceAtlas2 implementation.
     """
     if backend not in ("auto", "cugraph", "vectorized"):
         raise ValueError(f"backend must be 'auto', 'cugraph', or 'vectorized', got {backend!r}")
+    if n_nodes == 0:
+        return np.empty((0, 2), dtype=np.float64), "numpy_fa2"
+    if n_nodes == 1:
+        return np.zeros((1, 2), dtype=np.float64), "numpy_fa2"
 
-    if backend == "cugraph" or (backend == "auto" and use_gpu):
+    # Only dispatch to cuGraph when every vertex has an incident edge (edgelist
+    # graphs omit isolated vertices) and a CUDA GPU is actually available.
+    has_isolated = edges.shape[0] == 0 or np.unique(edges).size < n_nodes
+    try_cugraph = (
+        not has_isolated
+        and (backend == "cugraph" or (backend == "auto" and use_gpu and gpu_available()))
+    )
+    if try_cugraph:
         try:
             import cudf
             import cugraph
@@ -436,6 +471,14 @@ def forceatlas2_layout(
                     "backend='cugraph' requires RAPIDS (`programfinder[rapids-cu12]` "
                     "or `programfinder[rapids-cu13]`)."
                 ) from None
+        except Exception as exc:
+            if backend == "cugraph":
+                raise
+            warnings.warn(
+                f"cugraph.force_atlas2 failed ({exc}); falling back to vectorized ForceAtlas2.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     return _vectorized_forceatlas2(
         n_nodes,
@@ -518,8 +561,74 @@ def connected_component_groups(
     return groups
 
 
+def pack_groups_result(
+    *,
+    mode: str,
+    gate: float,
+    max_below_fraction: float,
+    n_runs: int,
+    records: list[dict],
+    chosen: list[dict | None],
+    verdict: list[str],
+    bridge_min_edges: int | None = None,
+) -> dict:
+    """Serialize group-recovery results strictly as HDF5/h5ad-safe flat arrays."""
+    rec_group = np.array(
+        ["+".join(f"c{int(m)}" for m in rec["members"]) for rec in records], dtype=str
+    )
+    rec_n_members = np.array([len(rec["members"]) for rec in records], dtype=np.int64)
+    rec_clusters = np.array(
+        [",".join(str(int(c)) for c in rec.get("clusters", [])) for rec in records], dtype=str
+    )
+    rec_bridges = np.array([int(rec.get("bridge_edges", 0)) for rec in records], dtype=np.int64)
+    rec_worst = np.array([float(rec["worst"]) for rec in records], dtype=np.float64)
+    rec_median = np.array([float(rec["median"]) for rec in records], dtype=np.float64)
+    rec_below = np.array([int(rec["below_gate"]) for rec in records], dtype=np.int64)
+    rec_full_span = np.array(
+        [bool(rec.get("full_span", False)) for rec in records], dtype=bool
+    )
+
+    rec_id_map = {id(rec): idx for idx, rec in enumerate(records)}
+    group_id = np.array(
+        [-1 if g is None else rec_id_map[id(g)] for g in chosen], dtype=np.int64
+    )
+    group_of = np.array(
+        ["" if g is None else "+".join(f"c{int(m)}" for m in g["members"]) for g in chosen],
+        dtype=str,
+    )
+    group_worst = np.array(
+        [np.nan if g is None else float(g["worst"]) for g in chosen], dtype=np.float64
+    )
+    group_below = np.array(
+        [-1 if g is None else int(g["below_gate"]) for g in chosen], dtype=np.int64
+    )
+
+    out = {
+        "mode": str(mode),
+        "gate": float(gate),
+        "max_below_fraction": float(max_below_fraction),
+        "n_runs": int(n_runs),
+        "record_group": rec_group,
+        "record_n_members": rec_n_members,
+        "record_clusters": rec_clusters,
+        "record_bridge_edges": rec_bridges,
+        "record_worst": rec_worst,
+        "record_median": rec_median,
+        "record_below_gate": rec_below,
+        "record_full_span": rec_full_span,
+        "group_id": group_id,
+        "group_of": group_of,
+        "group_worst": group_worst,
+        "group_below_gate": group_below,
+        "verdict": np.asarray(verdict, dtype=str),
+    }
+    if bridge_min_edges is not None:
+        out["bridge_min_edges"] = int(bridge_min_edges)
+    return out
+
+
 def build_ic_map(
-    refit_activities: np.ndarray,
+    refit_activities,
     reference: np.ndarray,
     effective_support: np.ndarray,
     bootstrap_matched_r: np.ndarray,
@@ -532,26 +641,35 @@ def build_ic_map(
     min_support: int = 100,
     group_gate: float = 0.9,
     max_below_fraction: float = 0.10,
+    bootstrap_axis: str = "features",
+    score_groups: bool = True,
     seed: int = 0,
     use_gpu: bool = True,
-) -> tuple[dict, dict]:
+) -> tuple[dict, dict | None]:
     """Build the IC kNN / Leiden / FA2 stability map and score connected-component groups.
 
-    Returns ``(ic_map_dict, groups_dict)`` ready to store under
+    Returns ``(ic_map_dict, groups_dict_or_None)`` ready to store under
     ``adata.uns[key]["stability"]``.
     """
-    refits = np.asarray(refit_activities, dtype=np.float32)
-    B, _, r = refits.shape
+    shape = getattr(refit_activities, "shape", None)
+    if shape is None:
+        refit_activities = np.asarray(refit_activities, dtype=np.float32)
+        shape = refit_activities.shape
+    B, _, r = int(shape[0]), int(shape[1]), int(shape[2])
+    if B < 2:
+        raise ValueError(
+            f"build_map=True requires bootstraps >= 2 for cross-run recurrence, got {B}"
+        )
     n_nodes = B * r
     min_b = (
         max(2, int(round(0.25 * B)))
         if bridge_min_edges is None
         else max(1, int(bridge_min_edges))
     )
-    k_eff = min(int(n_neighbors), max(1, B - 1)) if B > 1 else 1
+    k_eff = min(int(n_neighbors), max(1, B - 1))
 
-    R, run_idx, slot_idx = abs_corr_matrix(refits, use_gpu=use_gpu)
-    edges, weights = knn_union_graph(R, n_neighbors=k_eff)
+    R, run_idx, slot_idx = abs_corr_matrix(refit_activities, use_gpu=use_gpu)
+    edges, weights = knn_union_graph(R, n_neighbors=k_eff, run_idx=run_idx)
     membership, modularity, cluster_method = cluster_ic_graph(
         n_nodes, edges, weights, resolution=leiden_resolution, seed=seed
     )
@@ -567,7 +685,6 @@ def build_ic_map(
         backend=fa2_backend,
     )
 
-    # Map each reference program slot to its home Leiden cluster
     home_cluster = np.zeros(r, dtype=np.int64)
     home_fraction = np.zeros(r, dtype=np.float64)
     for k in range(r):
@@ -577,7 +694,6 @@ def build_ic_map(
         home_cluster[k] = best
         home_fraction[k] = float(counts[best]) / max(len(cm), 1)
 
-    # Inter-cluster kNN bridge counts and mean |r|
     if edges.shape[0] > 0:
         ca = membership[edges[:, 0]]
         cb = membership[edges[:, 1]]
@@ -608,7 +724,6 @@ def build_ic_map(
         bridges_n = np.empty(0, dtype=np.int64)
         bridges_mean_r = np.empty(0, dtype=np.float64)
 
-    # Per-cluster summary statistics (size, run coverage, intra |r|, FA2 centroid)
     cluster_sizes = np.bincount(membership, minlength=n_clusters).astype(np.int64)
     cluster_n_runs = np.zeros(n_clusters, dtype=np.int64)
     cluster_intra_r = np.full(n_clusters, np.nan, dtype=np.float64)
@@ -620,53 +735,6 @@ def build_ic_map(
         if idx.size > 1:
             sub = R[np.ix_(idx, idx)]
             cluster_intra_r[c] = float((sub.sum() - idx.size) / (idx.size * (idx.size - 1)))
-
-    # Connected-component groups & subspace span recovery
-    supported = np.asarray(effective_support, dtype=np.float64) >= float(min_support)
-    cc_groups = connected_component_groups(
-        n_clusters,
-        home_cluster,
-        bridges_a,
-        bridges_b,
-        bridges_n,
-        supported=supported,
-        bridge_min_edges=min_b,
-    )
-
-    records = []
-    chosen: list[dict | None] = [None] * r
-    if cc_groups:
-        rec_spans = group_recovery(
-            reference, refits, [g["members"] for g in cc_groups], gate=group_gate, use_gpu=use_gpu
-        )
-        for cc, span in zip(cc_groups, rec_spans):
-            merged = {
-                **span,
-                "clusters": cc["clusters"],
-                "bridge_edges": cc["bridge_edges"],
-            }
-            records.append(merged)
-            for m in merged["members"]:
-                if chosen[m] is None or merged["worst"] > chosen[m]["worst"]:
-                    chosen[m] = merged
-
-    max_below = float(max_below_fraction) * B + 1e-12
-    matched_r = np.asarray(bootstrap_matched_r, dtype=np.float64)
-    if matched_r.ndim == 2:
-        axis_below = (matched_r < group_gate).sum(axis=0)
-    else:
-        axis_below = np.where(matched_r < group_gate, B, 0)
-
-    verdict = []
-    for k in range(r):
-        if not supported[k]:
-            verdict.append("low support")
-        elif axis_below[k] <= max_below:
-            verdict.append("axis")
-        elif chosen[k] is not None and chosen[k]["below_gate"] <= max_below:
-            verdict.append("group")
-        else:
-            verdict.append("unresolved")
 
     ic_map = {
         "n_runs": int(B),
@@ -697,16 +765,84 @@ def build_ic_map(
             "seed": int(seed),
         },
     }
-    groups_res = {
-        "mode": "ic_map",
-        "gate": float(group_gate),
-        "max_below_fraction": float(max_below_fraction),
-        "n_runs": int(B),
-        "bridge_min_edges": int(min_b),
-        "records": records,
-        "group_of": [None if g is None else list(g["members"]) for g in chosen],
-        "group_worst": np.array([np.nan if g is None else g["worst"] for g in chosen]),
-        "group_below_gate": np.array([-1 if g is None else g["below_gate"] for g in chosen]),
-        "verdict": np.array(verdict, dtype=object),
-    }
+
+    if not score_groups:
+        return ic_map, None
+
+    supported = np.asarray(effective_support, dtype=np.float64) >= float(min_support)
+    cc_groups = connected_component_groups(
+        n_clusters,
+        home_cluster,
+        bridges_a,
+        bridges_b,
+        bridges_n,
+        supported=supported,
+        bridge_min_edges=min_b,
+    )
+
+    max_below = float(max_below_fraction) * B + 1e-12
+    records: list[dict] = []
+    chosen: list[dict | None] = [None] * r
+    if cc_groups:
+        rec_spans = group_recovery(
+            reference,
+            refit_activities,
+            [g["members"] for g in cc_groups],
+            gate=group_gate,
+            use_gpu=use_gpu,
+        )
+        for cc, span in zip(cc_groups, rec_spans):
+            # Under feature bootstraps every refit spans the exact same fixed r-D PCA
+            # subspace, so a group spanning all r components recovers min_sv == 1 trivially.
+            is_full_span = bootstrap_axis == "features" and len(span["members"]) >= r
+            merged = {
+                **span,
+                "clusters": cc["clusters"],
+                "bridge_edges": cc["bridge_edges"],
+                "full_span": is_full_span,
+            }
+            records.append(merged)
+            for m in merged["members"]:
+                cur = chosen[m]
+                if cur is None:
+                    chosen[m] = merged
+                else:
+                    cur_pass = (not cur["full_span"]) and cur["below_gate"] <= max_below
+                    new_pass = (not merged["full_span"]) and merged["below_gate"] <= max_below
+                    if (new_pass and not cur_pass) or (
+                        new_pass == cur_pass and merged["worst"] > cur["worst"]
+                    ):
+                        chosen[m] = merged
+
+    matched_r = np.asarray(bootstrap_matched_r, dtype=np.float64)
+    if matched_r.ndim == 2:
+        axis_below = (matched_r < group_gate).sum(axis=0)
+    else:
+        axis_below = np.where(matched_r < group_gate, B, 0)
+
+    verdict: list[str] = []
+    for k in range(r):
+        if not supported[k]:
+            verdict.append("low support")
+        elif axis_below[k] <= max_below:
+            verdict.append("axis")
+        elif (
+            chosen[k] is not None
+            and not chosen[k]["full_span"]
+            and chosen[k]["below_gate"] <= max_below
+        ):
+            verdict.append("group")
+        else:
+            verdict.append("unresolved")
+
+    groups_res = pack_groups_result(
+        mode="ic_map",
+        gate=group_gate,
+        max_below_fraction=max_below_fraction,
+        n_runs=B,
+        records=records,
+        chosen=chosen,
+        verdict=verdict,
+        bridge_min_edges=min_b,
+    )
     return ic_map, groups_res

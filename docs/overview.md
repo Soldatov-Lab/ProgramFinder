@@ -232,7 +232,7 @@ scATAC-seq) and **paired multi-modal** (RNA + ATAC Multiome) count matrices:
   <text x="26" y="405" class="pf-s-title">Chromosome-scale dosage read-outs</text>
   <text x="26" y="423" class="pf-s-fn-sm">tl.genomic_autocorr · tl.chromosome_effects</text>
   <text x="26" y="439" class="pf-s-fn-sm">tl.copy_number_routes · tl.genome_profiles</text>
-  <text x="26" y="458" class="pf-s-sub">Runs on joint/ATAC loadings using coordinates from Step 1</text>
+  <text x="26" y="458" class="pf-s-sub">Slice ATAC loadings &amp; attach pf_chrom / pf_mid from Step 1</text>
 
   <rect x="412" y="358" width="434" height="116" rx="7" class="pf-s-opt"/>
   <rect x="424" y="368" width="256" height="18" rx="9" class="pf-s-pill-opt"/>
@@ -242,7 +242,7 @@ scATAC-seq) and **paired multi-modal** (RNA + ATAC Multiome) count matrices:
   <text x="424" y="439" class="pf-s-fn-sm">pl.stability_map · get.stability_table · get.stability_groups</text>
   <text x="424" y="458" class="pf-s-sub">Replays balanced modality weights; pass adatas= for cell bootstraps</text>
 </svg>
-<figcaption><strong>Multi-modal workflow (paired RNA + ATAC).</strong> Adds per-modality residual nulls, zero-prior MCV modality weighting (<code>w*</code>), 1 Mb alternating ATAC block splits across rank selection and validation, modality-balanced JADE, and pooled RNA + ATAC pole support. The optional stability branch replays balanced modality weights (stratifying feature bootstraps per modality, or resampling aligned nuclei when <code>bootstrap_axis="cells"</code>); genomic dosage read-outs reuse ATAC coordinates from Step 1.</figcaption>
+<figcaption><strong>Multi-modal workflow (paired RNA + ATAC).</strong> Adds per-modality residual nulls, zero-prior MCV modality weighting (<code>w*</code>), 1 Mb alternating ATAC block splits across rank selection and validation, modality-balanced JADE, and pooled RNA + ATAC pole support. The optional stability branch replays balanced modality weights (stratifying feature bootstraps per modality, or resampling aligned nuclei when <code>bootstrap_axis="cells"</code>); for genomic dosage read-outs, slice the ATAC block of <code>joint</code> and attach its <code>pf_chrom</code> / <code>pf_mid</code> coordinates from Step 1.</figcaption>
 </figure>
 ```
 
@@ -260,7 +260,7 @@ scATAC-seq) and **paired multi-modal** (RNA + ATAC Multiome) count matrices:
 | **Pole classification** | {func}`~programfinder.tl.classify_poles` | {func}`~programfinder.tl.classify_poles` *(pooled)* | Orientation, `one_tail` / `one_tail_repressed` / `two_tail_axis` calls | {doc}`methods/pole_classification` |
 | **Targets & UMAP** | {func}`~programfinder.get.pole_table`, {func}`~programfinder.get.program_features` | Same *(per modality)* + `sc.tl.umap` on `X_pf_joint_pca` | Oriented primary/repressed feature lists, pole plots, UMAP | {doc}`tutorials/index` |
 | **Bootstrap IC map** *(opt.)* | {func}`~programfinder.tl.gica_stability`, {func}`~programfinder.pl.stability_map` | Same *(pass `adatas=` for cell bootstraps)* | Feature/cell refits → `|r|` kNN → Leiden → FA2 → `axis` vs. `group` | {doc}`methods/gica_and_stability` |
-| **Genomic / CNV** *(opt., ATAC)* | {func}`~programfinder.tl.genomic_autocorr`, `copy_number_routes`, `genome_profiles` | Same *(using ATAC coordinates from Step 1)* | Chromosome/arm dosage routes and TV-segmented genome profiles | {doc}`methods/validation_and_genomics` |
+| **Genomic / CNV** *(opt., ATAC)* | {func}`~programfinder.tl.genomic_autocorr`, `copy_number_routes`, `genome_profiles` | Same *(on ATAC slice with `pf_chrom` / `pf_mid` attached)* | Chromosome/arm dosage routes and TV-segmented genome profiles | {doc}`methods/validation_and_genomics` |
 
 ---
 

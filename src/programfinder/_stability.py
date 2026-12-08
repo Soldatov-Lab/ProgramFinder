@@ -309,6 +309,11 @@ def cell_bootstrap_stability(
     for b in range(int(n_bootstraps)):
         cell_idx = rng.integers(0, n_cells, size=n_cells)
         alt = np.asarray(refit_fn(cell_idx, int(seed) + b + 1), dtype=np.float64)
+        if alt.shape != reference.shape:
+            raise RuntimeError(
+                f"cell bootstrap draw {b} returned activities of shape {alt.shape}, "
+                f"expected {reference.shape} (rank-deficient PCA/ICA draw)"
+            )
         i, j, corr = matched_columns(reference, alt)
         worst[i] = np.minimum(worst[i], corr)
         medians.append(float(np.median(corr)))
@@ -359,16 +364,25 @@ def group_recovery(reference, refit_activities, groups, *, gate=0.9, use_gpu=Tru
     ``median``, ``below_gate`` (refits under ``gate``).
     """
     xp, _ = array_module(use_gpu)
+    r = np.asarray(reference).shape[1]
     groups = [list(map(int, g)) for g in groups]
+    for g in groups:
+        if len(g) == 0:
+            raise ValueError("each group must contain at least one component index")
+        if len(set(g)) != len(g):
+            raise ValueError(f"group {g!r} contains duplicate component indices")
+        if min(g) < 0 or max(g) >= r:
+            raise IndexError(f"group {g!r} out of range for r={r}")
     ref = xp.asarray(np.asarray(reference, np.float64))
-    q_ref = {tuple(g): _orthonormal(ref[:, g], xp) for g in groups}
-    values = {tuple(g): [] for g in groups}
+    uniq_keys = list(dict.fromkeys(tuple(g) for g in groups))
+    q_ref = {key: _orthonormal(ref[:, list(key)], xp) for key in uniq_keys}
+    values = {key: [] for key in uniq_keys}
     for b in range(len(refit_activities)):
         alt = xp.asarray(np.asarray(refit_activities[b], np.float64))
-        for g in groups:
-            qb = _orthonormal(alt[:, g], xp)
-            sv = xp.linalg.svd(q_ref[tuple(g)].T @ qb, compute_uv=False)
-            values[tuple(g)].append(float(sv.min()))
+        for key in uniq_keys:
+            qb = _orthonormal(alt[:, list(key)], xp)
+            sv = xp.linalg.svd(q_ref[key].T @ qb, compute_uv=False)
+            values[key].append(float(sv.min()))
     records = []
     for g in groups:
         v = np.asarray(values[tuple(g)])

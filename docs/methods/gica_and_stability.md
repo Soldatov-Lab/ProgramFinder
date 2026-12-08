@@ -1,4 +1,4 @@
-# Feature-space ICA, dependence & stability
+# Feature-space ICA & bootstrap stability
 
 Principal components span the reproducible cellular subspace, but their axes
 are constrained to be orthogonal and typically mix multiple biological programs.
