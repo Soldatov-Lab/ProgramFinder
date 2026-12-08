@@ -39,6 +39,7 @@ methods/rank_selection
 methods/multimodal
 methods/gica_and_stability
 methods/validation_and_genomics
+methods/pole_classification
 ```
 
 ## Topic guides
@@ -92,9 +93,18 @@ bootstrap, split-half, and subspace-span stability (`tl.gica_stability`).
 :shadow: none
 
 Leak-free `cv_folds=2` feature-split joint GLM screening and target discovery
-(`tl.feature_split_glm`), pole classification and orientation
-(`tl.classify_poles`), plus chromosome-scale dosage and TV segmentation
+(`tl.feature_split_glm`), plus chromosome-scale dosage and TV segmentation
 read-outs (`tl.genomic_*`).
+:::
+
+:::{grid-item-card} {fas}`arrows-left-right` Pole classification & orientation
+:link: methods/pole_classification
+:link-type: doc
+:shadow: none
+
+Visual schematics and math for MAD-`z` tail reach, bootstrap orientation,
+FWL within-sample rescaling, and view-time architecture calls
+(`tl.classify_poles`).
 :::
 
 ::::

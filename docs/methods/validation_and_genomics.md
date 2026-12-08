@@ -2,13 +2,13 @@
 
 After fitting PCA and gICA at the selected rank $r^*$, ProgramFinder provides
 **leak-free feature-split joint GLMs** ({func}`~programfinder.tl.feature_split_glm`)
-to validate every program and discover its target genes/peaks,
-**pole classification & orientation** ({func}`~programfinder.tl.classify_poles`)
-to distinguish one-tail, repressed, and bipolar axes, plus
+to validate every program and discover its target genes/peaks, plus
 **chromosome-scale dosage read-outs** ({func}`~programfinder.tl.genomic_autocorr`,
 {func}`~programfinder.tl.chromosome_effects`,
 {func}`~programfinder.tl.copy_number_routes`,
 {func}`~programfinder.tl.genome_profiles`) for ATAC and multiome cohorts.
+For post-GLM tail geometry, canonical orientation, and per-pole architecture
+classification, see {doc}`pole_classification`.
 
 ## Feature-split joint GLM (`tl.feature_split_glm`)
 
@@ -259,47 +259,11 @@ summaries, not formal statistical tests of DNA copy number):
 
 ---
 
-## Pole classification & orientation (`tl.classify_poles`)
+## Next step: Pole classification & orientation
 
-ICA components are defined only up to sign, and their biological geometry falls
-into distinct regimes: two opposing cell states (`two_tail_axis`), one active
-cell state that also represses an opposing gene/peak set (`one_tail_repressed`),
-a single active state with no coherent opposite pole (`one_tail`), or
-sample-confounded (`unassessable_sample`) / unsupported (`unconfirmed`) axes
-(and `symmetric` in cell-only mode when neither pole clears the tail reach cut
-or `orientation == 0` fails the two-tail check).
-
-{func}`~programfinder.tl.classify_poles` runs strictly on CPU after
-{func}`~programfinder.tl.gica` (and optionally
-{func}`~programfinder.tl.feature_split_glm`, auto-discovering unimodal or
-multimodal GLM keys) without mutating `X_pf_gica`:
-
-1. **Cell-space tail geometry & orientation:** standardises each IC by its
-   median and MAD ($z = (a - \operatorname{med}) / (1.4826\,\operatorname{MAD})$),
-   computes one-sided quantile reaches $r_+ = \max(Q_{1-q}(z), 0)$ and
-   $r_- = \max(-Q_q(z), 0)$ (default $q = 0.01$, where $\mathcal{N}(0, 1)$
-   reaches $2.33$ on both sides), their bounded symmetry ratio
-   $\text{tail\_symmetry} = \min(r_+, r_-) / \max(r_+, r_-)$, and a cell-level
-   bootstrap orientation $\in \{+1, 0, -1\}$. When `sample_key` is present, it
-   also records `between_sample_share` and the top-1 sample's share of tail
-   cells (`top_sample_tail_share`, evaluated on the oriented tail when
-   `orientation != 0` and on $|z| > z_{\text{thresh}}$ when `orientation == 0`).
-2. **Per-pole within-sample feature support:** rescales sample-fixed-effect
-   GLM coefficients back to 1 within-sample SD via Frisch–Waugh–Lovell
-   ($\hat{\beta}_{\text{within}} = \hat{\beta}\sqrt{1 - b_k}$, using the
-   full-activity `between_sample_share` $b_k$ as a single-factor unit
-   conversion), then summarises each pole by its significant feature count
-   `n_sig`, squared-loading-weighted median `beta_within`, and weighted
-   confirmation fraction `conf_top` over the top `m_top` loaded fitted features.
-3. **View-time architecture & oriented features:**
-   {func}`~programfinder.get.pole_table` turns the stored continuous statistics
-   into transparent, threshold-overridable architecture labels (defaults:
-   `min_tail_symmetry=0.70`, `min_beta_within=0.055`, `min_conf=0.40`,
-   `min_n_sig=10`, `sample_level_share=0.80`; cell-only mode additionally
-   requires `min_tail_reach=2.50` at $q=0.01$, whereas GLM mode relies on
-   feature support unless `min_tail_reach` is passed explicitly).
-   {func}`~programfinder.get.program_features` extracts oriented primary or
-   repressed feature lists, and {func}`~programfinder.pl.pole_summary` /
-   {func}`~programfinder.pl.pole_diagnostics` render cohort-wide and
-   per-component cell-density + loading-vs-$\hat{\beta}_{\text{within}}$
-   diagnostics.
+Once {func}`~programfinder.tl.feature_split_glm` has validated the extracted
+components, see {doc}`pole_classification` for how
+{func}`~programfinder.tl.classify_poles` determines non-destructive canonical
+sign orientation, FWL-rescaled per-pole feature support, and view-time
+architecture calls (`two_tail_axis`, `one_tail_repressed`, `one_tail`,
+`unassessable_sample`, `unconfirmed`).
