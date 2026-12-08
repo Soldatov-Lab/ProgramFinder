@@ -84,3 +84,40 @@ def test_gpu_and_cpu_agree():
     _, U_gpu, src_gpu, diag = _jade.jade(X, use_gpu=True)
     assert diag["device"] == "gpu"
     assert _matched_abs_corr(src_cpu, src_gpu).min() > 0.9999
+
+
+def test_cumulant_matrices_matches_fourth_order_definition():
+    rng = np.random.default_rng(7)
+    m, n_obs = 5, 2500
+    z = rng.laplace(size=(m, n_obs))
+    stack = _jade.cumulant_matrices(z, np)
+    r = (z @ z.T) / n_obs
+    pi, pj = np.tril_indices(m)
+    ref = np.empty_like(stack)
+    for k, (i, j) in enumerate(zip(pi, pj)):
+        zij = z[i] * z[j]
+        c = ((zij[None, :] * z) @ z.T) / n_obs
+        c -= r[i, j] * r + np.outer(r[:, i], r[:, j]) + np.outer(r[:, j], r[:, i])
+        if i != j:
+            c *= np.sqrt(2.0)
+        ref[k] = c
+    np.testing.assert_allclose(stack, ref, atol=1e-12, rtol=1e-12)
+
+
+@requires_gpu
+def test_gpu_cumulants_and_jacobi_match_cpu_exact_and_edge_cases():
+    import cupy as cp
+
+    for m in (1, 7):
+        X, _ = _planted(seed=3 + m, m=m, T=4000)
+        W, centred = _jade.whiten(X)
+        z_cpu = W @ centred
+        s_cpu = _jade.cumulant_matrices(z_cpu, np)
+        s_gpu = _jade.cumulant_matrices(cp.asarray(z_cpu), cp)
+        np.testing.assert_allclose(cp.asnumpy(s_gpu), s_cpu, atol=1e-12, rtol=1e-12)
+
+        thr = 1.0 / np.sqrt(z_cpu.shape[1]) / 100.0
+        rot_cpu, diag_cpu = _jade.joint_diagonalise(s_cpu.copy(), m, thr, 200, np)
+        rot_gpu, diag_gpu = _jade.joint_diagonalise(s_gpu.copy(), m, thr, 200, cp)
+        assert diag_cpu["converged"] and diag_gpu["converged"]
+        np.testing.assert_allclose(cp.asnumpy(rot_gpu), rot_cpu, atol=1e-10, rtol=1e-10)

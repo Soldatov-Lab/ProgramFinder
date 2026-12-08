@@ -476,3 +476,34 @@ def test_feature_split_glm_gpu_matches_cpu(planted_nb):
     np.testing.assert_allclose(tc["r_ab"], tg["r_ab"], rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(tc["n_sig"], tg["n_sig"])
     np.testing.assert_allclose(tc["glm_frac"], tg["glm_frac"], atol=1e-5)
+
+
+def test_csr_column_slicing_and_fold_counts_match_csc():
+    rng = np.random.default_rng(42)
+    raw = sparse.random(120, 80, density=0.12, format="lil", random_state=rng, dtype=np.float32)
+    raw[5, :] = 0
+    Y_csr = raw.tocsr()
+    Y_csr.data = np.floor(Y_csr.data * 5.0).astype(np.float32)  # includes explicit zeros
+    Y_csc = Y_csr.tocsc()
+    Y_csc.sum_duplicates()
+    Y_csc.eliminate_zeros()
+
+    chunk_ids = np.array([0, 7, 15, 42, 79], dtype=np.int64)
+    sub_from_csr = _feature_split._slice_columns_csc(Y_csr, chunk_ids)
+    sub_from_csc = _feature_split._slice_columns_csc(Y_csc, chunk_ids)
+    assert sparse.isspmatrix_csc(sub_from_csr)
+    np.testing.assert_array_equal(sub_from_csr.toarray(), sub_from_csc.toarray())
+    assert _feature_split._slice_columns_csc(Y_csr, np.array([], dtype=np.int64)).shape == (120, 0)
+
+    np.testing.assert_array_equal(tl_screen._col_nnz(Y_csr), tl_screen._col_nnz(Y_csc))
+
+    te_idx = np.arange(0, 120, 2)
+    Y_keep_csr, det_csr = tl_screen._slice_fold_counts(
+        Y_csr, te_idx, keep_csr=True, is_binomial=True
+    )
+    Y_to_csc, det_csc = tl_screen._slice_fold_counts(
+        Y_csr, te_idx, keep_csr=False, is_binomial=True
+    )
+    assert sparse.isspmatrix_csr(Y_keep_csr) and sparse.isspmatrix_csc(Y_to_csc)
+    np.testing.assert_array_equal(det_csr, det_csc)
+    assert float(Y_to_csc.data.max()) == 1.0 and float(Y_to_csc.data.min()) == 1.0

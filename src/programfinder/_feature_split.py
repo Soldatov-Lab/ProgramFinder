@@ -261,6 +261,32 @@ def project_feature_halves(
     return proj[:, :max_r], proj[:, max_r:]
 
 
+def _slice_columns_csc(Y, chunk_ids: np.ndarray) -> sparse.csc_matrix:
+    """Extract ``Y[:, chunk_ids]`` as float32 CSC without converting all columns of a large CSR."""
+    if sparse.isspmatrix_csc(Y):
+        sub = Y[:, chunk_ids]
+        return sub if sub.dtype == np.float32 else sub.astype(np.float32)
+    if sparse.isspmatrix_csr(Y):
+        col_map = np.full(Y.shape[1], -1, dtype=np.int32)
+        col_map[chunk_ids] = np.arange(chunk_ids.size, dtype=np.int32)
+        mapped = col_map[Y.indices]
+        keep = mapped >= 0
+        csum = np.empty(Y.indices.size + 1, dtype=np.int64)
+        csum[0] = 0
+        np.cumsum(keep, out=csum[1:])
+        new_indptr = csum[Y.indptr]
+        sub_csr = sparse.csr_matrix(
+            (np.asarray(Y.data[keep], dtype=np.float32), mapped[keep], new_indptr),
+            shape=(Y.shape[0], chunk_ids.size),
+            dtype=np.float32,
+        )
+        out = sub_csr.tocsc()
+        if not out.has_canonical_format:
+            out.sum_duplicates()
+        return out
+    return sparse.csc_matrix(Y, dtype=np.float32)[:, chunk_ids]
+
+
 def _dispersion_for_chunk(dispersion, chunk_ids: np.ndarray, n_feat: int):
     if dispersion is None or isinstance(dispersion, str):
         return dispersion
@@ -339,18 +365,7 @@ def fit_feature_split_glm(
     n_base = base.shape[1]
     cols = slice(n_base, n_base + K)
 
-    # Keep Y_csc on host so only active feature chunks are uploaded to GPU
-    Y_csc = sparse.csc_matrix(Y, dtype=np.float32)
-    if family == "binomial":
-        Y_csc = Y_csc.copy()
-        Y_csc.data = (Y_csc.data > 0).astype(np.float32)
-        Y_csc.eliminate_zeros()
-
-    cp = cusp = None
-    if dev == "gpu":
-        import cupy as cp
-        import cupyx.scipy.sparse as cusp
-
+    # Keep Y on host without full CSC conversion when slicing a small CSR subset (e.g. top_union)
     use_subset = feature_indices is not None
     if use_subset:
         target_feats = np.asarray(sorted({int(f) for f in feature_indices}), dtype=np.int64)
@@ -358,6 +373,18 @@ def fit_feature_split_glm(
     else:
         target_feats = np.flatnonzero(tested).astype(np.int64)
         n_genome = int(target_feats.size)
+
+    if sparse.isspmatrix_csc(Y) and Y.dtype == np.float32:
+        Y_host = Y
+    elif sparse.isspmatrix_csr(Y) and target_feats.size * 2 < n_feat:
+        Y_host = Y
+    else:
+        Y_host = sparse.csc_matrix(Y, dtype=np.float32)
+
+    cp = cusp = None
+    if dev == "gpu":
+        import cupy as cp
+        import cupyx.scipy.sparse as cusp
 
     fam_kw: dict = {"family": family, "device": dev, "max_iter": int(max_iter), "tol": float(tol)}
     if family == "binomial":
@@ -412,7 +439,13 @@ def fit_feature_split_glm(
         for start in range(0, feats_h.size, step):
             stop = min(start + step, feats_h.size)
             chunk_ids = feats_h[start:stop]
-            Y_chunk_host = Y_csc[:, chunk_ids]
+            Y_chunk_host = _slice_columns_csc(Y_host, chunk_ids)
+            if family == "binomial" and Y_chunk_host.nnz:
+                d_min, d_max = float(Y_chunk_host.data.min()), float(Y_chunk_host.data.max())
+                if d_min <= 0.0 or d_max != 1.0:
+                    Y_chunk_host = Y_chunk_host.copy()
+                    Y_chunk_host.data = (Y_chunk_host.data > 0).astype(np.float32)
+                    Y_chunk_host.eliminate_zeros()
             Y_chunk = cusp.csc_matrix(Y_chunk_host) if dev == "gpu" else Y_chunk_host
             kw = dict(fam_kw)
             if family == "nb":

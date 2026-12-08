@@ -416,9 +416,12 @@ def _run_feature_split_rank_screen(
     )
 
     use_layer = res_spec["layer"] if layer is None else layer
-    Y_csc = sparse.csc_matrix(_counts(adata, use_layer), dtype=np.float32, copy=True)
-    Y_csc.sum_duplicates()
-    Y_csc.eliminate_zeros()
+    raw_u = _counts(adata, use_layer)
+    Y_csr = (
+        raw_u
+        if (sparse.isspmatrix_csr(raw_u) and raw_u.dtype == np.float32)
+        else sparse.csr_matrix(raw_u, dtype=np.float32)
+    )
 
     min_nuc = (
         (min(100, max(1, n_obs // 20)) if fam == "nb" else 0)
@@ -436,7 +439,7 @@ def _run_feature_split_rank_screen(
     elif f"{residual_key}_depth" in adata.obs:
         depth = np.asarray(adata.obs[f"{residual_key}_depth"], dtype=np.float64)
     else:
-        depth = np.maximum(np.asarray(Y_csc.sum(axis=1)).ravel().astype(np.float64), 1.0)
+        depth = np.maximum(np.asarray(Y_csr.sum(axis=1)).ravel().astype(np.float64), 1.0)
 
     u_spec = tl_joint._resolve_modality_spec(adata, residual_key=residual_key)
     if layer is not None:
@@ -461,11 +464,15 @@ def _run_feature_split_rank_screen(
     if can_reuse:
         scores_full, comps_full = _span(adata, use_key, max_r)
     else:
-        op_full = tl_joint._fit_centred_operator(
-            u_spec["counts"], u_spec["depth"],
-            model=u_spec["model"], residual=u_spec["residual"], clip=u_spec["clip"],
-            depth_bins=u_spec["depth_bins"], block_size=u_spec["block_size"],
-            dispersion=u_spec["dispersion"], device=dev, return_frozen=False,
+        op_full = (
+            _pca.CentredOperator(residual_operator(adata, key=residual_key, device=dev))
+            if layer is None
+            else tl_joint._fit_centred_operator(
+                u_spec["counts"], u_spec["depth"],
+                model=u_spec["model"], residual=u_spec["residual"], clip=u_spec["clip"],
+                depth_bins=u_spec["depth_bins"], block_size=u_spec["block_size"],
+                dispersion=u_spec["dispersion"], device=dev, return_frozen=False,
+            )
         )
         pca_full = _pca.randomized_pca(
             op_full, max_r, oversample=oversample, n_power=n_power,
@@ -506,10 +513,9 @@ def _run_feature_split_rank_screen(
         del op_te
         tl_joint._free_gpu(dev)
 
-        Y_te = Y_csc[te_idx].tocsc()
-        Y_te.sum_duplicates()
-        Y_te.eliminate_zeros()
-        det_te = np.diff(Y_te.indptr)
+        Y_te, det_te = _slice_fold_counts(
+            Y_csr, te_idx, keep_csr=(scope == "top_union"), is_binomial=(fam == "binomial")
+        )
         min_nuc_f = (
             0 if min_nuc == 0 else max(1, round(min_nuc * (te_idx.size / float(n_obs))))
         )
@@ -696,7 +702,7 @@ def _run_feature_split_rank_screen(
         "min_hits": int(min_hits),
         "null": bool(null),
     }
-    del fold_cache, scores_full, comps_full, Y_csc, prev_activities
+    del fold_cache, scores_full, comps_full, Y_csr, prev_activities
     tl_joint._free_gpu(dev)
     return per_rank, summary_arrays, glm_plateau_rank, glm_n_plateau, glm_params
 
@@ -1105,7 +1111,7 @@ def joint_rank_screen(
     mod_specs = {}
     mask_a_map = {}
     used_split_modes = {}
-    Y_csc_map = {}
+    Y_csr_map = {}
     glm_depth_map = {}
     fam_map, link_map, disp_map, min_nuc_map, fit_fn_map = {}, {}, {}, {}, {}
 
@@ -1158,10 +1164,12 @@ def joint_rank_screen(
         used_split_modes[m] = used_sm_m
 
         use_layer_m = res_spec_m["layer"] if layer_map[m] is None else layer_map[m]
-        Y_m = sparse.csc_matrix(_counts(ad_m, use_layer_m), dtype=np.float32, copy=True)
-        Y_m.sum_duplicates()
-        Y_m.eliminate_zeros()
-        Y_csc_map[m] = Y_m
+        raw_m = _counts(ad_m, use_layer_m)
+        Y_csr_map[m] = (
+            raw_m
+            if (sparse.isspmatrix_csr(raw_m) and raw_m.dtype == np.float32)
+            else sparse.csr_matrix(raw_m, dtype=np.float32)
+        )
 
         if depth_key_map[m] is not None:
             glm_depth_map[m] = np.asarray(
@@ -1189,14 +1197,18 @@ def joint_rank_screen(
             device=dev,
         )
 
-    # 1. Full-cohort weighted joint PCA once at max_r (for consistent IC slot alignment & is_new)
+    # 1. Full-cohort weighted joint PCA once at max_r (reuse stored null when layer not overridden)
     full_blocks = {
-        m: tl_joint._fit_centred_operator(
-            mod_specs[m]["counts"], mod_specs[m]["depth"],
-            model=mod_specs[m]["model"], residual=mod_specs[m]["residual"],
-            clip=mod_specs[m]["clip"], depth_bins=mod_specs[m]["depth_bins"],
-            block_size=mod_specs[m]["block_size"], dispersion=mod_specs[m]["dispersion"],
-            device=dev, return_frozen=False,
+        m: (
+            _pca.CentredOperator(residual_operator(adatas[m], key=rk_map[m], device=dev))
+            if layer_map[m] is None
+            else tl_joint._fit_centred_operator(
+                mod_specs[m]["counts"], mod_specs[m]["depth"],
+                model=mod_specs[m]["model"], residual=mod_specs[m]["residual"],
+                clip=mod_specs[m]["clip"], depth_bins=mod_specs[m]["depth_bins"],
+                block_size=mod_specs[m]["block_size"], dispersion=mod_specs[m]["dispersion"],
+                device=dev, return_frozen=False,
+            )
         )
         for m in mod_names
     }
@@ -1306,10 +1318,9 @@ def joint_rank_screen(
             Q_a_map[m] = wm * qa_m
             Q_b_map[m] = wm * qb_m
 
-            Y_te_m = Y_csc_map[m][te_idx].tocsc()
-            Y_te_m.sum_duplicates()
-            Y_te_m.eliminate_zeros()
-            det_te_m = np.diff(Y_te_m.indptr)
+            Y_te_m, det_te_m = _slice_fold_counts(
+                Y_csr_map[m], te_idx, keep_csr=(scope == "top_union"), is_binomial=(fam_map[m] == "binomial")
+            )
             mn_m = min_nuc_map[m]
             min_nuc_f = 0 if mn_m == 0 else max(1, round(mn_m * (te_idx.size / float(n_obs))))
             tf_m = det_te_m >= min_nuc_f
@@ -1587,7 +1598,7 @@ def joint_rank_screen(
         "runtime_s": round(time.time() - started, 2),
     }
 
-    del fold_cache, scores_full, comps_full, Y_csc_map, prev_activities
+    del fold_cache, scores_full, comps_full, Y_csr_map, prev_activities
     tl_joint._free_gpu(dev)
 
     if target is not None:
@@ -1648,6 +1659,33 @@ def _resolve_split_mask(
     rng = np.random.default_rng(int(seed))
     mask = rng.permutation(n_feat) < (n_feat // 2)
     return mask, "random"
+
+
+def _col_nnz(Y) -> np.ndarray:
+    """Per-column non-zero cell counts without forcing a full CSR->CSC transpose."""
+    if sparse.isspmatrix_csc(Y):
+        return np.diff(Y.indptr)
+    if not Y.has_canonical_format:
+        Y.sum_duplicates()
+    nz = Y.indices[Y.data != 0] if Y.nnz else np.empty(0, dtype=np.int32)
+    return np.bincount(nz, minlength=Y.shape[1])
+
+
+def _slice_fold_counts(Y_csr: sparse.csr_matrix, te_idx: np.ndarray, *, keep_csr: bool, is_binomial: bool):
+    """Slice held-out fold rows from CSR; keep CSR when subsetting columns (top_union)."""
+    Y_te = Y_csr[te_idx]
+    if keep_csr:
+        if not Y_te.has_canonical_format:
+            Y_te.sum_duplicates()
+        return Y_te, _col_nnz(Y_te)
+    Y_te = Y_te.tocsc()
+    Y_te.sum_duplicates()
+    if is_binomial and Y_te.nnz:
+        d_min, d_max = float(Y_te.data.min()), float(Y_te.data.max())
+        if d_min <= 0.0 or d_max != 1.0:
+            Y_te.data = (Y_te.data > 0).astype(np.float32)
+    Y_te.eliminate_zeros()
+    return Y_te, np.diff(Y_te.indptr)
 
 
 def _select_top_union(loadings: np.ndarray, tested_idx: np.ndarray, m_union: int) -> np.ndarray:
@@ -2044,6 +2082,8 @@ def _run_feature_split_glm_cv(
         raise ValueError(f"null_max_features must be >= 1, got {null_max_features!r}")
 
     tested_union = np.zeros(Y_csc.shape[1], dtype=bool)
+    Y_csr = Y_csc if sparse.isspmatrix_csr(Y_csc) else Y_csc.tocsr()
+    is_binom = fit_fn.keywords.get("family") == "binomial"
     fold_glms, fold_null_glms = [], []
     fold_r_ab, fold_r_ab_mod, fold_train_r = [], [], []
     fold_n_sig, fold_glm_frac = [], []
@@ -2060,10 +2100,9 @@ def _run_feature_split_glm_cv(
             pca_samples=pca_samples, seed=seed, dev=dev,
         )
 
-        Y_te = Y_csc[te_idx].tocsc()
-        Y_te.sum_duplicates()
-        Y_te.eliminate_zeros()
-        det_te = np.diff(Y_te.indptr)
+        Y_te, det_te = _slice_fold_counts(
+            Y_csr, te_idx, keep_csr=(scope == "top_union"), is_binomial=is_binom
+        )
         min_nuc_f = (
             0 if min_nuc == 0 else max(1, round(min_nuc * (te_idx.size / float(n_obs))))
         )
@@ -2404,7 +2443,7 @@ def feature_split_glm(
     elif f"{target_rk}_depth" in target_adata.obs:
         depth = np.asarray(target_adata.obs[f"{target_rk}_depth"], dtype=np.float64)
     else:
-        depth = np.maximum(np.asarray(Y_csc.sum(axis=1)).ravel().astype(np.float64), 1.0)
+        depth = np.maximum(np.asarray(Y_csr.sum(axis=1)).ravel().astype(np.float64), 1.0)
 
     samples = None
     if sample_key is not None:
