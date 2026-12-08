@@ -15,10 +15,9 @@ counts (AnnData)
   -> tl.joint_rank_scan    held-out feature-half prefix CCA vs. permutation null for joint PCA rank
   -> tl.joint_pca          matrix-free weighted stacked multi-modal randomized PCA
   -> tl.feature_split_glm  held-out feature-split joint GLM screen via cuglm (unimodal & joint RNA/ATAC)
-  -> tl.gica_stability     Jacobi schedules (jade) or restarts (picard), feature bootstraps, split halves
-  -> tl.gica_dependence    one-fit residual dependence between components: partners and proposed groups
-  -> tl.gica_stability(groups=...)   does a group's span come back where its axes do not
-  -> get.*                 labelled DataFrames of activities, loadings, reliability, rank screen
+  -> tl.classify_poles     tail geometry, orientation & per-pole within-sample GLM support
+  -> tl.gica_stability     schedules/restarts, feature or cell bootstraps -> IC |r| kNN / Leiden / FA2 map & bridge groups
+  -> get.*                 labelled DataFrames of activities, loadings, poles, stability, rank screen
 
 genomic read-outs of the loadings (pf.tl.genomic / pf.pl.genomic)
   -> pp.feature_coordinates   var["pf_chrom"], var["pf_mid"] from peak names or var columns
@@ -36,8 +35,8 @@ matrix runs on one GPU in device memory measured in hundreds of MB.
 ## Install
 
 ```bash
-python -m pip install -e '.[test,io,plot]'        # CPU
-python -m pip install -e '.[test,io,plot,gpu]'    # + cupy (CUDA 12)
+python -m pip install -e '.[test,graph,io,plot]'                # CPU
+python -m pip install -e '.[test,graph,io,plot,rapids-cu12]'    # + RAPIDS (CUDA 12; or rapids-cu13)
 pytest
 ```
 
@@ -63,15 +62,12 @@ pf.get.rank_screen_table(adata, scope="both")            # one row per rank
 pf.get.screen_table(adata, key="pf_rank_screen", rank=50)  # one row per IC at rank 50 (with is_new)
 pf.pl.rank_screen(adata, save="rank_screen.png")
 pf.tl.gica(adata, n_comps=50, contrast="jade")            # or contrast="picard" (CPU, needs .[picard])
-pf.tl.gica_stability(adata, schedules=range(1, 6), bootstraps=10,
+pf.tl.gica_stability(adata, schedules=range(1, 6), bootstraps=20, bootstrap_axis="features",
                      split_mask=pf.alternating_blocks(peak_midpoint_bp, 200_000, group=chrom))
 
-pf.get.stability_table(adata)        # per component: kurtosis, support, worst |r|, split-half |cos|
-
-# groups of components (independent subspaces): one fit proposes, refits decide
-pf.tl.gica_dependence(adata)                                   # uns["pf_gica"]["dependence"]
-pf.tl.gica_stability(adata, schedules=(), bootstraps=50, groups="partners")
-pf.get.stability_table(adata)        # + top_partner, group, group_worst_min_cancorr, verdict
+pf.get.stability_table(adata)        # per component: kurtosis, support, worst |r|, cluster, group, verdict
+pf.get.stability_groups(adata)       # connected-component groups & subspace span recovery
+pf.pl.stability_map(adata)           # ForceAtlas2 IC stability map with Leiden clusters & bridges
 pf.get.activities(adata)             # cells x components
 pf.get.loadings(adata)               # features x components
 

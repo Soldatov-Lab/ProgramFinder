@@ -52,39 +52,19 @@ summing to 1) to {func}`~programfinder.tl.gica`:
    `adata.uns[key]["diagnostics"]` so you can verify equal diagonalization
    weight across modalities.
 
-## Residual dependence & independent subspaces (`tl.gica_dependence`)
+## Bootstrap refits & IC stability map (`tl.gica_stability`)
 
 Under an independent-subspace model, JADE is a joint block-diagonalizer of the
 4th-order cumulants (Theis 2006). Components belonging to a shared multi-axis
 subspace cannot have their individual axes uniquely identified, even when the
-subspace itself is strongly reproducible—they leave residual pairwise
-dependence in a single fit.
-
-From one fitted basis, {func}`~programfinder.tl.gica_dependence` evaluates two
-pairwise dependence statistics on the whitened sources $s$:
-
-- **Energy correlation (`statistic="energy"`, default):**
-  $E_{ab} = \operatorname{corr}(s_a^2, s_b^2)$. Under a per-source feature
-  permutation null, the exact null mean is $0$ and variance is $1 / (G - 1)$
-  regardless of heavy tails, yielding a deterministic z-score
-
-  $$z_E = E \sqrt{G - 1}$$
-
-  free of finite-sample permutation variance.
-- **Residual cross-cumulant energy (`zD`):**
-  $D_{ab} = \sum_{i,j} \operatorname{cum}(s_a, s_b, s_i, s_j)^2$, referred to
-  `reps` sampled permutations (reported for inspection, not recommended for
-  partner ranking on heavy-tailed loadings).
-
-To avoid global-threshold chaining through hub components, candidate groups are
-proposed via a local **mutual top-`top_k`** rule among supported components
-with $z \ge z_{\min}$ (default `top_k=2`, `z_min=5.0`).
-
-## Reliability & subspace span recovery (`tl.gica_stability`)
+subspace itself is strongly reproducible—across resampled refits they rotate
+into one another rather than locking onto fixed individual directions.
 
 {func}`~programfinder.tl.gica_stability` combines cell-support, optimiser,
-resampling, and subspace checks (tabulated via
-{func}`~programfinder.get.stability_table`):
+bootstrap resampling, and **IC-graph connected-component** checks (tabulated via
+{func}`~programfinder.get.stability_table` and
+{func}`~programfinder.get.stability_groups`, and plotted with
+{func}`~programfinder.pl.stability_map`):
 
 - **Effective support:** Always computes the inverse participation ratio of
   each component's squared cell activities,
@@ -94,17 +74,38 @@ resampling, and subspace checks (tabulated via
   permuted Jacobi `schedules` for JADE, or runs random `restarts` for Picard.
   Components satisfying `worst_abs_r > stable_r` (default `0.99`) and
   `effective_support >= min_support` enter the `stable` mask.
-- **Feature bootstraps & fixed-whitening split halves (JADE):** `bootstraps`
-  refits (including whitening) on resampled features—stratified per modality
-  for balanced-JADE fits—while `split_mask` (e.g. `alternating_blocks` for
-  ATAC or a random split for RNA) fits both feature halves under the fixed
-  full-data whitening, propagating `modality_weights` automatically.
-- **Subspace span recovery (`groups`):** Passing `groups="partners"` (top 1–2
-  partners from {func}`~programfinder.tl.gica_dependence`),
-  `groups="dependence"`, or custom index lists evaluates each group's worst
-  smallest canonical correlation across feature-bootstrap refits against
-  `group_gate` (default `0.9`), assigning every component a clear `verdict`:
-  - `axis`: the individual axis is reproducible;
-  - `group`: the axis rotates inside a reproducible multi-component subspace;
-  - `unresolved`: neither the axis nor its proposed group reached `group_gate`;
-  - `low support`: below `min_support` cells.
+- **Bootstrap refits (`bootstraps > 0`, features or cells):**
+  - **`bootstrap_axis="features"` (default, fast, JADE):** resamples features
+    with replacement on the fixed rank-$r$ PCA loadings (stratified per modality
+    for balanced-JADE multiome fits) and refits whitening + JADE.
+  - **`bootstrap_axis="cells"` (JADE or Picard, unimodal or multiome):**
+    resamples cells with replacement, refits the residual null → centred PCA →
+    gICA per draw, and projects the full cohort through each refit's loadings so
+    all `B * r` refit ICs share the same cell vector (pass `adatas={"rna": rna,
+    "atac": atac}` for joint multiome fits).
+- **Fixed-whitening split halves (JADE):** `split_mask` (e.g.
+  `alternating_blocks` for ATAC or a random split for RNA) fits both feature
+  halves under the fixed full-data whitening, propagating `modality_weights`
+  automatically.
+- **IC `|r|` kNN → Leiden → ForceAtlas2 → connected components (`build_map=True`):**
+  Every refit IC across the `B` bootstrap runs is treated as a node (`B * r`
+  nodes total):
+  1. Build the undirected union `k`-NN graph (`n_neighbors=15`) weighted by
+     `|Pearson r|` of cell activities across runs.
+  2. Cluster recurring ICs with deterministic Leiden (`igraph` + `leidenalg`,
+     with a built-in pure-NumPy greedy modularity fallback when those optional
+     packages are not installed) and map each reference IC to its home cluster.
+  3. Embed the graph in 2-D with **ForceAtlas2** (`cugraph.force_atlas2` on GPU
+     when RAPIDS is installed, or ProgramFinder's vectorized NumPy / CuPy
+     ForceAtlas2 solver).
+  4. Count inter-cluster kNN *bridge* edges; clusters joined by at least
+     `bridge_min_edges` bridges—as well as multi-program merged or ring Leiden
+     clusters—form connected-component groups whose joint subspace recovery is
+     scored by worst smallest canonical correlation against `group_gate`
+     (default `0.9`), assigning every component a clear `verdict`:
+     - `axis`: the individual axis is reproducible (`worst >= group_gate`);
+     - `group`: the axis rotates inside a reproducible multi-component
+       connected-component subspace;
+     - `unresolved`: neither the axis nor its connected-component group reached
+       `group_gate`;
+     - `low support`: below `min_support` cells.

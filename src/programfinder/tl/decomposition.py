@@ -3,9 +3,8 @@
     pf.pp.residual_null(adata, model="bernoulli", depth_key="n_unique")
     pf.tl.pca(adata, n_comps=100)
     pf.tl.gica(adata, n_comps=50, contrast="jade")
-    pf.tl.gica_stability(adata, schedules=range(1, 6), bootstraps=10)
-    pf.tl.gica_dependence(adata)                     # one fit: which components form groups
-    pf.tl.gica_stability(adata, bootstraps=50, groups="partners")   # do the groups come back
+    pf.tl.gica_stability(adata, schedules=range(1, 6), bootstraps=20)
+    pf.pl.stability_map(adata)
 
 Results follow the scanpy layout: cell-side matrices in ``.obsm``, feature-side
 matrices in ``.varm`` (features x components), parameters and diagnostics in
@@ -18,12 +17,12 @@ import time
 
 import numpy as np
 
-from .. import _dependence, _pca, _stability
+from .. import _ic_map, _joint, _pca, _stability
 from .._backend import _backend, resolve_device, to_host
 from .._basis import CONTRASTS, feature_ica
 from ..pp import residual_operator
 
-__all__ = ["pca", "gica", "gica_stability", "gica_dependence"]
+__all__ = ["pca", "gica", "gica_stability"]
 
 
 # --------------------------------------------------------------------------
@@ -246,48 +245,199 @@ def gica(adata, n_comps=None, *, contrast="jade", use_key="pf_pca", key_added="p
     return adata if copy else None
 
 
-def gica_stability(adata, *, key="pf_gica", schedules=(1, 2, 3, 4, 5), bootstraps=0,
-                   split_mask=None, split_schedules=(None, 1, 2), seed=0, device="auto",
-                   min_support=100, stable_r=0.99, groups=None, group_gate=0.9,
-                   second_partner_margin=0.02, keep_refits=None, copy=False):
-    """Reliability of the stored gICA components; results in ``uns[key]["stability"]``.
+def _make_cell_bootstrap_refit_fn(
+    adata, *, spec, use_key, n_comps, contrast, mod_slices, obj_weights, adatas, device
+):
+    """Build ``refit_fn(cell_idx, draw_seed) -> (n_cells, r)`` for cell bootstrapping."""
+    from .joint import _fit_centred_operator, _resolve_modality_spec, _validate_aligned_adatas
 
-    The optimiser-side check is chosen by the stored contrast: ``schedules``
-    re-diagonalises the same cumulants under permuted Jacobi orderings for
-    ``"jade"``, and is read as Picard restart seeds for ``"picard"``, which has
-    a random start instead. Either way the result lands under
-    ``stability["schedule"]`` or ``stability["restart"]`` and feeds the same
-    ``stable`` mask. ``bootstraps`` refits on resampled features and
-    ``split_mask`` (one boolean per feature, e.g. from ``alternating_blocks``)
-    runs the fixed-whitening split-half check; both are JADE-only for now
-    (see ``PLAN.md``). ``effective_support`` is always computed.
-    Also written: ``adata.var`` is untouched; per-component arrays live in
-    ``uns[key]["stability"]`` and a boolean ``stable`` mask combines the
-    optimiser criterion (worst ``|r|`` > ``stable_r``) with ``min_support`` cells.
+    xp, _ = _backend(device)
+    use_gpu = device == "gpu"
+    gica_params = spec["params"]
+    ica_kw = dict(
+        contrast=contrast,
+        use_gpu=use_gpu,
+        max_sweeps=int(gica_params["max_sweeps"]),
+        threshold=gica_params["threshold"],
+        schedule_seed=gica_params.get("schedule_seed"),
+        max_iter=int(gica_params["max_iter"]),
+        tol=float(gica_params["tol"]),
+        modality_slices=mod_slices,
+        objective_weights=obj_weights,
+    )
 
-    Groups (needs ``bootstraps``): whether groups of components come back as a
-    span across the feature-bootstrap refits, where their axes need not. Refits
-    are matched to the STORED activities. ``groups`` is
+    pca_spec = adata.uns.get(use_key, {})
+    pca_params = pca_spec.get("params", {})
+    oversample = int(pca_params.get("oversample", 20))
+    n_power = int(pca_params.get("n_power", 10))
+    pca_method = str(pca_params.get("pca_method", "krylov"))
 
-    ``"partners"``
-        for every supported component whose bootstrap worst ``|r|`` is below
-        ``group_gate``: the component with its top one and top two partners
-        from ``tl.gica_dependence`` (one fit). The pair is kept unless the
-        triple recovers more than ``second_partner_margin`` better, so the
-        partner IDENTITIES come from one fit and only their number from refits.
-    ``"dependence"``
-        the proposed groups stored by ``tl.gica_dependence``;
-    a list of index lists
-        groups supplied by the caller.
+    is_joint = "modalities" in pca_spec
+    if is_joint:
+        if adatas is None:
+            raise ValueError(
+                "bootstrap_axis='cells' on a joint PCA/gICA fit requires passing "
+                "adatas={modality: AnnData, ...} with the raw counts for each modality"
+            )
+        names = [str(m) for m in pca_spec["modalities"]]
+        missing = [m for m in names if m not in adatas]
+        if missing:
+            raise KeyError(f"adatas missing modalities {missing!r} from {use_key!r}")
+        _validate_aligned_adatas({m: adatas[m] for m in names})
+        rk_map = pca_params.get("residual_key", {})
+        if isinstance(rk_map, str):
+            rk_map = {m: rk_map for m in names}
+        mod_specs = {
+            m: _resolve_modality_spec(adatas[m], residual_key=rk_map.get(m, "pf_residual"))
+            for m in names
+        }
+        block_weights = {m: float(pca_spec["weights"][m]) for m in names}
+        full_blocks = [
+            _pca.CentredOperator(
+                residual_operator(adatas[m], key=rk_map.get(m, "pf_residual"), device=device)
+            )
+            for m in names
+        ]
+        full_op = _joint.StackedOperator(
+            full_blocks, [block_weights[m] for m in names], names=names
+        )
 
-    Written to ``stability["groups"]``: one record per evaluated group (members,
-    worst / median smallest canonical correlation over refits, refits below
-    ``group_gate``) and a per-component ``verdict``: ``"axis"`` (the component
-    itself comes back), ``"group"`` (its group's span comes back, its axis does
-    not: report it as the group), ``"unresolved"``, or ``"low support"``.
-    ``keep_refits`` (a ``.npy`` path) keeps the matched refit activities
-    (bootstraps x cells x components, float32) on disk instead of discarding them.
+        def refit_fn(cell_idx, draw_seed):
+            boot_blocks = []
+            for m in names:
+                ms = mod_specs[m]
+                boot_blocks.append(
+                    _fit_centred_operator(
+                        ms["counts"][cell_idx],
+                        ms["depth"][cell_idx],
+                        model=ms["model"],
+                        residual=ms["residual"],
+                        clip=ms["clip"],
+                        depth_bins=ms["depth_bins"],
+                        block_size=ms["block_size"],
+                        dispersion=ms["dispersion"],
+                        device=device,
+                    )
+                )
+            boot_stack = _joint.StackedOperator(
+                boot_blocks, [block_weights[m] for m in names], names=names
+            )
+            pca_b = _pca.randomized_pca(
+                boot_stack,
+                n_comps,
+                oversample=oversample,
+                n_power=n_power,
+                seed=draw_seed,
+                xp=xp,
+                method=pca_method,
+            )
+            P_b = np.asarray(pca_b["components"], dtype=np.float64)
+            V = xp.asarray(P_b.T, dtype=xp.float32)
+            Z_orig = np.asarray(to_host(full_op.matmat(V), xp), dtype=np.float64)
+            fit_b = feature_ica(Z_orig, P_b, seed=draw_seed, **ica_kw)
+            return fit_b["activities"]
+
+        return refit_fn
+
+    # Unimodal cell bootstrap
+    res_key = str(pca_params.get("use_key", "pf_residual"))
+    ms = _resolve_modality_spec(adata, residual_key=res_key)
+    full_op = _pca.CentredOperator(residual_operator(adata, key=res_key, device=device))
+
+    def refit_fn(cell_idx, draw_seed):
+        boot_op = _fit_centred_operator(
+            ms["counts"][cell_idx],
+            ms["depth"][cell_idx],
+            model=ms["model"],
+            residual=ms["residual"],
+            clip=ms["clip"],
+            depth_bins=ms["depth_bins"],
+            block_size=ms["block_size"],
+            dispersion=ms["dispersion"],
+            device=device,
+        )
+        pca_b = _pca.randomized_pca(
+            boot_op,
+            n_comps,
+            oversample=oversample,
+            n_power=n_power,
+            seed=draw_seed,
+            xp=xp,
+            method=pca_method,
+        )
+        P_b = np.asarray(pca_b["components"], dtype=np.float64)
+        V = xp.asarray(P_b.T, dtype=xp.float32)
+        Z_orig = np.asarray(to_host(full_op.matmat(V), xp), dtype=np.float64)
+        fit_b = feature_ica(Z_orig, P_b, seed=draw_seed, **ica_kw)
+        return fit_b["activities"]
+
+    return refit_fn
+
+
+def gica_stability(
+    adata,
+    *,
+    key="pf_gica",
+    adatas=None,
+    schedules=(1, 2, 3, 4, 5),
+    bootstraps=0,
+    bootstrap_axis="features",
+    split_mask=None,
+    split_schedules=(None, 1, 2),
+    seed=0,
+    device="auto",
+    min_support=100,
+    stable_r=0.99,
+    build_map=True,
+    n_neighbors=15,
+    leiden_resolution=1.0,
+    bridge_min_edges=None,
+    fa2_max_iter=200,
+    fa2_backend="auto",
+    groups=None,
+    group_gate=0.9,
+    keep_refits=None,
+    copy=False,
+):
+    """Reliability of stored gICA components and IC stability map; results in ``uns[key]["stability"]``.
+
+    Combines effective cell support (IPR), optimiser checks (permuted Jacobi
+    ``schedules`` for JADE or random ``restarts`` for Picard), optional
+    fixed-whitening feature ``split_mask`` checks, and **bootstrap refits**
+    along either features or cells:
+
+    - ``bootstrap_axis="features"`` (default, fast, JADE): resamples features
+      with replacement on the fixed PCA span (stratified per modality for
+      modality-balanced multiome fits) and refits whitening + JADE.
+    - ``bootstrap_axis="cells"`` (JADE or Picard, unimodal or multiome):
+      resamples cells with replacement, refits residual null + centred PCA +
+      gICA per draw, and projects the full cohort through each refit's
+      loadings (pass ``adatas={"rna": rna, "atac": atac}`` for joint fits).
+
+    When ``bootstraps > 0`` and ``build_map=True`` (default), constructs the
+    **IC stability map** across all ``bootstraps * r`` refit ICs:
+
+    1. Undirected union ``k``-NN graph weighted by ``|Pearson r|`` of cell activities.
+    2. Deterministic Leiden clustering (``igraph`` + ``leidenalg``, with a
+       pure-NumPy greedy modularity fallback when those packages are absent).
+    3. Connected components of clusters joined by at least ``bridge_min_edges``
+       inter-cluster bridge edges (plus multi-program merged/ring clusters),
+       scored for joint subspace recovery against ``group_gate`` to assign
+       each component a ``verdict`` (``"axis"``, ``"group"``, ``"unresolved"``,
+       or ``"low support"``).
+    4. 2-D **ForceAtlas2** embedding (``cugraph`` on GPU when RAPIDS is
+       installed, or the built-in vectorized NumPy / CuPy ForceAtlas2 solver),
+       plotted with :func:`programfinder.pl.stability_map`.
+
+    Passing an explicit ``groups`` list of index lists scores those custom
+    groups in place of the automatic connected-component groups.
+    ``keep_refits`` (a ``.npy`` path) saves the matched refit activities
+    ``(bootstraps, cells, components)`` on disk instead of discarding them.
     """
+    if bootstrap_axis not in ("features", "cells"):
+        raise ValueError(
+            f"bootstrap_axis must be 'features' or 'cells', got {bootstrap_axis!r}"
+        )
     adata = adata.copy() if copy else adata
     if key not in adata.uns:
         raise KeyError(f"adata.uns[{key!r}] not found; run tl.gica first")
@@ -295,11 +445,16 @@ def gica_stability(adata, *, key="pf_gica", schedules=(1, 2, 3, 4, 5), bootstrap
     contrast = spec["contrast"]
     if contrast not in CONTRASTS:
         raise ValueError(f"unknown stored contrast {contrast!r}")
+    if isinstance(groups, str):
+        raise ValueError(
+            f"groups={groups!r} is no longer supported (tl.gica_dependence was replaced "
+            "by the bootstrap IC kNN / Leiden / ForceAtlas2 connected-component map). "
+            "Pass bootstraps > 0 with build_map=True (default), or pass an explicit "
+            "list of component-index lists."
+        )
     if groups is not None and not bootstraps:
-        raise ValueError("groups are scored on feature-bootstrap refits; pass bootstraps > 0")
-    if groups == "partners" or groups == "dependence":
-        if "dependence" not in spec:
-            raise KeyError(f"groups={groups!r} needs tl.gica_dependence(adata, key={key!r}) first")
+        raise ValueError("groups are scored on bootstrap refits; pass bootstraps > 0")
+
     device = resolve_device(device)
     use_gpu = device == "gpu"
     params = spec["params"]
@@ -307,14 +462,21 @@ def gica_stability(adata, *, key="pf_gica", schedules=(1, 2, 3, 4, 5), bootstrap
     mod_slices, obj_weights = _resolve_modality_slices(
         adata, params["use_key"], params.get("modality_weights")
     )
-    common = dict(use_gpu=use_gpu, max_sweeps=int(params["max_sweeps"]),
-                  threshold=params["threshold"])
+    common = dict(
+        use_gpu=use_gpu,
+        max_sweeps=int(params["max_sweeps"]),
+        threshold=params["threshold"],
+    )
     bal_kw = dict(modality_slices=mod_slices, objective_weights=obj_weights)
     activities = np.asarray(adata.obsm[f"X_{key}"], np.float64)
-    out = {"effective_support": _stability.effective_support(activities),
-           "min_support": int(min_support), "stable_r": float(stable_r),
-           "contrast": contrast}
+    out = {
+        "effective_support": _stability.effective_support(activities),
+        "min_support": int(min_support),
+        "stable_r": float(stable_r),
+        "contrast": contrast,
+    }
     stable = out["effective_support"] >= min_support
+
     if schedules:
         if contrast == "jade":
             sched = _stability.schedule_stability(
@@ -327,68 +489,112 @@ def gica_stability(adata, *, key="pf_gica", schedules=(1, 2, 3, 4, 5), bootstrap
                 scores, components, seeds=tuple(schedules),
                 base_seed=int(params.get("seed", 0)),
                 max_iter=int(params.get("max_iter", 1000)),
-                tol=float(params.get("tol", 1e-7)))
+                tol=float(params.get("tol", 1e-7)),
+            )
             out["restart"] = sched
         stable &= sched["worst_abs_r"] > stable_r
-    if (bootstraps or split_mask is not None) and contrast != "jade":
+
+    if split_mask is not None and contrast != "jade":
         raise NotImplementedError(
-            "the feature bootstrap and split-half checks are defined for the jade "
-            "contrast only; see PLAN.md. Pass bootstraps=0 and split_mask=None for "
-            f"contrast={contrast!r}.")
+            "the split-half check is defined for the jade contrast only. "
+            f"Pass split_mask=None for contrast={contrast!r}."
+        )
+    if bootstraps and bootstrap_axis == "features" and contrast != "jade":
+        raise NotImplementedError(
+            "feature bootstrapping is defined for contrast='jade' only; use "
+            "bootstrap_axis='cells' for contrast='picard'."
+        )
+
     if bootstraps:
-        boot = _stability.feature_bootstrap_stability(
-            scores, components, n_bootstraps=int(bootstraps), seed=seed,
-            reference=activities, return_activities=groups is not None,
-            out=keep_refits, **common, **bal_kw)
+        need_refits = bool(build_map) or groups is not None
+        if bootstrap_axis == "features":
+            boot = _stability.feature_bootstrap_stability(
+                scores, components, n_bootstraps=int(bootstraps), seed=seed,
+                reference=activities, return_activities=need_refits,
+                out=keep_refits, **common, **bal_kw,
+            )
+        else:
+            refit_fn = _make_cell_bootstrap_refit_fn(
+                adata,
+                spec=spec,
+                use_key=params["use_key"],
+                n_comps=int(params["n_comps"]),
+                contrast=contrast,
+                mod_slices=mod_slices,
+                obj_weights=obj_weights,
+                adatas=adatas,
+                device=device,
+            )
+            boot = _stability.cell_bootstrap_stability(
+                refit_fn,
+                activities,
+                n_bootstraps=int(bootstraps),
+                seed=seed,
+                return_activities=need_refits,
+                out=keep_refits,
+            )
         refits = boot.pop("refit_activities", None)
         if keep_refits is not None:
             boot["refit_activities_path"] = str(keep_refits)
-        out["feature_bootstrap"] = boot
+        out["bootstrap"] = boot
+        if bootstrap_axis == "features":
+            out["feature_bootstrap"] = boot
+        else:
+            out["cell_bootstrap"] = boot
+
+        if build_map:
+            ic_map, cc_groups = _ic_map.build_ic_map(
+                refits,
+                activities,
+                out["effective_support"],
+                boot["worst_abs_r"],
+                n_neighbors=n_neighbors,
+                leiden_resolution=leiden_resolution,
+                bridge_min_edges=bridge_min_edges,
+                fa2_max_iter=fa2_max_iter,
+                fa2_backend=fa2_backend,
+                min_support=min_support,
+                group_gate=group_gate,
+                seed=seed,
+                use_gpu=use_gpu,
+            )
+            out["ic_map"] = ic_map
+            if groups is None:
+                out["groups"] = cc_groups
+
         if groups is not None:
-            out["groups"] = _score_groups(activities, refits, boot["worst_abs_r"],
-                                          out["effective_support"] >= min_support,
-                                          spec.get("dependence"), groups, group_gate,
-                                          second_partner_margin, use_gpu)
+            out["groups"] = _score_custom_groups(
+                activities,
+                refits,
+                boot["worst_abs_r"],
+                out["effective_support"] >= min_support,
+                groups,
+                group_gate,
+                use_gpu,
+            )
+
     if split_mask is not None:
         out["split_half"] = _stability.split_half_stability(
             scores, components, split_mask, schedules=tuple(split_schedules),
             reference_W=spec.get("W"), reference_K=spec.get("K"),
-            reference_mean=spec.get("feature_mean"), **common, **bal_kw)
+            reference_mean=spec.get("feature_mean"), **common, **bal_kw,
+        )
+
     out["stable"] = stable
     adata.uns[key]["stability"] = out
     return adata if copy else None
 
 
-def _score_groups(activities, refits, axis_worst, supported, dependence, groups, gate,
-                  margin, use_gpu):
+def _score_custom_groups(activities, refits, axis_worst, supported, groups, gate, use_gpu):
     r = activities.shape[1]
-    recover = lambda gs: _stability.group_recovery(activities, refits, gs, gate=gate,
-                                                   use_gpu=use_gpu)
+    gs = [list(map(int, g)) for g in groups]
     chosen = [None] * r
     records = []
-    if groups == "partners":
-        ranked = dependence["partners"]
-        for c in range(r):
-            if not supported[c] or axis_worst[c] >= gate:
-                continue
-            p = [int(x) for x in ranked[c] if x >= 0][:2]
-            if not p:
-                continue
-            cand = [[c, p[0]]] + ([[c, p[0], p[1]]] if len(p) > 1 else [])
-            rec = recover(cand)
-            pick = rec[1] if len(rec) > 1 and rec[1]["worst"] > rec[0]["worst"] + margin else rec[0]
-            pick = dict(pick, component=c, alone=float(axis_worst[c]),
-                        with_one_partner=rec[0]["worst"],
-                        with_two_partners=rec[1]["worst"] if len(rec) > 1 else None)
-            records.append(pick)
-            chosen[c] = pick
-    else:
-        gs = dependence["groups"] if groups == "dependence" else [list(map(int, g)) for g in groups]
-        for rec in recover(gs) if gs else []:
-            records.append(rec)
-            for c in rec["members"]:
-                if chosen[c] is None or rec["worst"] > chosen[c]["worst"]:
-                    chosen[c] = rec
+    for rec in (_stability.group_recovery(activities, refits, gs, gate=gate, use_gpu=use_gpu) if gs else []):
+        records.append(rec)
+        for c in rec["members"]:
+            if chosen[c] is None or rec["worst"] > chosen[c]["worst"]:
+                chosen[c] = rec
     verdict = []
     for c in range(r):
         if not supported[c]:
@@ -399,63 +605,12 @@ def _score_groups(activities, refits, axis_worst, supported, dependence, groups,
             verdict.append("group")
         else:
             verdict.append("unresolved")
-    return {"mode": groups if isinstance(groups, str) else "given", "gate": float(gate),
-            "second_partner_margin": float(margin), "records": records,
-            "group_of": [None if g is None else list(g["members"]) for g in chosen],
-            "group_worst": np.array([np.nan if g is None else g["worst"] for g in chosen]),
-            "group_below_gate": np.array([-1 if g is None else g["below_gate"] for g in chosen]),
-            "verdict": np.array(verdict, dtype=object)}
-
-
-def gica_dependence(adata, *, key="pf_gica", reps=100, seed=0, statistic="energy",
-                    min_support=100, top_k=2, z_min=5.0, device="auto", chunk=20000,
-                    copy=False):
-    """Residual dependence between the stored components, from ONE fit.
-
-    A JADE solution is a joint block-diagonaliser under an independent-subspace
-    model (Theis 2006), so which components belong together can be read off the
-    dependence the fit could not remove. For every pair: the residual
-    cross-cumulant energy ``D`` and the energy correlation ``E`` of the
-    whitened sources (the loadings; the ICA runs over features), each as a
-    z-score against the null that permutes every source's features. ``zE``
-    uses the exact permutation moments and is deterministic; ``zD`` is sampled
-    from ``reps`` permutations (``reps=0`` skips it) and, being unstable on
-    heavy-tailed sources, should not be ranked on. See
-    :mod:`programfinder._dependence`.
-
-    Stored in ``uns[key]["dependence"]``: ``zD``, ``zE``, ``D``, ``E`` (K x K),
-    ``partners`` (K x K int, each row the supported components ordered by the
-    chosen ``statistic`` z, padded with -1), ``groups`` (mutual top-``top_k``
-    partners with z >= ``z_min``; a PROPOSAL -- whether a group's span comes
-    back is ``tl.gica_stability(..., groups=...)``), ``supported`` and the
-    parameters. ``statistic`` is ``"energy"`` (``zE``, the default) or
-    ``"cumulant"`` (``zD``).
-    """
-    if statistic not in ("energy", "cumulant"):
-        raise ValueError(f"statistic must be 'energy' or 'cumulant', got {statistic!r}")
-    adata = adata.copy() if copy else adata
-    if key not in adata.uns:
-        raise KeyError(f"adata.uns[{key!r}] not found; run tl.gica first")
-    spec = adata.uns[key]
-    params = spec["params"]
-    _, components = _span(adata, params["use_key"], params["n_comps"])
-    x = components - np.asarray(spec["feature_mean"], np.float64)[:, None]
-    sources = np.asarray(spec["W"], np.float64) @ np.asarray(spec["K"], np.float64) @ x
-    device = resolve_device(device)
-    res = _dependence.dependence_z(sources, reps=reps, seed=seed, use_gpu=(device == "gpu"),
-                                   chunk=chunk)
-    supported = _stability.effective_support(np.asarray(adata.obsm[f"X_{key}"])) >= min_support
-    z = res["zE"] if statistic == "energy" else res["zD"]
-    ranked = _dependence.ranked_partners(z, supported)
-    K = z.shape[0]
-    partners = np.full((K, K), -1, np.int64)
-    for a, row in enumerate(ranked):
-        partners[a, :len(row)] = row
-    spec["dependence"] = {
-        "zD": res["zD"], "zE": res["zE"], "D": res["D"], "E": res["E"],
-        "statistic": statistic, "partners": partners, "supported": supported,
-        "groups": _dependence.mutual_top_groups(z, supported, k=top_k, z_min=z_min),
-        "params": {"reps": int(reps), "seed": int(seed), "min_support": int(min_support),
-                   "top_k": int(top_k), "z_min": float(z_min), "device": res["device"]},
+    return {
+        "mode": "given",
+        "gate": float(gate),
+        "records": records,
+        "group_of": [None if g is None else list(g["members"]) for g in chosen],
+        "group_worst": np.array([np.nan if g is None else g["worst"] for g in chosen]),
+        "group_below_gate": np.array([-1 if g is None else g["below_gate"] for g in chosen]),
+        "verdict": np.array(verdict, dtype=object),
     }
-    return adata if copy else None

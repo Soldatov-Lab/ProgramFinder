@@ -13,7 +13,8 @@ __all__ = [
     "joint_rank_screen_table", "joint_rank_spectra_table", "joint_screen_table",
     "loadings", "mcv_weight_table",
     "operator", "pcs", "pole_table", "program_features",
-    "rank_scan_table", "rank_screen_table", "screen_table", "stability_table",
+    "rank_scan_table", "rank_screen_table", "screen_table",
+    "stability_groups", "stability_table",
 ]
 
 
@@ -54,17 +55,22 @@ def stability_table(adata, key="pf_gica"):
     table["effective_support"] = np.asarray(stab["effective_support"])
     if "schedule" in stab:
         table["schedule_worst_abs_r"] = np.asarray(stab["schedule"]["worst_abs_r"])
-    if "feature_bootstrap" in stab:
-        table["bootstrap_worst_abs_r"] = np.asarray(stab["feature_bootstrap"]["worst_abs_r"])
+    if "restart" in stab:
+        table["restart_worst_abs_r"] = np.asarray(stab["restart"]["worst_abs_r"])
+    boot = stab.get("bootstrap") or stab.get("feature_bootstrap") or stab.get("cell_bootstrap")
+    if boot is not None:
+        table["bootstrap_worst_abs_r"] = np.asarray(boot["worst_abs_r"])
+        if "matched_abs_r" in boot and np.asarray(boot["matched_abs_r"]).size:
+            table["bootstrap_median_abs_r"] = np.median(
+                np.asarray(boot["matched_abs_r"], dtype=float), axis=0
+            )
     if "split_half" in stab:
         table["split_half_abs_cos_min"] = np.asarray(stab["split_half"]["abs_cos_min"])
     table["stable"] = np.asarray(stab["stable"], bool)
-    if "dependence" in spec:
-        dep = spec["dependence"]
-        z = np.asarray(dep["zE"] if dep["statistic"] == "energy" else dep["zD"])
-        top = np.asarray(dep["partners"])[:, 0]
-        table["top_partner"] = [f"c{t}" if t >= 0 else "" for t in top]
-        table["top_partner_z"] = [float(z[k, t]) if t >= 0 else np.nan for k, t in enumerate(top)]
+    if "ic_map" in stab:
+        imap = stab["ic_map"]
+        table["ic_cluster"] = np.asarray(imap["home_cluster"], int)
+        table["ic_cluster_purity"] = np.asarray(imap["home_fraction"], float)
     if "groups" in stab:
         grp = stab["groups"]
         table["group"] = [
@@ -76,6 +82,48 @@ def stability_table(adata, key="pf_gica"):
     if "copy_number" in spec:
         table = table.join(copy_number_table(adata, key))
     return table
+
+
+def stability_groups(adata, key="pf_gica"):
+    """One row per connected-component (or given) program group from ``tl.gica_stability``."""
+    import pandas as pd
+
+    spec = adata.uns[key]
+    if "stability" not in spec or "groups" not in spec["stability"]:
+        raise KeyError(
+            f"no stability groups under {key!r}; run tl.gica_stability(..., bootstraps=...) first"
+        )
+    grp = spec["stability"]["groups"]
+    gate = float(grp.get("gate", 0.9))
+    rows = []
+    for idx, rec in enumerate(grp.get("records", [])):
+        members = [int(m) for m in rec["members"]]
+        clusters = rec.get("clusters", [])
+        rows.append(
+            {
+                "group": "+".join(f"c{m}" for m in members),
+                "n_members": len(members),
+                "clusters": ",".join(str(int(c)) for c in clusters),
+                "bridge_edges": int(rec.get("bridge_edges", 0)),
+                "worst_min_cancorr": float(rec["worst"]),
+                "median_min_cancorr": float(rec["median"]),
+                "refits_below_gate": int(rec["below_gate"]),
+                "passes_gate": bool(float(rec["worst"]) >= gate),
+            }
+        )
+    cols = [
+        "group",
+        "n_members",
+        "clusters",
+        "bridge_edges",
+        "worst_min_cancorr",
+        "median_min_cancorr",
+        "refits_below_gate",
+        "passes_gate",
+    ]
+    df = pd.DataFrame(rows, columns=cols)
+    df.index = [f"g{i}" for i in range(len(df))]
+    return df
 
 
 def copy_number_table(adata, key="pf_gica"):

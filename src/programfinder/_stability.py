@@ -10,6 +10,9 @@ tanh ICA (``restart_stability``, the reliability check for
     rank, not optimisation failures.
 ``feature_bootstrap_stability``
     refit (whitening included) on features resampled with replacement.
+``cell_bootstrap_stability``
+    resample cells with replacement, refit the residual null, centred PCA, and
+    gICA per draw, and project the full cohort onto each bootstrap's loadings.
 ``split_half_stability``
     fix the whitening on all features, fit each half of a feature partition
     separately (best of several schedules by the JADE criterion), and read the
@@ -21,11 +24,12 @@ tanh ICA (``restart_stability``, the reliability check for
     cells actually carry it. A component reproducible across schedules can
     still be a single-cell spike.
 ``group_recovery``
-    for groups of components (e.g. from :mod:`programfinder._dependence`),
-    how well the group's joint span comes back across refits: the smallest
-    canonical correlation between the reference and the matched refit
-    columns, on the same scale as an axis's matched |r|. An axis that moves
-    inside a group whose span comes back is unidentified, not unreliable.
+    for groups of components (e.g. connected components from the IC kNN /
+    Leiden / ForceAtlas2 stability map), how well the group's joint span comes
+    back across refits: the smallest canonical correlation between the
+    reference and the matched refit columns, on the same scale as an axis's
+    matched |r|. An axis that moves inside a group whose span comes back is
+    unidentified, not unreliable.
 """
 
 from __future__ import annotations
@@ -42,7 +46,8 @@ from ._basis import (
 from ._backend import array_module
 
 __all__ = ["matched_columns", "effective_support", "schedule_stability",
-           "restart_stability", "feature_bootstrap_stability", "alternating_blocks",
+           "restart_stability", "feature_bootstrap_stability",
+           "cell_bootstrap_stability", "alternating_blocks",
            "split_half_stability", "group_recovery"]
 
 
@@ -253,8 +258,80 @@ def feature_bootstrap_stability(scores, components, *, n_bootstraps=10, seed=0,
             store[b] = a.astype(np.float32)
     result = {"worst_abs_r": worst, "bootstrap_median_abs_r": medians,
               "n_bootstraps": int(n_bootstraps), "seed": int(seed),
+              "axis": "features",
               "matched_abs_r": np.array(matched_r).reshape(-1, r),
               "matched_column": np.array(matched_col, dtype=np.int64).reshape(-1, r)}
+    if keep:
+        if hasattr(store, "flush"):
+            store.flush()
+        result["refit_activities"] = store
+    return result
+
+
+def cell_bootstrap_stability(
+    refit_fn,
+    reference,
+    *,
+    n_bootstraps=10,
+    seed=0,
+    return_activities=False,
+    out=None,
+):
+    """Worst matched |r| of each component over cell-resampled full-pipeline refits.
+
+    Parameters
+    ----------
+    refit_fn : callable
+        ``refit_fn(cell_idx, draw_seed)`` returns ``(n_cells, r)`` activities of
+        the *original* cohort projected through the bootstrap-fitted basis
+        learned on ``cell_idx``.
+    reference : ndarray of shape ``(n_cells, r)``
+        Stored gICA activities to match each bootstrap refit against.
+    """
+    reference = np.asarray(reference, dtype=np.float64)
+    n_cells, r = reference.shape
+    keep = return_activities or out is not None
+    store = None
+    if keep:
+        shape = (int(n_bootstraps), n_cells, r)
+        if out is None:
+            store = np.empty(shape, np.float32)
+        elif isinstance(out, (str, bytes)) or hasattr(out, "__fspath__"):
+            store = np.lib.format.open_memmap(out, mode="w+", dtype=np.float32, shape=shape)
+        else:
+            store = out
+            if tuple(store.shape) != shape:
+                raise ValueError(f"out has shape {tuple(store.shape)}, expected {shape}")
+    ref_c = reference - reference.mean(0)
+    rng = np.random.default_rng(int(seed))
+    worst = np.full(r, np.inf)
+    medians, matched_r, matched_col = [], [], []
+    for b in range(int(n_bootstraps)):
+        cell_idx = rng.integers(0, n_cells, size=n_cells)
+        alt = np.asarray(refit_fn(cell_idx, int(seed) + b + 1), dtype=np.float64)
+        i, j, corr = matched_columns(reference, alt)
+        worst[i] = np.minimum(worst[i], corr)
+        medians.append(float(np.median(corr)))
+        slot = np.empty(r, np.int64)
+        slot[i] = j
+        rr = np.empty(r)
+        rr[i] = corr
+        matched_r.append(rr)
+        matched_col.append(slot)
+        if keep:
+            a = alt[:, slot] - alt[:, slot].mean(0)
+            a /= np.maximum(a.std(0), 1e-300)
+            a *= np.where((a * ref_c).sum(0) < 0, -1.0, 1.0)
+            store[b] = a.astype(np.float32)
+    result = {
+        "worst_abs_r": worst,
+        "bootstrap_median_abs_r": medians,
+        "n_bootstraps": int(n_bootstraps),
+        "seed": int(seed),
+        "axis": "cells",
+        "matched_abs_r": np.array(matched_r).reshape(-1, r),
+        "matched_column": np.array(matched_col, dtype=np.int64).reshape(-1, r),
+    }
     if keep:
         if hasattr(store, "flush"):
             store.flush()

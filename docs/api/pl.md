@@ -13,6 +13,7 @@ Matplotlib figures for rank screening, pole diagnostics, and chromosome-scale do
    rank_screen
    pole_summary
    pole_diagnostics
+   stability_map
    mcv_weight_sweep
    joint_rank_scan
    joint_rank_screen
