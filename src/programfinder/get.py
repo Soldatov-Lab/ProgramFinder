@@ -563,21 +563,30 @@ def program_features(
     poles_key: str = "poles",
     only_sig: bool = True,
     alpha: float | None = None,
-    min_beta_within: float = 0.0,
+    min_feature_beta: float = 0.0,
     **pole_kwargs,
 ):
     """Oriented per-feature within-sample GLM table for one component.
 
     Uses non-destructive orientation from :func:`programfinder.tl.classify_poles`
-    so ``pole="primary"`` returns the active pole and ``pole="opposite"`` (or
-    ``"repressed"``) returns the opposing pole regardless of raw ICA sign.
-    Extra ``**pole_kwargs`` are forwarded to :func:`pole_table`.
+    so ``pole="primary"`` returns the primary pole (following feature support on
+    ``one_tail`` ICs) and ``pole="opposite"`` (or ``"repressed"``) returns the
+    opposing pole regardless of raw ICA sign. Use ``min_feature_beta`` to filter
+    returned features; ``**pole_kwargs`` (e.g. ``min_beta_within``) are forwarded
+    to :func:`pole_table` when ``pole`` is ``"primary"``, ``"opposite"``, or
+    ``"repressed"``.
     """
     import pandas as pd
 
     valid_poles = ("primary", "opposite", "repressed", "+", "-", "both")
     if pole not in valid_poles:
         raise ValueError(f"pole must be one of {valid_poles!r}, got {pole!r}")
+    if pole not in ("primary", "opposite", "repressed") and pole_kwargs:
+        bad = ", ".join(sorted(pole_kwargs))
+        raise TypeError(
+            f"pole_table threshold kwargs ({bad}) are only valid for "
+            f"pole in ('primary', 'opposite', 'repressed'), got pole={pole!r}"
+        )
     if key not in adata.uns:
         raise KeyError(f"adata.uns[{key!r}] not found; run tl.gica and tl.feature_split_glm first")
 
@@ -622,8 +631,8 @@ def program_features(
             )
         )
         keep &= np.isfinite(qval) & (qval < a_cut)
-    if float(min_beta_within) > 0.0:
-        keep &= signed_beta >= float(min_beta_within)
+    if float(min_feature_beta) > 0.0:
+        keep &= signed_beta >= float(min_feature_beta)
 
     df = pd.DataFrame({
         "feature": np.asarray(res["feature_names"], dtype=str)[keep],

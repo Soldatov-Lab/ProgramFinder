@@ -62,7 +62,7 @@ def effective_support(activities):
     weight = np.asarray(activities, np.float64) ** 2
     share = weight / np.maximum(weight.sum(0, keepdims=True), 1e-300)
     denom = (share ** 2).sum(0)
-    return np.where(denom > 0.0, 1.0 / np.where(denom > 0.0, denom, 1.0), 0.0)
+    return np.where(denom == 0.0, 0.0, 1.0 / np.where(denom == 0.0, 1.0, denom))
 
 
 def _activities(scores_c, K_inv, W):

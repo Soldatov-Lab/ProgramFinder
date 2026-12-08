@@ -266,7 +266,8 @@ into distinct regimes: two opposing cell states (`two_tail_axis`), one active
 cell state that also represses an opposing gene/peak set (`one_tail_repressed`),
 a single active state with no coherent opposite pole (`one_tail`), or
 sample-confounded (`unassessable_sample`) / unsupported (`unconfirmed`) axes
-(and `symmetric` in cell-only mode when neither pole clears the tail reach cut).
+(and `symmetric` in cell-only mode when neither pole clears the tail reach cut
+or `orientation == 0` fails the two-tail check).
 
 {func}`~programfinder.tl.classify_poles` runs strictly on CPU after
 {func}`~programfinder.tl.gica` (and optionally

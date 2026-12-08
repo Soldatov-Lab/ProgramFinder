@@ -120,7 +120,8 @@ def test_tail_reach_bootstrap_and_exact_support_math():
     assert tp[0] > 4.5 and tn[0] < 2.7 and tsym[0] < 0.5
     assert np.isclose(tp[0], tn[1]) and np.isclose(tn[0], tp[1])
     assert tsym[2] > 0.75 and min(tp[2], tn[2]) > 3.5 and tp[3] > 3.0 and tn[3] == 0.0
-    assert _stability.effective_support(A)[4] == 0.0  # zero-activity column safe (no inf/warning)
+    eff = _stability.effective_support(np.column_stack([A, np.full(n, np.nan)]))
+    assert eff[4] == 0.0 and np.isnan(eff[5])  # zero column -> 0, NaN column -> NaN
 
     boot1 = _poles.bootstrap_activity_tails(A[:, :4], n_boot=120, seed=0)
     boot2 = _poles.bootstrap_activity_tails(A[:, :4], n_boot=120, seed=0)
@@ -211,8 +212,13 @@ def test_classify_poles_unimodal_program_features_and_view_safety():
     for pole_arg, n_exp in [("primary", 20), ("repressed", 20), ("+", 20), ("-", 20), ("both", 40)]:
         assert len(pf.get.program_features(adata, "c1", pole=pole_arg)) == n_exp
     assert len(pf.get.program_features(adata, "c1", pole="+", only_sig=False)) > 20
-    assert pf.get.program_features(adata, "c1", pole="+", min_beta_within=0.5).empty
+    assert pf.get.program_features(adata, "c1", pole="+", min_feature_beta=0.5).empty
     assert pf.get.program_features(adata, "c1", pole="+", alpha=1e-9).empty
+    # min_beta_within forwards to pole_table; stray pole_kwargs rejected for explicit poles
+    assert pf.get.pole_table(adata, min_beta_within=0.21).loc["c1", "primary_pole"] == "+"
+    assert len(pf.get.program_features(adata, "c1", pole="primary", min_beta_within=0.21)) == 20
+    with pytest.raises(TypeError, match="pole_table threshold kwargs"):
+        pf.get.program_features(adata, "c1", pole="+", min_beta_within=0.1)
 
     # bshare == 1.0 + NaN coef -> positive coefs kept; NaN coef has pole "" & NaN signed_loading_sd
     ad_edge = adata.copy()
@@ -231,6 +237,10 @@ def test_classify_poles_unimodal_program_features_and_view_safety():
     ad_single.obs["donor"] = np.repeat(["D0", "D1"], ad_single.n_obs // 2)
     with pytest.warns(UserWarning, match="without sample_key"):
         pf.tl.classify_poles(ad_single, sample_key="donor", n_boot=0)
+    ad_na = _make_synthetic_adata()
+    ad_na.obs.loc[ad_na.obs_names[0], "sample"] = np.nan
+    with pytest.raises(ValueError, match="missing values"):
+        pf.tl.classify_poles(ad_na, sample_key="sample", n_boot=0)
 
     # Copy-number join & feature-reordering guard
     cn_flags = [False, True, False, False, False, False]
@@ -274,6 +284,8 @@ def test_cell_only_gaussian_noise_and_multimodal_joint_roundtrip(tmp_path):
 
     pf.tl.classify_poles(ad_mm, glm_keys="feature_split_glm_rna", n_boot=0, key_added="p_str")
     assert list(ad_mm.uns["pf_gica"]["p_str"]["glm_keys"]) == ["rna"]
+    with pytest.raises(KeyError, match="not in pole support"):
+        pf.pl.pole_diagnostics(ad_mm, components=[0], poles_key="p_str", modality="atac")
     del ad_mm.uns["pf_gica"]["p_str"]
 
     pf.tl.classify_poles(ad_mm, n_boot=60, seed=0)
@@ -333,10 +345,13 @@ def test_pole_plots_across_modes_and_edge_cases(tmp_path, mode):
         assert len(fig1.axes[1].texts) == 1 and fig1.axes[0].get_ylim()[0] <= 0.0
         assert fig1.axes[1].get_ylim()[0] <= -0.08 and p_sum.exists()
         pf.pl.pole_summary(adata, min_tail_reach=10.0)  # high reach_cut must not invert cone
-        pf.pl.pole_diagnostics(adata, labels={"c0": "Axis"}, save=p_diag)
-        assert p_diag.exists()
+        fig_d = pf.pl.pole_diagnostics(adata, components=[2], labels={"c2": "Sparse"}, save=p_diag)
+        # Boundary bin is rendered (sparse tail at max edge stays above density floor)
+        assert float(fig_d.axes[0].lines[1].get_ydata().max()) > -3.5 and p_diag.exists()
         with pytest.raises(ValueError, match="at least one component"):
             pf.pl.pole_diagnostics(adata, components=[])
+        with pytest.raises(ValueError, match="n_top_features"):
+            pf.pl.pole_diagnostics(adata, components=[0], n_top_features=0)
     elif mode == "multimodal":
         for m in ("rna", "atac"):
             adata.uns["pf_gica"]["poles"]["modality_support"][m]["beta_within_pos"][5] = np.nan

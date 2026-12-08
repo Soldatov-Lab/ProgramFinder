@@ -113,14 +113,12 @@ def _annotate_panel2(ax, b_prim, b_opp, arch, annotate_top, labels):
 
 
 def _plot_log10_density(ax, vals, edges, total_n, ymin_log, *, color, fill_alpha, lw, label, z):
-    counts, _ = np.histogram(np.clip(vals, edges[0], edges[-1] - 1e-9), bins=edges)
+    counts, _ = np.histogram(vals, bins=edges)
     dens = counts / (total_n * (edges[1] - edges[0]))
     y = np.where(dens > 10**ymin_log, np.log10(np.maximum(dens, 1e-12)), ymin_log)
     centers = 0.5 * (edges[:-1] + edges[1:])
-    ax.fill_between(centers[1:-1], ymin_log, y[1:-1], color=color, alpha=fill_alpha, zorder=z)
-    ax.plot(
-        centers[1:-1], y[1:-1], color=INK if lw > 1.3 else color, lw=lw, label=label, zorder=z + 2
-    )
+    ax.fill_between(centers, ymin_log, y, color=color, alpha=fill_alpha, zorder=z)
+    ax.plot(centers, y, color=INK if lw > 1.3 else color, lw=lw, label=label, zorder=z + 2)
 
 
 def pole_summary(
@@ -283,6 +281,8 @@ def pole_diagnostics(
     )
     if not comp_indices:
         raise ValueError("components must contain at least one component")
+    if int(n_top_features) < 1:
+        raise ValueError(f"n_top_features must be >= 1, got {n_top_features!r}")
 
     _, _, _, Z_sub = _poles.mad_tail_reach(A[:, comp_indices], tail_q=tail_q)
     prim_sgn = _poles.primary_sign(ptbl)
@@ -293,15 +293,20 @@ def pole_diagnostics(
     if has_glm:
         if subkey not in adata.uns[key]:
             raise KeyError(f"no {subkey!r} under adata.uns[{key!r}]")
+        mod_sup_map = poles_spec.get("modality_support", {})
+        if mod_label not in mod_sup_map:
+            raise KeyError(
+                f"modality {mod_label!r} not in pole support; available: {sorted(mod_sup_map)}"
+            )
         glm_res = adata.uns[key][subkey]
         _, L_sd_all = _poles.glm_fitted_loadings(adata, key, glm_res)
         scale_w = _poles.within_sample_scale(glm_res, K)
         alpha = float(params.get("alpha", 0.05))
-        mod_sup = poles_spec["modality_support"][mod_label]
+        mod_sup = mod_sup_map[mod_label]
 
     sample_key = params.get("sample_key")
     s_arr = (
-        adata.obs[sample_key].astype(str).to_numpy()
+        adata.obs[sample_key].to_numpy(dtype=str)
         if sample_key is not None and sample_key in adata.obs
         else None
     )

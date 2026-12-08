@@ -118,18 +118,27 @@ def classify_poles(
     if resolved_sample_key is not None:
         if resolved_sample_key not in adata.obs:
             raise KeyError(f"sample_key {resolved_sample_key!r} not found in adata.obs")
+        s_ser = adata.obs[resolved_sample_key]
+        if s_ser.isna().any():
+            raise ValueError(f"sample_key {resolved_sample_key!r} contains missing values")
         had_obs_sample = True
-        samples = adata.obs[resolved_sample_key].astype(str).to_numpy()
+        samples = s_ser.to_numpy(dtype=str)
         if np.unique(samples).size <= 1:
             samples, resolved_sample_key = None, None
 
     modality_support: dict[str, dict[str, np.ndarray]] = {}
     for label, sk in glm_map.items():
         glm_res = gica_spec[sk]
-        if resolved_sample_key is not None and glm_res.get("params", {}).get("sample_key") is None:
+        glm_sk = glm_res.get("params", {}).get("sample_key")
+        if resolved_sample_key is not None and glm_sk != resolved_sample_key:
+            detail = (
+                "was fit without sample_key; beta_within uses unadjusted scale=1.0"
+                if glm_sk is None
+                else f"was fit with sample_key={glm_sk!r}"
+            )
             warnings.warn(
-                f"sample_key={resolved_sample_key!r} passed to tl.classify_poles, but GLM "
-                f"{sk!r} was fit without sample_key; beta_within uses unadjusted scale=1.0",
+                f"sample_key={resolved_sample_key!r} passed to tl.classify_poles, "
+                f"but GLM {sk!r} {detail}",
                 UserWarning,
                 stacklevel=2,
             )
