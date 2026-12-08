@@ -124,6 +124,17 @@ def test_knn_union_graph_masks_same_run_edges():
     assert edges.shape[0] > 0
     assert np.all(run_idx[edges[:, 0]] != run_idx[edges[:, 1]])
 
+    # Chunked abs_corr_matrix matches single-chunk exact correlations
+    rng = np.random.default_rng(11)
+    refits = rng.standard_normal((5, 200, 3)).astype(np.float32)
+    R_full, _, _ = _ic_map.abs_corr_matrix(refits, use_gpu=False, cell_chunk=500)
+    R_chunked, _, _ = _ic_map.abs_corr_matrix(refits, use_gpu=False, cell_chunk=37)
+    np.testing.assert_allclose(R_chunked, R_full, atol=1e-6)
+
+    # cugraph backend refuses CPU mode explicitly
+    with pytest.raises(ValueError, match="use_gpu=True"):
+        _ic_map.forceatlas2_layout(4, np.array([[0, 1]], dtype=np.int64), np.array([1.0]), use_gpu=False, backend="cugraph")
+
 
 def test_ic_map_recovers_axes_rotating_group_and_outlier_tolerance():
     rng = np.random.default_rng(1)
@@ -280,8 +291,12 @@ def test_unimodal_feature_cell_bootstrap_h5ad_roundtrip_and_plotting(tmp_path):
         pf.tl.gica_stability(adata, bootstraps=1, build_map=True, device="cpu")
     with pytest.raises(ValueError, match="fa2_backend"):
         pf.tl.gica_stability(adata, bootstraps=2, fa2_backend="bogus", device="cpu")
+    with pytest.raises(ValueError, match="fa2_backend='cugraph'"):
+        pf.tl.gica_stability(adata, bootstraps=2, fa2_backend="cugraph", device="cpu")
     with pytest.raises(ValueError, match="bootstraps > 0"):
         pf.tl.gica_stability(adata, bootstraps=0, groups=[[0, 1]], device="cpu")
+    with pytest.raises(TypeError, match="integers"):
+        pf.tl.gica_stability(adata, bootstraps=2, groups=[[0.9, 1]], device="cpu")
 
     # Feature bootstrap + memmapped keep_refits + built-in IC map
     refits_path = tmp_path / "refits.npy"
@@ -337,11 +352,13 @@ def test_unimodal_feature_cell_bootstrap_h5ad_roundtrip_and_plotting(tmp_path):
     assert pf.get.stability_groups(adata)["group"].tolist() == ["c0+c1"]
     adata.write_h5ad(tmp_path / "custom_groups.h5ad")
 
-    # color_by="verdict" raises cleanly when groups are missing
+    # color_by="verdict" raises cleanly when groups are missing without leaking a figure
     adata_nogrp = adata.copy()
     del adata_nogrp.uns["pf_gica"]["stability"]["groups"]
+    figs_before = len(plt.get_fignums())
     with pytest.raises(KeyError, match="verdict"):
         pf.pl.stability_map(adata_nogrp, color_by="verdict")
+    assert len(plt.get_fignums()) == figs_before
 
     # Cell bootstrap with ultra-rare 2-cell gene (uses frozen draw null cleanly)
     X_lil = adata.X.tolil()

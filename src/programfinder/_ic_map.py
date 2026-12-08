@@ -39,46 +39,52 @@ __all__ = [
 ]
 
 
-def abs_corr_matrix(refit_activities, *, use_gpu: bool = True):
+def abs_corr_matrix(refit_activities, *, use_gpu: bool = True, cell_chunk: int = 32768):
     """Pairwise ``|Pearson r|`` between all ``B * r`` refit IC activity vectors.
 
-    Processes refits one run at a time so memmapped ``(B, n_cells, r)`` arrays
-    stay bounded in memory. Node index ``b * r + k`` corresponds to bootstrap
+    Accumulates means, norms, and the ``(B*r, B*r)`` Gram matrix over cell
+    chunks so memmapped ``(B, n_cells, r)`` arrays are never materialized whole
+    in host RAM or GPU VRAM. Node index ``b * r + k`` corresponds to bootstrap
     ``b`` and reference slot ``k``. Returns ``(R, run_idx, slot_idx)`` on host.
     """
     shape = getattr(refit_activities, "shape", None)
     if shape is None:
         refit_activities = np.asarray(refit_activities, dtype=np.float32)
         shape = refit_activities.shape
-    if len(shape) != 3 or shape[0] == 0 or shape[2] == 0:
+    if len(shape) != 3 or shape[0] == 0 or shape[1] == 0 or shape[2] == 0:
         raise ValueError(
-            f"refit_activities must have shape (B, n_cells, r) with B, r > 0, got {shape}"
+            f"refit_activities must have shape (B, n_cells, r) with B, n_cells, r > 0, got {shape}"
         )
     B, n_cells, r = int(shape[0]), int(shape[1]), int(shape[2])
+    n_nodes = B * r
+    chunk = max(1, min(int(cell_chunk), n_cells))
     xp, _ = array_module(use_gpu)
 
-    # Normalize each run's (r, n_cells) block in float32, one run at a time
-    blocks = []
-    for b in range(B):
-        blk = np.asarray(refit_activities[b], dtype=np.float32).T  # (r, n_cells)
-        blk = blk - blk.mean(axis=1, keepdims=True)
-        norms = np.linalg.norm(blk, axis=1, keepdims=True)
-        blk = blk / np.maximum(norms, np.float32(1e-30))
-        blocks.append(blk)
+    # Pass 1: exact per-node means over cell chunks (float64 accumulators)
+    sums = np.zeros(n_nodes, dtype=np.float64)
+    for start in range(0, n_cells, chunk):
+        end = min(start + chunk, n_cells)
+        # (B, chunk_len, r) -> (chunk_len, B*r)
+        blk = np.asarray(refit_activities[:, start:end, :], dtype=np.float32)
+        flat = blk.transpose(1, 0, 2).reshape(end - start, n_nodes)
+        sums += flat.sum(axis=0, dtype=np.float64)
+    means = (sums / n_cells).astype(np.float32)
 
-    n_nodes = B * r
-    R = np.empty((n_nodes, n_nodes), dtype=np.float64)
-    for b1 in range(B):
-        X1 = xp.asarray(blocks[b1], dtype=xp.float32)
-        s1, e1 = b1 * r, (b1 + 1) * r
-        for b2 in range(b1, B):
-            X2 = X1 if b2 == b1 else xp.asarray(blocks[b2], dtype=xp.float32)
-            G = np.asarray(to_host(xp.abs(X1 @ X2.T), xp), dtype=np.float64)
-            G = np.clip(G, 0.0, 1.0)
-            s2, e2 = b2 * r, (b2 + 1) * r
-            R[s1:e1, s2:e2] = G
-            if b2 != b1:
-                R[s2:e2, s1:e1] = G.T
+    # Pass 2: accumulate centred Gram matrix X_c^T X_c in a single pass per chunk
+    means_xp = xp.asarray(means, dtype=xp.float32)[None, :]
+    gram = xp.zeros((n_nodes, n_nodes), dtype=xp.float64)
+    for start in range(0, n_cells, chunk):
+        end = min(start + chunk, n_cells)
+        blk = np.asarray(refit_activities[:, start:end, :], dtype=np.float32)
+        flat = blk.transpose(1, 0, 2).reshape(end - start, n_nodes)
+        Xc = xp.asarray(flat, dtype=xp.float32) - means_xp
+        gram += (Xc.T @ Xc).astype(xp.float64)
+        del Xc
+
+    G = np.asarray(to_host(gram, xp), dtype=np.float64)
+    norms = np.sqrt(np.maximum(np.diag(G), 0.0))
+    denom = np.maximum(np.outer(norms, norms), 1e-300)
+    R = np.clip(np.abs(G) / denom, 0.0, 1.0)
     np.fill_diagonal(R, 1.0)
     run_idx = np.repeat(np.arange(B, dtype=np.int64), r)
     slot_idx = np.tile(np.arange(r, dtype=np.int64), B)
@@ -409,6 +415,8 @@ def forceatlas2_layout(
     """
     if backend not in ("auto", "cugraph", "vectorized"):
         raise ValueError(f"backend must be 'auto', 'cugraph', or 'vectorized', got {backend!r}")
+    if backend == "cugraph" and not use_gpu:
+        raise ValueError("backend='cugraph' requires use_gpu=True (pass device='gpu' or 'auto')")
     if n_nodes == 0:
         return np.empty((0, 2), dtype=np.float64), "numpy_fa2"
     if n_nodes == 1:
@@ -417,9 +425,15 @@ def forceatlas2_layout(
     # Only dispatch to cuGraph when every vertex has an incident edge (edgelist
     # graphs omit isolated vertices) and a CUDA GPU is actually available.
     has_isolated = edges.shape[0] == 0 or np.unique(edges).size < n_nodes
+    if backend == "cugraph" and has_isolated:
+        raise ValueError(
+            "backend='cugraph' cannot lay out graphs with isolated vertices; "
+            "use backend='auto' or 'vectorized'"
+        )
     try_cugraph = (
         not has_isolated
-        and (backend == "cugraph" or (backend == "auto" and use_gpu and gpu_available()))
+        and use_gpu
+        and (backend == "cugraph" or (backend == "auto" and gpu_available()))
     )
     if try_cugraph:
         try:
@@ -666,7 +680,7 @@ def build_ic_map(
         if bridge_min_edges is None
         else max(1, int(bridge_min_edges))
     )
-    k_eff = min(int(n_neighbors), max(1, B - 1))
+    k_eff = min(max(int(n_neighbors), 1), max(1, B - 1))
 
     R, run_idx, slot_idx = abs_corr_matrix(refit_activities, use_gpu=use_gpu)
     edges, weights = knn_union_graph(R, n_neighbors=k_eff, run_idx=run_idx)

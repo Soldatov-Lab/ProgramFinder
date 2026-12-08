@@ -96,6 +96,11 @@ def stability_map(
         raise KeyError(
             f"no IC stability map under {key!r}; run tl.gica_stability(..., bootstraps=..., build_map=True)"
         )
+    if color_by == "verdict" and ("groups" not in stab or "verdict" not in stab["groups"]):
+        raise KeyError(
+            f"color_by='verdict' requires stability['groups']['verdict'] under {key!r}; "
+            "use color_by='cluster' or 'slot', or rerun tl.gica_stability(..., build_map=True)"
+        )
 
     imap = stab["ic_map"]
     coords = np.asarray(imap["fa2"], dtype=np.float64)
@@ -149,11 +154,6 @@ def stability_map(
 
     # 2. Scatter refit IC points
     if color_by == "verdict":
-        if "groups" not in stab or "verdict" not in stab["groups"]:
-            raise KeyError(
-                f"color_by='verdict' requires stability['groups']['verdict'] under {key!r}; "
-                "use color_by='cluster' or 'slot', or rerun tl.gica_stability(..., build_map=True)"
-            )
         verdicts = np.asarray(stab["groups"]["verdict"], dtype=str)
         pt_verdict = verdicts[slot]
         for label in ("axis", "group", "unresolved", "low support"):

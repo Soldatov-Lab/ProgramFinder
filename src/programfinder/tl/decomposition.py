@@ -364,10 +364,11 @@ def _make_cell_bootstrap_refit_fn(
                 method=pca_method,
             )
             P_b = np.asarray(pca_b["components"], dtype=np.float64)
-            if P_b.shape[0] != n_comps:
+            sv_b = np.asarray(pca_b["singular_values"], dtype=np.float64)
+            if P_b.shape[0] != n_comps or sv_b.size != n_comps or not np.all(np.isfinite(sv_b)) or sv_b.min() <= 1e-10 * max(float(sv_b.max()), 1e-30):
                 raise RuntimeError(
-                    f"joint cell bootstrap PCA returned {P_b.shape[0]} components, "
-                    f"expected {n_comps}"
+                    f"joint cell bootstrap PCA was rank-deficient (shape {P_b.shape}, "
+                    f"min sv={float(sv_b.min()) if sv_b.size else 0.0:.2e})"
                 )
             # Project the full original cohort through each modality's frozen draw null
             Z_orig = np.zeros((adata.n_obs, n_comps), dtype=np.float64)
@@ -385,7 +386,7 @@ def _make_cell_bootstrap_refit_fn(
                 )
                 del orig_op_m, V_m
             mod_sl = boot_stack.slices if use_balanced else None
-            del boot_blocks, boot_stack
+            del cop_m, boot_blocks, boot_stack, pca_b
             fit_b = feature_ica(Z_orig, P_b, seed=draw_seed, modality_slices=mod_sl, **ica_kw)
             _free_xp_pool(xp)
             return fit_b["activities"]
@@ -419,10 +420,12 @@ def _make_cell_bootstrap_refit_fn(
             method=pca_method,
         )
         P_b = np.asarray(pca_b["components"], dtype=np.float64)
-        del boot_op
-        if P_b.shape[0] != n_comps:
+        sv_b = np.asarray(pca_b["singular_values"], dtype=np.float64)
+        del boot_op, pca_b
+        if P_b.shape[0] != n_comps or sv_b.size != n_comps or not np.all(np.isfinite(sv_b)) or sv_b.min() <= 1e-10 * max(float(sv_b.max()), 1e-30):
             raise RuntimeError(
-                f"cell bootstrap PCA returned {P_b.shape[0]} components, expected {n_comps}"
+                f"cell bootstrap PCA was rank-deficient (shape {P_b.shape}, "
+                f"min sv={float(sv_b.min()) if sv_b.size else 0.0:.2e})"
             )
         # Project the full original cohort through the draw's frozen residual null
         orig_op, alive = _build_heldout_operator(
@@ -444,7 +447,11 @@ def _validate_custom_groups(groups, r: int) -> list[list[int]]:
     validated: list[list[int]] = []
     seen: set[tuple[int, ...]] = set()
     for g in groups:
-        members = [int(m) for m in g]
+        members: list[int] = []
+        for m in g:
+            if not isinstance(m, (int, np.integer)) or isinstance(m, (bool, np.bool_)):
+                raise TypeError(f"group indices must be integers, got {m!r}")
+            members.append(int(m))
         if len(members) == 0:
             raise ValueError("each custom group must contain at least one component index")
         if len(set(members)) != len(members):
@@ -555,8 +562,21 @@ def gica_stability(
             "pass bootstraps >= 2 or build_map=False"
         )
 
+    if split_mask is not None and contrast != "jade":
+        raise NotImplementedError(
+            "the split-half check is defined for the jade contrast only. "
+            f"Pass split_mask=None for contrast={contrast!r}."
+        )
+    if n_boot and bootstrap_axis == "features" and contrast != "jade":
+        raise NotImplementedError(
+            "feature bootstrapping is defined for contrast='jade' only; use "
+            "bootstrap_axis='cells' for contrast='picard'."
+        )
+
     device = resolve_device(device)
     use_gpu = device == "gpu"
+    if n_boot and build_map and fa2_backend == "cugraph" and not use_gpu:
+        raise ValueError("fa2_backend='cugraph' requires device='gpu' (or 'auto' with CUDA)")
     params = spec["params"]
     scores, components = _span(adata, params["use_key"], params["n_comps"])
     n_comps = int(components.shape[0])
@@ -598,17 +618,6 @@ def gica_stability(
             sched["restarts"] = _pack_records_dict(sched["restarts"])
             out["restart"] = sched
         stable &= sched["worst_abs_r"] > stable_r
-
-    if split_mask is not None and contrast != "jade":
-        raise NotImplementedError(
-            "the split-half check is defined for the jade contrast only. "
-            f"Pass split_mask=None for contrast={contrast!r}."
-        )
-    if n_boot and bootstrap_axis == "features" and contrast != "jade":
-        raise NotImplementedError(
-            "feature bootstrapping is defined for contrast='jade' only; use "
-            "bootstrap_axis='cells' for contrast='picard'."
-        )
 
     if n_boot:
         need_refits = bool(build_map) or validated_groups is not None
