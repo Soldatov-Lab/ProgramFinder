@@ -63,15 +63,15 @@ calls so thresholds can be tuned without refitting.
   <text x="108" y="281" text-anchor="middle" class="pf-s-sub" style="font-size:9.5px">→ orientation ∈ {+1, 0, −1}</text>
 </svg>
 <svg viewBox="216 0 216 316" style="flex-grow: 216; --pf-b: 50%" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <!-- Step 2: Sample recurrence (optional) -->
+  <!-- Step 2: Sample dominance & offset (optional) -->
   <rect x="227" y="12" width="194" height="292" rx="7" class="pf-s-card"/>
-  <text x="324" y="32" text-anchor="middle" class="pf-s-tred">Step 2 · Sample recurrence</text>
+  <text x="324" y="32" text-anchor="middle" class="pf-s-tred">Step 2 · Sample dominance</text>
   <text x="324" y="47" text-anchor="middle" class="pf-s-sub">when sample_key has ≥ 2 donors</text>
-  <!-- Recurrent vs donor-specific illustration -->
+  <!-- Shared vs donor-specific illustration -->
   <rect x="239" y="56" width="170" height="96" rx="4" class="pf-s-card"/>
   <text x="324" y="72" text-anchor="middle" class="pf-s-label" style="font-size:10px">Tail cells across donors</text>
-  <!-- Row A: recurrent -->
-  <text x="245" y="96" class="pf-s-tgreen" style="font-size:9px">Recurrent</text>
+  <!-- Row A: shared -->
+  <text x="245" y="96" class="pf-s-tgreen" style="font-size:9px">Shared</text>
   <rect x="297" y="86" width="24" height="14" rx="2" class="pf-s-blue"/>
   <rect x="324" y="86" width="24" height="14" rx="2" class="pf-s-green"/>
   <rect x="351" y="86" width="24" height="14" rx="2" class="pf-s-amber"/>
@@ -151,7 +151,7 @@ calls so thresholds can be tuned without refitting.
   <line x1="637" y1="158" x2="656" y2="158" class="pf-s-link pf-s-line" marker-end="url(#arr-pc1)"/>
 </svg>
 </div>
-<figcaption><strong>End-to-end pole classification pipeline (<code>tl.classify_poles</code>).</strong> Continuous cell-space reach, sample recurrence, and per-pole FWL-rescaled GLM support are computed once on CPU and stored under <code>adata.uns[gica_key]["poles"]</code>; view-time thresholds in <code>get.pole_table</code>, <code>get.program_features</code>, and <code>pl.pole_*</code> can be adjusted without refitting.</figcaption>
+<figcaption><strong>End-to-end pole classification pipeline (<code>tl.classify_poles</code>).</strong> Continuous cell-space reach, sample concentration/offset, and per-pole FWL-rescaled GLM support are computed once on CPU and stored under <code>adata.uns[gica_key]["poles"]</code>; view-time thresholds in <code>get.pole_table</code>, <code>get.program_features</code>, and <code>pl.pole_*</code> can be adjusted without refitting.</figcaption>
 </figure>
 ```
 
@@ -321,19 +321,37 @@ $$r_+ = \max\!\big(Q_{1-q}(z),\, 0\big), \qquad r_- = \max\!\big(-Q_{q}(z),\, 0\
 For a standard Gaussian $\mathcal{N}(0, 1)$ at $q = 0.01$, both reaches equal
 $\Phi^{-1}(0.99) = 2.33$ and $\text{tail\_symmetry} = 1$.
 
+:::{admonition} Why median + MAD rather than mean + SD?
+:class: note
+
+Rare active states (e.g. 1–5% of cells with high positive activity) distort
+ordinary $z$-scores in two ways: the **mean** is dragged toward the active
+tail—pushing the inactive bulk below zero, which shrinks $r_+$ and artificially
+inflates $r_-$—while the **global SD** is inflated by squared tail deviations,
+compressing the background bulk and understating how far the active tail sticks
+out. Anchoring at the **median** and scaling by $1.4826\,\operatorname{MAD}$
+measures tail reach directly in units of the **inactive bulk width** while
+keeping pure $\mathcal{N}(0, 1)$ noise components calibrated to the exact
+Gaussian reference ($1.4826 = 1 / \Phi^{-1}(0.75)$). By contrast,
+`between_sample_share` and the FWL rescaling below still use ordinary
+variance/SD because {func}`~programfinder.tl.feature_split_glm` standardises
+its IC predictors by ordinary SD.
+:::
+
 To assign a canonical sign without mutating `X_pf_gica`, `n_boot=200` cell-level
 bootstrap resamples compute the 95% interval $[L, U]$ of $r_+ - r_-$:
 
 $$\text{orientation} = \begin{cases} +1 & L > 0, \\ -1 & U < 0, \\ 0 & L \le 0 \le U. \end{cases}$$
 
 Resampling cells (rather than donors) keeps genuine single-donor programs
-cleanly oriented while sample recurrence is tracked separately. Setting
+cleanly oriented while sample concentration is tracked separately. Setting
 `n_boot=0` orients deterministically by $\operatorname{sign}(r_+ - r_-)$.
 
-### 2. Sample recurrence & FWL within-sample effect rescaling
+### 2. Sample concentration & FWL within-sample effect rescaling
 
-When `sample_key` identifies $\ge 2$ biological samples, two orthogonal sample
-diagnostics are recorded:
+When `sample_key` identifies $\ge 2$ biological samples, two single-fit sample
+diagnostics are recorded (tracking sample offset and tail dominance within the
+fitted basis, distinct from leave-one-sample-out refit recurrence):
 
 - **`between_sample_share` ($b_k \in [0, 1]$):** fraction of total activity
   variance explained by sample means ($\text{Var}_{\text{between}} /
