@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import numpy as np
 
-from .pp import residual_operator as operator  # noqa: F401  (re-exported)
+from . import _poles
+from .pp import residual_operator as operator
 
 __all__ = [
     "activities", "copy_number_table", "feature_split_glm_features",
     "feature_split_glm_table", "joint_rank_scan_table",
     "joint_rank_screen_table", "joint_rank_spectra_table", "joint_screen_table",
     "loadings", "mcv_weight_table",
-    "operator", "pcs", "rank_scan_table", "rank_screen_table", "screen_table", "stability_table",
+    "operator", "pcs", "pole_table", "program_features",
+    "rank_scan_table", "rank_screen_table", "screen_table", "stability_table",
 ]
 
 
@@ -442,12 +444,7 @@ def feature_split_glm_features(
 
     res = _resolve_feature_split_glm(adata, key, modality=modality, result_key=result_key)
     K = len(res["r_ab"])
-    if isinstance(component, str) and component.startswith("c") and component[1:].isdigit():
-        k = int(component[1:])
-    else:
-        k = int(component)
-    if not (0 <= k < K):
-        raise IndexError(f"component {component!r} out of range for K={K}")
+    k = _poles.parse_component_index(component, K)
 
     feats = np.asarray(res["features"], dtype=np.int64)
     df = pd.DataFrame({
@@ -467,3 +464,189 @@ def feature_split_glm_features(
         ["qvalue", "_abs_coef"], ascending=[True, False], na_position="last"
     )
     return df.drop(columns=["_abs_coef"]).reset_index(drop=True)
+
+
+def pole_table(
+    adata,
+    key="pf_gica",
+    *,
+    poles_key="poles",
+    min_tail_symmetry: float = _poles.DEFAULTS["min_tail_symmetry"],
+    min_tail_reach: float | None = _poles.DEFAULTS["min_tail_reach"],
+    min_beta_within: float = _poles.DEFAULTS["min_beta_within"],
+    min_conf: float = _poles.DEFAULTS["min_conf"],
+    min_n_sig: int = _poles.DEFAULTS["min_n_sig"],
+    sample_level_share: float = _poles.DEFAULTS["sample_level_share"],
+    spike_support: float = 100.0,
+):
+    """One row per IC summarizing :func:`programfinder.tl.classify_poles`.
+
+    View-time ``architecture`` labels (``two_tail_axis``, ``one_tail_repressed``,
+    ``one_tail``, ``unassessable_sample``, ``unconfirmed``, or ``symmetric`` in
+    cell-only mode) are computed from stored continuous statistics so thresholds
+    can be tuned without refitting.
+    """
+    import pandas as pd
+
+    if key not in adata.uns or poles_key not in adata.uns[key]:
+        raise KeyError(
+            f"no pole classification under adata.uns[{key!r}][{poles_key!r}]; "
+            "run tl.classify_poles first"
+        )
+    spec = adata.uns[key]
+    p = spec[poles_key]
+    mod_sup = p.get("modality_support", {})
+    eff = np.asarray(p["effective_support"], dtype=np.float64)
+    bshare = np.asarray(p["between_sample_share"], dtype=np.float64)
+
+    cls = _poles.classify_architecture(
+        p,
+        min_tail_symmetry=min_tail_symmetry,
+        min_tail_reach=min_tail_reach,
+        min_beta_within=min_beta_within,
+        min_conf=min_conf,
+        min_n_sig=min_n_sig,
+        sample_level_share=sample_level_share,
+    )
+
+    K = len(p["tail_pos"])
+    table = pd.DataFrame(
+        {
+            "architecture": cls["architecture"],
+            "orientation": np.asarray(p["orientation"], dtype=np.int64),
+            "primary_pole": cls["primary_pole"],
+            "tail_pos": np.asarray(p["tail_pos"], dtype=np.float64),
+            "tail_neg": np.asarray(p["tail_neg"], dtype=np.float64),
+            "tail_symmetry": np.asarray(p["tail_symmetry"], dtype=np.float64),
+            "effective_support": eff,
+            "spike": eff < float(spike_support),
+        },
+        index=pd.Index([f"c{k}" for k in range(K)], name="ic"),
+    )
+
+    has_sample_key = p.get("params", {}).get("sample_key") is not None
+    if has_sample_key or np.any(np.isfinite(bshare)):
+        table["between_sample_share"] = bshare
+    if has_sample_key:
+        table["top_sample"] = np.asarray(p["top_sample"], dtype=str)
+        table["top_sample_tail_share"] = np.asarray(p["top_sample_tail_share"], dtype=np.float64)
+
+    if mod_sup:
+        table["pos_supported"] = cls["pos_supported"]
+        table["neg_supported"] = cls["neg_supported"]
+        multi = list(mod_sup) != ["features"]
+        for label, sup in mod_sup.items():
+            sfx = f"_{label}" if multi else ""
+            for col, dt in (
+                ("n_sig_pos", np.int64),
+                ("n_sig_neg", np.int64),
+                ("beta_within_pos", np.float64),
+                ("beta_within_neg", np.float64),
+                ("conf_top_pos", np.float64),
+                ("conf_top_neg", np.float64),
+            ):
+                table[f"{col}{sfx}"] = np.asarray(sup[col], dtype=dt)
+
+    if "copy_number" in spec:
+        table["copy_number"] = np.asarray(spec["copy_number"]["copy_number"], dtype=bool)
+    return table
+
+
+def program_features(
+    adata,
+    component,
+    key="pf_gica",
+    *,
+    pole: str = "primary",
+    modality=None,
+    result_key=None,
+    poles_key: str = "poles",
+    only_sig: bool = True,
+    alpha: float | None = None,
+    min_feature_beta: float = 0.0,
+    **pole_kwargs,
+):
+    """Oriented per-feature within-sample GLM table for one component.
+
+    Uses non-destructive orientation from :func:`programfinder.tl.classify_poles`
+    so ``pole="primary"`` returns the primary pole (following feature support on
+    ``one_tail`` ICs) and ``pole="opposite"`` (or ``"repressed"``) returns the
+    opposing pole regardless of raw ICA sign. Use ``min_feature_beta`` to filter
+    returned features; ``**pole_kwargs`` (e.g. ``min_beta_within``) are forwarded
+    to :func:`pole_table` when ``pole`` is ``"primary"``, ``"opposite"``, or
+    ``"repressed"``.
+    """
+    import pandas as pd
+
+    valid_poles = ("primary", "opposite", "repressed", "+", "-", "both")
+    if pole not in valid_poles:
+        raise ValueError(f"pole must be one of {valid_poles!r}, got {pole!r}")
+    if pole not in ("primary", "opposite", "repressed") and pole_kwargs:
+        bad = ", ".join(sorted(pole_kwargs))
+        raise TypeError(
+            f"pole_table threshold kwargs ({bad}) are only valid for "
+            f"pole in ('primary', 'opposite', 'repressed'), got pole={pole!r}"
+        )
+    if key not in adata.uns:
+        raise KeyError(f"adata.uns[{key!r}] not found; run tl.gica and tl.feature_split_glm first")
+
+    spec = adata.uns[key]
+    poles_spec = spec.get(poles_key)
+    subkey, _ = _poles.resolve_glm_subkey(
+        spec, poles_spec, modality=modality, result_key=result_key, allow_first=False
+    )
+    res = _resolve_feature_split_glm(adata, key, result_key=subkey)
+    K = int(np.asarray(res["coef"]).shape[1])
+    k = _poles.parse_component_index(component, K)
+
+    _, L_sd_all = _poles.glm_fitted_loadings(adata, key, res)
+    L_sd = L_sd_all[:, k]
+    coef = np.asarray(res["coef"][:, k], dtype=np.float64)
+    scale_w = float(_poles.within_sample_scale(res, K)[k])
+    beta_w = coef * scale_w
+    qval = np.asarray(res["qvalue"][:, k], dtype=np.float64)
+    fin_c = np.isfinite(coef)
+
+    if pole == "both":
+        sign = np.where(coef >= 0.0, 1.0, -1.0)
+        keep = np.ones(len(coef), dtype=bool)
+    else:
+        if pole in ("primary", "opposite", "repressed"):
+            ptbl = pole_table(adata, key=key, poles_key=poles_key, **pole_kwargs)
+            prim = float(_poles.primary_sign(ptbl)[k])
+            sign = prim if pole == "primary" else -prim
+        else:
+            sign = 1.0 if pole == "+" else -1.0
+        keep = (sign * coef) > 0.0
+
+    signed_beta = np.where(fin_c, sign * beta_w, np.nan)
+    signed_lsd = np.where(fin_c, sign * L_sd, np.nan)
+
+    if only_sig:
+        a_cut = float(
+            alpha
+            if alpha is not None
+            else (poles_spec or {}).get("params", {}).get(
+                "alpha", res.get("params", {}).get("alpha", 0.05)
+            )
+        )
+        keep &= np.isfinite(qval) & (qval < a_cut)
+    if float(min_feature_beta) > 0.0:
+        keep &= signed_beta >= float(min_feature_beta)
+
+    df = pd.DataFrame({
+        "feature": np.asarray(res["feature_names"], dtype=str)[keep],
+        "feature_index": np.asarray(res["features"], dtype=np.int64)[keep],
+        "pole": np.where(fin_c[keep], np.where(coef[keep] >= 0.0, "+", "-"), ""),
+        "loading_sd": L_sd[keep],
+        "beta_within": beta_w[keep],
+        "se_within": (np.asarray(res["se"][:, k], dtype=np.float64) * scale_w)[keep],
+        "coef": coef[keep],
+        "pvalue": np.asarray(res["pvalue"][:, k], dtype=np.float64)[keep],
+        "qvalue": qval[keep],
+        "signed_beta_within": signed_beta[keep],
+        "signed_loading_sd": signed_lsd[keep],
+    })
+    return df.sort_values(
+        ["qvalue", "signed_beta_within"], ascending=[True, False], na_position="last"
+    ).reset_index(drop=True)

@@ -96,7 +96,7 @@ def between_sample_share(activities: np.ndarray, samples) -> np.ndarray:
     _, codes = np.unique(np.asarray(samples), return_inverse=True)
     n_groups = int(codes.max()) + 1 if codes.size else 0
     if n_groups <= 1:
-        return np.zeros(A.shape[1], dtype=np.float64)
+        return np.full(A.shape[1], np.nan, dtype=np.float64)
     counts = np.bincount(codes, minlength=n_groups).astype(np.float64)
     means = np.zeros((n_groups, A.shape[1]), dtype=np.float64)
     np.add.at(means, codes, Ac)

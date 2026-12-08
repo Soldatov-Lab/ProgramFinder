@@ -7,6 +7,8 @@ to validate every program and discover its target genes/peaks, plus
 {func}`~programfinder.tl.chromosome_effects`,
 {func}`~programfinder.tl.copy_number_routes`,
 {func}`~programfinder.tl.genome_profiles`) for ATAC and multiome cohorts.
+For post-GLM tail geometry, canonical orientation, and per-pole architecture
+classification, see {doc}`pole_classification`.
 
 ## Feature-split joint GLM (`tl.feature_split_glm`)
 
@@ -254,3 +256,14 @@ summaries, not formal statistical tests of DNA copy number):
   piecewise-constant segmentation in the whitened activity metric, with
   regularisation selected by held-out block split and a one-SE rule
   ({func}`~programfinder.pl.genome_profiles`).
+
+---
+
+## Next step: Pole classification & orientation
+
+Once {func}`~programfinder.tl.feature_split_glm` has validated the extracted
+components, see {doc}`pole_classification` for how
+{func}`~programfinder.tl.classify_poles` determines non-destructive canonical
+sign orientation, FWL-rescaled per-pole feature support, and view-time
+architecture calls (`two_tail_axis`, `one_tail_repressed`, `one_tail`,
+`unassessable_sample`, `unconfirmed`).

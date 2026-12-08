@@ -18,6 +18,8 @@ Labelled pandas DataFrames reading stored ProgramFinder results out of
    screen_table
    feature_split_glm_table
    feature_split_glm_features
+   pole_table
+   program_features
    mcv_weight_table
    joint_rank_scan_table
    joint_rank_spectra_table
