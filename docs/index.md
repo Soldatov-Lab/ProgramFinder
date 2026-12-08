@@ -28,12 +28,23 @@ in hundreds of MB of device memory.
 ::::{grid} 1 1 2 2
 :gutter: 2
 
+:::{grid-item-card} {fas}`route` Pipeline overview
+:link: overview
+:link-type: doc
+:shadow: none
+
+End-to-end visual schematics for both the **unimodal (RNA / ATAC)** and
+**multi-modal (RNA + ATAC)** workflows, core spine vs. optional stability and
+genomic branches.
+:::
+
 :::{grid-item-card} {fas}`download` Installation
 :link: install
 :link-type: doc
 :shadow: none
 
-CPU and CUDA 12 GPU setup, optional extras (`cuglm`, `picard`, `io`, `plot`).
+CPU and RAPIDS (`rapids-cu12` / `rapids-cu13`) GPU setup, optional extras
+(`graph`, `glm`, `picard`, `io`, `plot`).
 :::
 
 :::{grid-item-card} {fas}`flask` Tutorials
@@ -70,6 +81,7 @@ Scanpy-style namespaces: `pp`, `tl`, `pl`, `get`, and streaming `io`.
 :caption: Guide
 
 install
+overview
 methods
 ```
 

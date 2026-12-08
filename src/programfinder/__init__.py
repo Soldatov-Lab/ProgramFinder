@@ -12,7 +12,7 @@
 Lower-level building blocks are importable from the private modules:
 ``_residual`` (matrix-free NB / Bernoulli Pearson residual operators),
 ``_pca`` (centred randomized PCA), ``_basis`` (feature whitening, contrasts,
-read-out), ``_jade`` (JADE), ``_stability``, ``_dependence`` and ``_screen``.
+read-out), ``_jade`` (JADE), ``_stability``, ``_ic_map`` and ``_screen``.
 """
 
 from . import get, io, pl, pp, tl

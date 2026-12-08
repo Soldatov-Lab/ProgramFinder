@@ -15,7 +15,6 @@ chromosome-scale dosage read-outs on `AnnData`.
    pca
    gica
    gica_stability
-   gica_dependence
 ```
 
 ## Multi-modal joint PCA & selection

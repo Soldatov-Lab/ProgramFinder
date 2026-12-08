@@ -1,14 +1,13 @@
 # Development
 
-Clone `ProgramFinder` beside `cuglm` (referenced as a `uv` editable path source
-at `../cuglm`), then install the development and test extras:
+Install the development and test extras (add `--extra glm` for `cuglm`):
 
 ```bash
-uv sync --extra gpu --extra io --extra plot --extra test
+uv sync --extra rapids-cu12 --extra glm --extra graph --extra io --extra plot --extra test
 pytest
 ```
 
-On CPU-only machines, drop `--extra gpu`: the CPU tests run without CUDA, and
+On CPU-only machines, drop `--extra rapids-cu12`: the CPU tests run without CUDA, and
 GPU parity tests skip automatically when CuPy / CUDA is unavailable.
 
 ## Linting

@@ -39,10 +39,14 @@ exclude_patterns = ["_build", "**.ipynb_checkpoints"]
 autodoc_member_order = "bysource"
 autodoc_typehints = "description"
 autodoc_mock_imports = [
+    "cudf",
+    "cugraph",
     "cuglm",
     "cupy",
     "cupyx",
     "h5py",
+    "igraph",
+    "leidenalg",
     "picard",
 ]
 autosummary_generate = True

@@ -15,10 +15,9 @@ counts (AnnData)
   -> tl.joint_rank_scan    held-out feature-half prefix CCA vs. permutation null for joint PCA rank
   -> tl.joint_pca          matrix-free weighted stacked multi-modal randomized PCA
   -> tl.feature_split_glm  held-out feature-split joint GLM screen via cuglm (unimodal & joint RNA/ATAC)
-  -> tl.gica_stability     Jacobi schedules (jade) or restarts (picard), feature bootstraps, split halves
-  -> tl.gica_dependence    one-fit residual dependence between components: partners and proposed groups
-  -> tl.gica_stability(groups=...)   does a group's span come back where its axes do not
-  -> get.*                 labelled DataFrames of activities, loadings, reliability, rank screen
+  -> tl.classify_poles     tail geometry, orientation & per-pole within-sample GLM support
+  -> tl.gica_stability     schedules/restarts, feature or cell bootstraps -> IC |r| kNN / Leiden / FA2 map & bridge groups
+  -> get.*                 labelled DataFrames of activities, loadings, poles, stability, rank screen
 
 genomic read-outs of the loadings (pf.tl.genomic / pf.pl.genomic)
   -> pp.feature_coordinates   var["pf_chrom"], var["pf_mid"] from peak names or var columns
@@ -36,8 +35,8 @@ matrix runs on one GPU in device memory measured in hundreds of MB.
 ## Install
 
 ```bash
-python -m pip install -e '.[test,io,plot]'        # CPU
-python -m pip install -e '.[test,io,plot,gpu]'    # + cupy (CUDA 12)
+python -m pip install -e '.[test,graph,io,plot]'                # CPU
+python -m pip install -e '.[test,graph,io,plot,rapids-cu12]'    # + RAPIDS (CUDA 12; or rapids-cu13)
 pytest
 ```
 
@@ -63,15 +62,12 @@ pf.get.rank_screen_table(adata, scope="both")            # one row per rank
 pf.get.screen_table(adata, key="pf_rank_screen", rank=50)  # one row per IC at rank 50 (with is_new)
 pf.pl.rank_screen(adata, save="rank_screen.png")
 pf.tl.gica(adata, n_comps=50, contrast="jade")            # or contrast="picard" (CPU, needs .[picard])
-pf.tl.gica_stability(adata, schedules=range(1, 6), bootstraps=10,
+pf.tl.gica_stability(adata, schedules=range(1, 6), bootstraps=20, bootstrap_axis="features",
                      split_mask=pf.alternating_blocks(peak_midpoint_bp, 200_000, group=chrom))
 
-pf.get.stability_table(adata)        # per component: kurtosis, support, worst |r|, split-half |cos|
-
-# groups of components (independent subspaces): one fit proposes, refits decide
-pf.tl.gica_dependence(adata)                                   # uns["pf_gica"]["dependence"]
-pf.tl.gica_stability(adata, schedules=(), bootstraps=50, groups="partners")
-pf.get.stability_table(adata)        # + top_partner, group, group_worst_min_cancorr, verdict
+pf.get.stability_table(adata)        # per component: kurtosis, support, worst |r|, cluster, group, verdict
+pf.get.stability_groups(adata)       # connected-component groups & subspace span recovery
+pf.pl.stability_map(adata)           # ForceAtlas2 IC stability map with Leiden clusters & bridges
 pf.get.activities(adata)             # cells x components
 pf.get.loadings(adata)               # features x components
 
@@ -149,35 +145,38 @@ Where results land:
   for a new dataset from `pl.copy_number_routes`. chrY is excluded by default
   (donor sex).
 
-## Groups of components
+## Groups of components (IC stability map)
 
 Inside an independent subspace the ICA axes are not identifiable (Theis 2006):
-the group's span comes back across refits, its axes do not. `tl.gica_dependence`
-reads which components belong together from ONE fit -- the residual fourth-order
-dependence of the whitened sources (cross-cumulant energy `zD`, energy
-correlation `zE`) against a feature-permutation null; `zE` uses the exact
-permutation moments (deterministic), `zD` sampled draws. On the rank-50 tumour
-bases it recovers the partners of the 50-refit bootstrap (AUC 0.96 RNA, 0.91 ATAC).
+the group's span comes back across refits, its axes do not. `tl.gica_stability`
+runs `B` bootstrap refits along either features (`bootstrap_axis="features"`,
+fast JADE default) or cells (`bootstrap_axis="cells"`, full null → PCA → gICA
+refit; works for JADE and Picard), then builds the **IC stability map** across
+all `B * r` refit ICs:
 
-Its `groups` are a proposal. Any global threshold chains unrelated programs
-through a few technical hub components (mitochondrial reads, depth), so the
-stored groups use mutual top-2 partners, and `gica_stability(groups=...)` then
-scores whether each group's span comes back: the smallest canonical correlation
-between the stored and matched refit columns, on the same scale as an axis's
-|r|. The per-component `verdict` is `axis`, `group` (report the group, not the
-axis), `unresolved` or `low support`, all at `group_gate` (0.9). With
-`groups="partners"` the partner identities come from the one fit and only the
-number of partners (one or two) from the refits.
+1. Cross-run `|Pearson r|` union `k`-NN graph over refit IC cell activities.
+2. Deterministic Leiden clustering (`igraph` + `leidenalg`, with a sparse
+   pure-NumPy greedy modularity fallback) and 2-D **ForceAtlas2** layout
+   (`cugraph` on GPU or vectorized NumPy/CuPy).
+3. Connected components of bridged/merged clusters scored for joint subspace
+   recovery against `group_gate` (default `0.90`, allowing up to
+   `max_below_fraction=0.10` outlier draws), assigning each component a
+   per-component `verdict`: `axis`, `group`, `unresolved`, or `low support`.
+
+Inspect with `pf.get.stability_table(adata)`, `pf.get.stability_groups(adata)`,
+and `pf.pl.stability_map(adata)`.
 
 ## Layout
 
 ```
 programfinder/
   pp.py            residual_null, residual_operator, feature_coordinates
-  tl/decomposition pca, gica, gica_stability, gica_dependence
-  tl/screen        rank_screen, feature_split_glm
-  tl/genomic       genomic_autocorr, chromosome_effects, genome_profiles
-  pl/genomic, pl/screen   the matching figures
+  tl/decomposition pca, gica, gica_stability
+  tl/joint         joint_pca, mcv_weight_sweep, joint_rank_scan, rank_scan
+  tl/screen        rank_screen, joint_rank_screen, feature_split_glm
+  tl/poles         classify_poles
+  tl/genomic       genomic_autocorr, chromosome_effects, copy_number_routes, genome_profiles
+  pl/              genomic, joint, poles, screen, stability figures
   io.py, get.py
-  _residual, _pca, _basis, _jade, _stability, _dependence, _screen, _cin, _genome   numeric cores
+  _residual, _pca, _basis, _jade, _stability, _ic_map, _joint, _screen, _poles, _cin, _genome
 ```

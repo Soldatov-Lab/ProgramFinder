@@ -525,6 +525,14 @@ figure.pf-schematic figcaption {
 .pf-s-pill-ica { fill: var(--pf-sch-purple-stroke); }
 .pf-s-pill-text { fill: #fff; font-weight: 700; font-size: 9.5px; letter-spacing: 0.06em; }
 html[data-theme="dark"] .pf-s-pill-text { fill: oklch(18% 0.012 70); }
-.pf-s-line { stroke: var(--pf-sch-arrow); stroke-width: 1.5; fill: none; }
-.pf-s-dash { stroke: var(--pf-sch-border); stroke-width: 1.2; stroke-dasharray: 4 3; fill: none; }
+.pf-s-line { stroke: var(--pf-sch-arrow); stroke-width: 1.5; fill: none; stroke-linejoin: round; }
+.pf-s-dash { stroke: var(--pf-sch-border); stroke-width: 1.2; stroke-dasharray: 4 3; fill: none; stroke-linejoin: round; }
+.pf-s-dash-arrow { stroke: var(--pf-sch-arrow); stroke-width: 1.35; stroke-dasharray: 5 3.5; fill: none; stroke-linejoin: round; }
+.pf-s-opt { fill: var(--pf-sch-card); stroke: var(--pf-sch-border); stroke-width: 1.3; stroke-dasharray: 5 3; }
+.pf-s-fn { fill: var(--pf-sch-text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; font-size: 10.2px; }
+.pf-s-fn-sm { fill: var(--pf-sch-text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; font-size: 9.6px; }
+.pf-s-note { fill: var(--pf-sch-muted); font-size: 9.5px; font-style: italic; }
+.pf-s-row-lbl { fill: var(--pf-sch-muted); font-weight: 700; font-size: 9.4px; letter-spacing: 0.08em; }
+.pf-s-pill-opt { fill: var(--pf-sch-muted); opacity: 0.14; }
+.pf-s-pill-txt { fill: var(--pf-sch-muted); font-weight: 700; font-size: 8.8px; letter-spacing: 0.06em; }
 .pf-s-arrow-head { fill: var(--pf-sch-arrow); }

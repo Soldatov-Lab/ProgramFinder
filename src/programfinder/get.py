@@ -13,7 +13,8 @@ __all__ = [
     "joint_rank_screen_table", "joint_rank_spectra_table", "joint_screen_table",
     "loadings", "mcv_weight_table",
     "operator", "pcs", "pole_table", "program_features",
-    "rank_scan_table", "rank_screen_table", "screen_table", "stability_table",
+    "rank_scan_table", "rank_screen_table", "screen_table",
+    "stability_groups", "stability_table",
 ]
 
 
@@ -54,28 +55,73 @@ def stability_table(adata, key="pf_gica"):
     table["effective_support"] = np.asarray(stab["effective_support"])
     if "schedule" in stab:
         table["schedule_worst_abs_r"] = np.asarray(stab["schedule"]["worst_abs_r"])
-    if "feature_bootstrap" in stab:
-        table["bootstrap_worst_abs_r"] = np.asarray(stab["feature_bootstrap"]["worst_abs_r"])
+    if "restart" in stab:
+        table["restart_worst_abs_r"] = np.asarray(stab["restart"]["worst_abs_r"])
+    boot = stab.get("bootstrap") or stab.get("feature_bootstrap") or stab.get("cell_bootstrap")
+    if boot is not None:
+        table["bootstrap_worst_abs_r"] = np.asarray(boot["worst_abs_r"])
+        if "matched_abs_r" in boot and np.asarray(boot["matched_abs_r"]).size:
+            table["bootstrap_median_abs_r"] = np.median(
+                np.asarray(boot["matched_abs_r"], dtype=float), axis=0
+            )
     if "split_half" in stab:
         table["split_half_abs_cos_min"] = np.asarray(stab["split_half"]["abs_cos_min"])
     table["stable"] = np.asarray(stab["stable"], bool)
-    if "dependence" in spec:
-        dep = spec["dependence"]
-        z = np.asarray(dep["zE"] if dep["statistic"] == "energy" else dep["zD"])
-        top = np.asarray(dep["partners"])[:, 0]
-        table["top_partner"] = [f"c{t}" if t >= 0 else "" for t in top]
-        table["top_partner_z"] = [float(z[k, t]) if t >= 0 else np.nan for k, t in enumerate(top)]
+    if "ic_map" in stab:
+        imap = stab["ic_map"]
+        table["ic_cluster"] = np.asarray(imap["home_cluster"], int)
+        table["ic_cluster_purity"] = np.asarray(imap["home_fraction"], float)
     if "groups" in stab:
         grp = stab["groups"]
-        table["group"] = [
-            "" if g is None else "+".join(f"c{m}" for m in g) for g in grp["group_of"]
-        ]
+        if "group_of" in grp:
+            gof = grp["group_of"]
+            table["group"] = [
+                "" if (g is None or g == "") else (g if isinstance(g, str) else "+".join(f"c{m}" for m in g))
+                for g in gof
+            ]
         table["group_worst_min_cancorr"] = np.asarray(grp["group_worst"], float)
         table["group_refits_below_gate"] = np.asarray(grp["group_below_gate"], int)
-        table["verdict"] = list(grp["verdict"])
+        table["verdict"] = [str(v) for v in grp["verdict"]]
     if "copy_number" in spec:
         table = table.join(copy_number_table(adata, key))
     return table
+
+
+def stability_groups(adata, key="pf_gica"):
+    """One row per connected-component (or given) program group from ``tl.gica_stability``."""
+    import pandas as pd
+
+    spec = adata.uns[key]
+    if "stability" not in spec or "groups" not in spec["stability"]:
+        raise KeyError(
+            f"no stability groups under {key!r}; run tl.gica_stability(..., bootstraps=...) first"
+        )
+    grp = spec["stability"]["groups"]
+    gate = float(grp.get("gate", 0.9))
+    n_runs = int(grp.get("n_runs", 0))
+    max_below = float(grp.get("max_below_fraction", 0.0)) * n_runs + 1e-12
+
+    rec_group = np.asarray(grp.get("record_group", []), dtype=str)
+    rec_worst = np.asarray(grp.get("record_worst", []), dtype=np.float64)
+    rec_below = np.asarray(grp.get("record_below_gate", []), dtype=np.int64)
+    rec_full = np.asarray(
+        grp.get("record_full_span", np.zeros(len(rec_group), dtype=bool)), dtype=bool
+    )
+    passes = (~rec_full) & (rec_below <= max_below if n_runs > 0 else rec_worst >= gate)
+    return pd.DataFrame(
+        {
+            "group": rec_group.tolist(),
+            "n_members": np.asarray(grp.get("record_n_members", []), dtype=np.int64),
+            "clusters": np.asarray(grp.get("record_clusters", []), dtype=str).tolist(),
+            "bridge_edges": np.asarray(grp.get("record_bridge_edges", []), dtype=np.int64),
+            "worst_min_cancorr": rec_worst,
+            "median_min_cancorr": np.asarray(grp.get("record_median", []), dtype=np.float64),
+            "refits_below_gate": rec_below,
+            "full_span": rec_full,
+            "passes_gate": passes.astype(bool),
+        },
+        index=[f"g{i}" for i in range(len(rec_group))],
+    )
 
 
 def copy_number_table(adata, key="pf_gica"):

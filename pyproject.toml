@@ -17,12 +17,30 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-gpu = ["cupy-cuda12x"]
+rapids-cu12 = [
+    "cudf-cu12>=26.2",
+    "cugraph-cu12>=26.2",
+    "cupy-cuda12x[ctk]>=14",
+]
+rapids-cu13 = [
+    "cudf-cu13>=26.2",
+    "cugraph-cu13>=26.2",
+    "cupy-cuda13x[ctk]>=14",
+]
+graph = ["igraph>=0.11", "leidenalg>=0.10"]
 glm = ["cuglm @ git+https://github.com/LouisFaure/cuglm.git"]
 io = ["h5py"]
 picard = ["python-picard"]
 plot = ["matplotlib>=3.5"]
 test = ["pytest>=7"]
+
+[tool.uv]
+conflicts = [
+    [
+        { extra = "rapids-cu12" },
+        { extra = "rapids-cu13" },
+    ],
+]
 
 [dependency-groups]
 docs = [

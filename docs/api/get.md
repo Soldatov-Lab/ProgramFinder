@@ -26,5 +26,6 @@ Labelled pandas DataFrames reading stored ProgramFinder results out of
    joint_rank_screen_table
    joint_screen_table
    stability_table
+   stability_groups
    copy_number_table
 ```
