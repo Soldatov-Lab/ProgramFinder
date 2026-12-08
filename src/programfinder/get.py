@@ -98,41 +98,30 @@ def stability_groups(adata, key="pf_gica"):
         )
     grp = spec["stability"]["groups"]
     gate = float(grp.get("gate", 0.9))
-    max_frac = float(grp.get("max_below_fraction", 0.0))
     n_runs = int(grp.get("n_runs", 0))
-    max_below = max_frac * n_runs + 1e-12
+    max_below = float(grp.get("max_below_fraction", 0.0)) * n_runs + 1e-12
 
     rec_group = np.asarray(grp.get("record_group", []), dtype=str)
-    rec_n = np.asarray(grp.get("record_n_members", []), dtype=np.int64)
-    rec_clusters = np.asarray(grp.get("record_clusters", []), dtype=str)
-    rec_bridges = np.asarray(grp.get("record_bridge_edges", []), dtype=np.int64)
     rec_worst = np.asarray(grp.get("record_worst", []), dtype=np.float64)
-    rec_median = np.asarray(grp.get("record_median", []), dtype=np.float64)
     rec_below = np.asarray(grp.get("record_below_gate", []), dtype=np.int64)
     rec_full = np.asarray(
         grp.get("record_full_span", np.zeros(len(rec_group), dtype=bool)), dtype=bool
     )
-
-    passes = (
-        (~rec_full) & (rec_below <= max_below)
-        if n_runs > 0
-        else (~rec_full) & (rec_worst >= gate)
-    )
-    df = pd.DataFrame(
+    passes = (~rec_full) & (rec_below <= max_below if n_runs > 0 else rec_worst >= gate)
+    return pd.DataFrame(
         {
             "group": rec_group.tolist(),
-            "n_members": rec_n,
-            "clusters": rec_clusters.tolist(),
-            "bridge_edges": rec_bridges,
+            "n_members": np.asarray(grp.get("record_n_members", []), dtype=np.int64),
+            "clusters": np.asarray(grp.get("record_clusters", []), dtype=str).tolist(),
+            "bridge_edges": np.asarray(grp.get("record_bridge_edges", []), dtype=np.int64),
             "worst_min_cancorr": rec_worst,
-            "median_min_cancorr": rec_median,
+            "median_min_cancorr": np.asarray(grp.get("record_median", []), dtype=np.float64),
             "refits_below_gate": rec_below,
             "full_span": rec_full,
             "passes_gate": passes.astype(bool),
         },
         index=[f"g{i}" for i in range(len(rec_group))],
     )
-    return df
 
 
 def copy_number_table(adata, key="pf_gica"):

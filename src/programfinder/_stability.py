@@ -210,28 +210,12 @@ def feature_bootstrap_stability(scores, components, *, n_bootstraps=10, seed=0,
     boot_slices = None
     if modality_slices is not None:
         mod_idx = {m: _selector_indices(sel, n_features) for m, sel in modality_slices.items()}
-        boot_slices = {}
-        offset = 0
+        boot_slices, offset = {}, 0
         for m, idx in mod_idx.items():
             boot_slices[m] = slice(offset, offset + idx.size)
             offset += idx.size
-    keep = return_activities or out is not None
-    store = None
-    if keep:
-        shape = (int(n_bootstraps), Zc.shape[0], r)
-        if out is None:
-            store = np.empty(shape, np.float32)
-        elif isinstance(out, (str, bytes)) or hasattr(out, "__fspath__"):
-            store = np.lib.format.open_memmap(out, mode="w+", dtype=np.float32, shape=shape)
-        else:
-            store = out
-            if tuple(store.shape) != shape:
-                raise ValueError(f"out has shape {tuple(store.shape)}, expected {shape}")
-    ref_c = reference - reference.mean(0)
-    rng = np.random.default_rng(seed)
-    worst = np.full(r, np.inf)
-    medians, matched_r, matched_col = [], [], []
-    for b in range(n_bootstraps):
+
+    def _draw(_b, rng):
         if mod_idx is not None:
             cols = np.concatenate([
                 idx[rng.integers(0, idx.size, idx.size)] for idx in mod_idx.values()
@@ -244,23 +228,58 @@ def feature_bootstrap_stability(scores, components, *, n_bootstraps=10, seed=0,
             objective_weights=objective_weights, use_gpu=use_gpu,
             max_sweeps=max_sweeps, threshold=threshold,
         )
-        alt = _activities(Zc, w["K_inv"], W)
+        return _activities(Zc, w["K_inv"], W)
+
+    return _run_bootstrap_loop(
+        _draw, reference, axis="features", n_bootstraps=n_bootstraps,
+        seed=seed, return_activities=return_activities, out=out,
+    )
+
+
+def _run_bootstrap_loop(draw_fn, reference, *, axis, n_bootstraps, seed, return_activities, out):
+    reference = np.asarray(reference, dtype=np.float64)
+    n_cells, r = reference.shape
+    keep = return_activities or out is not None
+    store = None
+    if keep:
+        shape = (int(n_bootstraps), n_cells, r)
+        if out is None:
+            store = np.empty(shape, np.float32)
+        elif isinstance(out, (str, bytes)) or hasattr(out, "__fspath__"):
+            store = np.lib.format.open_memmap(out, mode="w+", dtype=np.float32, shape=shape)
+        else:
+            store = out
+            if tuple(store.shape) != shape:
+                raise ValueError(f"out has shape {tuple(store.shape)}, expected {shape}")
+    ref_c = reference - reference.mean(0)
+    rng = np.random.default_rng(int(seed))
+    worst = np.full(r, np.inf)
+    medians, matched_r, matched_col = [], [], []
+    for b in range(int(n_bootstraps)):
+        alt = draw_fn(b, rng)
         i, j, corr = matched_columns(reference, alt)
         worst[i] = np.minimum(worst[i], corr)
         medians.append(float(np.median(corr)))
-        slot = np.empty(r, np.int64); slot[i] = j
-        rr = np.empty(r); rr[i] = corr
-        matched_r.append(rr); matched_col.append(slot)
+        slot = np.empty(r, np.int64)
+        slot[i] = j
+        rr = np.empty(r)
+        rr[i] = corr
+        matched_r.append(rr)
+        matched_col.append(slot)
         if keep:
             a = alt[:, slot] - alt[:, slot].mean(0)
             a /= np.maximum(a.std(0), 1e-300)
             a *= np.where((a * ref_c).sum(0) < 0, -1.0, 1.0)
             store[b] = a.astype(np.float32)
-    result = {"worst_abs_r": worst, "bootstrap_median_abs_r": medians,
-              "n_bootstraps": int(n_bootstraps), "seed": int(seed),
-              "axis": "features",
-              "matched_abs_r": np.array(matched_r).reshape(-1, r),
-              "matched_column": np.array(matched_col, dtype=np.int64).reshape(-1, r)}
+    result = {
+        "worst_abs_r": worst,
+        "bootstrap_median_abs_r": medians,
+        "n_bootstraps": int(n_bootstraps),
+        "seed": int(seed),
+        "axis": axis,
+        "matched_abs_r": np.array(matched_r).reshape(-1, r),
+        "matched_column": np.array(matched_col, dtype=np.int64).reshape(-1, r),
+    }
     if keep:
         if hasattr(store, "flush"):
             store.flush()
@@ -288,65 +307,52 @@ def cell_bootstrap_stability(
     reference : ndarray of shape ``(n_cells, r)``
         Stored gICA activities to match each bootstrap refit against.
     """
-    reference = np.asarray(reference, dtype=np.float64)
-    n_cells, r = reference.shape
-    keep = return_activities or out is not None
-    store = None
-    if keep:
-        shape = (int(n_bootstraps), n_cells, r)
-        if out is None:
-            store = np.empty(shape, np.float32)
-        elif isinstance(out, (str, bytes)) or hasattr(out, "__fspath__"):
-            store = np.lib.format.open_memmap(out, mode="w+", dtype=np.float32, shape=shape)
-        else:
-            store = out
-            if tuple(store.shape) != shape:
-                raise ValueError(f"out has shape {tuple(store.shape)}, expected {shape}")
-    ref_c = reference - reference.mean(0)
-    rng = np.random.default_rng(int(seed))
-    worst = np.full(r, np.inf)
-    medians, matched_r, matched_col = [], [], []
-    for b in range(int(n_bootstraps)):
+    ref_shape = np.asarray(reference).shape
+    n_cells = ref_shape[0]
+
+    def _draw(b, rng):
         cell_idx = rng.integers(0, n_cells, size=n_cells)
         alt = np.asarray(refit_fn(cell_idx, int(seed) + b + 1), dtype=np.float64)
-        if alt.shape != reference.shape:
+        if alt.shape != ref_shape:
             raise RuntimeError(
                 f"cell bootstrap draw {b} returned activities of shape {alt.shape}, "
-                f"expected {reference.shape} (rank-deficient PCA/ICA draw)"
+                f"expected {ref_shape} (rank-deficient PCA/ICA draw)"
             )
-        i, j, corr = matched_columns(reference, alt)
-        worst[i] = np.minimum(worst[i], corr)
-        medians.append(float(np.median(corr)))
-        slot = np.empty(r, np.int64)
-        slot[i] = j
-        rr = np.empty(r)
-        rr[i] = corr
-        matched_r.append(rr)
-        matched_col.append(slot)
-        if keep:
-            a = alt[:, slot] - alt[:, slot].mean(0)
-            a /= np.maximum(a.std(0), 1e-300)
-            a *= np.where((a * ref_c).sum(0) < 0, -1.0, 1.0)
-            store[b] = a.astype(np.float32)
-    result = {
-        "worst_abs_r": worst,
-        "bootstrap_median_abs_r": medians,
-        "n_bootstraps": int(n_bootstraps),
-        "seed": int(seed),
-        "axis": "cells",
-        "matched_abs_r": np.array(matched_r).reshape(-1, r),
-        "matched_column": np.array(matched_col, dtype=np.int64).reshape(-1, r),
-    }
-    if keep:
-        if hasattr(store, "flush"):
-            store.flush()
-        result["refit_activities"] = store
-    return result
+        return alt
+
+    return _run_bootstrap_loop(
+        _draw, reference, axis="cells", n_bootstraps=n_bootstraps,
+        seed=seed, return_activities=return_activities, out=out,
+    )
 
 
 def _orthonormal(x, xp):
     q, _ = xp.linalg.qr(x - x.mean(-2, keepdims=True))
     return q
+
+
+def _validate_groups(groups, r: int, *, dedup: bool = False) -> list[list[int]]:
+    validated: list[list[int]] = []
+    seen: set[tuple[int, ...]] = set()
+    for g in groups:
+        members: list[int] = []
+        for m in g:
+            if not isinstance(m, (int, np.integer)) or isinstance(m, (bool, np.bool_)):
+                raise TypeError(f"group indices must be integers, got {m!r}")
+            members.append(int(m))
+        if not members:
+            raise ValueError("each group must contain at least one component index")
+        if len(set(members)) != len(members):
+            raise ValueError(f"group {members!r} contains duplicate component indices")
+        if min(members) < 0 or max(members) >= r:
+            raise IndexError(f"group {members!r} out of range for r={r}")
+        if dedup:
+            key = tuple(sorted(members))
+            if key in seen:
+                continue
+            seen.add(key)
+        validated.append(members)
+    return validated
 
 
 def group_recovery(reference, refit_activities, groups, *, gate=0.9, use_gpu=True):
@@ -365,14 +371,7 @@ def group_recovery(reference, refit_activities, groups, *, gate=0.9, use_gpu=Tru
     """
     xp, _ = array_module(use_gpu)
     r = np.asarray(reference).shape[1]
-    groups = [list(map(int, g)) for g in groups]
-    for g in groups:
-        if len(g) == 0:
-            raise ValueError("each group must contain at least one component index")
-        if len(set(g)) != len(g):
-            raise ValueError(f"group {g!r} contains duplicate component indices")
-        if min(g) < 0 or max(g) >= r:
-            raise IndexError(f"group {g!r} out of range for r={r}")
+    groups = _validate_groups(groups, r, dedup=False)
     ref = xp.asarray(np.asarray(reference, np.float64))
     uniq_keys = list(dict.fromkeys(tuple(g) for g in groups))
     q_ref = {key: _orthonormal(ref[:, list(key)], xp) for key in uniq_keys}

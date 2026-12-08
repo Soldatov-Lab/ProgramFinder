@@ -21,8 +21,16 @@ from .. import _ic_map, _joint, _pca, _stability
 from .._backend import _backend, resolve_device, to_host
 from .._basis import CONTRASTS, feature_ica
 from ..pp import residual_operator
+from .joint import (
+    _build_heldout_operator,
+    _fit_centred_operator,
+    _free_gpu,
+    _resolve_modality_spec,
+    _validate_aligned_adatas,
+)
 
 __all__ = ["pca", "gica", "gica_stability"]
+_NULL_KEYS = ("model", "residual", "clip", "depth_bins", "block_size", "dispersion")
 
 
 # --------------------------------------------------------------------------
@@ -122,8 +130,7 @@ def pca(adata, n_comps=50, *, oversample=20, n_power=10, method="krylov",
         "provenance": provenance,
         "runtime_s": round(time.time() - started, 2),
     }
-    if hasattr(xp, "get_default_memory_pool"):
-        xp.get_default_memory_pool().free_all_blocks()
+    _free_gpu(operator.device)
     return adata if copy else None
 
 
@@ -252,28 +259,15 @@ def _pack_records_dict(records: list[dict]) -> dict[str, np.ndarray]:
     return {k: np.asarray([rec[k] for rec in records]) for k in records[0]}
 
 
-def _free_xp_pool(xp) -> None:
-    if hasattr(xp, "get_default_memory_pool"):
-        xp.get_default_memory_pool().free_all_blocks()
-
-
 def _make_cell_bootstrap_refit_fn(
     adata, *, spec, use_key, n_comps, contrast, obj_weights, adatas, device
 ):
     """Build ``refit_fn(cell_idx, draw_seed) -> (n_cells, r)`` for cell bootstrapping."""
-    from .joint import (
-        _build_heldout_operator,
-        _fit_centred_operator,
-        _resolve_modality_spec,
-        _validate_aligned_adatas,
-    )
-
     xp, _ = _backend(device)
-    use_gpu = device == "gpu"
     gica_params = spec["params"]
     ica_kw = dict(
         contrast=contrast,
-        use_gpu=use_gpu,
+        use_gpu=(device == "gpu"),
         max_sweeps=int(gica_params["max_sweeps"]),
         threshold=gica_params["threshold"],
         schedule_seed=gica_params.get("schedule_seed"),
@@ -281,12 +275,14 @@ def _make_cell_bootstrap_refit_fn(
         tol=float(gica_params["tol"]),
         objective_weights=obj_weights,
     )
-
     pca_spec = adata.uns.get(use_key, {})
     pca_params = pca_spec.get("params", {})
-    oversample = int(pca_params.get("oversample", 20))
-    n_power = int(pca_params.get("n_power", 10))
-    pca_method = str(pca_params.get("pca_method", "krylov"))
+    pca_kw = dict(
+        oversample=int(pca_params.get("oversample", 20)),
+        n_power=int(pca_params.get("n_power", 10)),
+        method=str(pca_params.get("pca_method", "krylov")),
+        xp=xp,
+    )
 
     is_joint = "modalities" in pca_spec
     if is_joint:
@@ -301,7 +297,6 @@ def _make_cell_bootstrap_refit_fn(
             raise KeyError(f"adatas missing modalities {missing!r} from {use_key!r}")
         _validate_aligned_adatas({m: adatas[m] for m in names})
 
-        # Validate adatas cell and feature identities against the joint AnnData
         ref_obs = np.asarray(adata.obs_names, dtype=str)
         has_fnames = "feature_name" in adata.var
         offsets = pca_spec.get("feature_offsets", {})
@@ -313,8 +308,7 @@ def _make_cell_bootstrap_refit_fn(
                 lo, hi = int(offsets[m][0]), int(offsets[m][1])
                 if has_fnames:
                     expected = np.asarray(adata.var["feature_name"].iloc[lo:hi], dtype=str)
-                    got = np.asarray(ad_m.var_names, dtype=str)
-                    if not np.array_equal(got, expected):
+                    if not np.array_equal(np.asarray(ad_m.var_names, dtype=str), expected):
                         raise ValueError(
                             f"modality {m!r} var_names do not match joint adata feature order"
                         )
@@ -331,138 +325,70 @@ def _make_cell_bootstrap_refit_fn(
             for m in names
         }
         block_weights = {m: float(pca_spec["weights"][m]) for m in names}
-        use_balanced = obj_weights is not None
-
-        def refit_fn(cell_idx, draw_seed):
-            boot_blocks, frozen_map = [], {}
-            for m in names:
-                ms = mod_specs[m]
-                cop_m, frozen_m = _fit_centred_operator(
-                    ms["counts"][cell_idx],
-                    ms["depth"][cell_idx],
-                    model=ms["model"],
-                    residual=ms["residual"],
-                    clip=ms["clip"],
-                    depth_bins=ms["depth_bins"],
-                    block_size=ms["block_size"],
-                    dispersion=ms["dispersion"],
-                    device=device,
-                    return_frozen=True,
-                )
-                boot_blocks.append(cop_m)
-                frozen_map[m] = frozen_m
-            boot_stack = _joint.StackedOperator(
-                boot_blocks, [block_weights[m] for m in names], names=names
-            )
-            pca_b = _pca.randomized_pca(
-                boot_stack,
-                n_comps,
-                oversample=oversample,
-                n_power=n_power,
-                seed=draw_seed,
-                xp=xp,
-                method=pca_method,
-            )
-            P_b = np.asarray(pca_b["components"], dtype=np.float64)
-            sv_b = np.asarray(pca_b["singular_values"], dtype=np.float64)
-            if P_b.shape[0] != n_comps or sv_b.size != n_comps or not np.all(np.isfinite(sv_b)) or sv_b.min() <= 1e-10 * max(float(sv_b.max()), 1e-30):
-                raise RuntimeError(
-                    f"joint cell bootstrap PCA was rank-deficient (shape {P_b.shape}, "
-                    f"min sv={float(sv_b.min()) if sv_b.size else 0.0:.2e})"
-                )
-            # Project the full original cohort through each modality's frozen draw null
-            Z_orig = np.zeros((adata.n_obs, n_comps), dtype=np.float64)
-            for m in names:
-                ms = mod_specs[m]
-                orig_op_m, alive_m = _build_heldout_operator(
-                    ms["counts"], ms["depth"], frozen_map[m], device=device
-                )
-                if orig_op_m is None:
-                    continue
-                P_m = P_b[:, boot_stack.slices[m]]
-                V_m = xp.asarray(np.ascontiguousarray(P_m[:, alive_m].T, dtype=np.float32))
-                Z_orig += block_weights[m] * np.asarray(
-                    to_host(orig_op_m.matmat(V_m), xp), dtype=np.float64
-                )
-                del orig_op_m, V_m
-            mod_sl = boot_stack.slices if use_balanced else None
-            del cop_m, boot_blocks, boot_stack, pca_b
-            fit_b = feature_ica(Z_orig, P_b, seed=draw_seed, modality_slices=mod_sl, **ica_kw)
-            _free_xp_pool(xp)
-            return fit_b["activities"]
-
-        return refit_fn
-
-    # Unimodal cell bootstrap
-    res_key = str(pca_params.get("use_key", "pf_residual"))
-    ms = _resolve_modality_spec(adata, residual_key=res_key)
+    else:
+        names = ["_"]
+        mod_specs = {
+            "_": _resolve_modality_spec(adata, residual_key=str(pca_params.get("use_key", "pf_residual")))
+        }
+        block_weights = {"_": 1.0}
 
     def refit_fn(cell_idx, draw_seed):
-        boot_op, frozen_b = _fit_centred_operator(
-            ms["counts"][cell_idx],
-            ms["depth"][cell_idx],
-            model=ms["model"],
-            residual=ms["residual"],
-            clip=ms["clip"],
-            depth_bins=ms["depth_bins"],
-            block_size=ms["block_size"],
-            dispersion=ms["dispersion"],
-            device=device,
-            return_frozen=True,
+        boot_blocks, frozen_map = [], {}
+        for m in names:
+            ms = mod_specs[m]
+            cop_m, frozen_m = _fit_centred_operator(
+                ms["counts"][cell_idx],
+                ms["depth"][cell_idx],
+                **{k: ms[k] for k in _NULL_KEYS},
+                device=device,
+                return_frozen=True,
+            )
+            boot_blocks.append(cop_m)
+            frozen_map[m] = frozen_m
+        boot_op = (
+            _joint.StackedOperator(boot_blocks, [block_weights[m] for m in names], names=names)
+            if is_joint
+            else boot_blocks[0]
         )
-        pca_b = _pca.randomized_pca(
-            boot_op,
-            n_comps,
-            oversample=oversample,
-            n_power=n_power,
-            seed=draw_seed,
-            xp=xp,
-            method=pca_method,
-        )
+        slices = boot_op.slices if is_joint else {names[0]: slice(None)}
+        pca_b = _pca.randomized_pca(boot_op, n_comps, seed=draw_seed, **pca_kw)
         P_b = np.asarray(pca_b["components"], dtype=np.float64)
         sv_b = np.asarray(pca_b["singular_values"], dtype=np.float64)
-        del boot_op, pca_b
-        if P_b.shape[0] != n_comps or sv_b.size != n_comps or not np.all(np.isfinite(sv_b)) or sv_b.min() <= 1e-10 * max(float(sv_b.max()), 1e-30):
+        del boot_blocks, boot_op, pca_b
+        if (
+            P_b.shape[0] != n_comps
+            or sv_b.size != n_comps
+            or not np.all(np.isfinite(sv_b))
+            or sv_b.min() <= 1e-10 * max(float(sv_b.max()), 1e-30)
+        ):
+            prefix = "joint " if is_joint else ""
             raise RuntimeError(
-                f"cell bootstrap PCA was rank-deficient (shape {P_b.shape}, "
+                f"{prefix}cell bootstrap PCA was rank-deficient (shape {P_b.shape}, "
                 f"min sv={float(sv_b.min()) if sv_b.size else 0.0:.2e})"
             )
-        # Project the full original cohort through the draw's frozen residual null
-        orig_op, alive = _build_heldout_operator(
-            ms["counts"], ms["depth"], frozen_b, device=device
-        )
-        if orig_op is None:
-            raise RuntimeError("cell bootstrap draw had zero active features")
-        V = xp.asarray(np.ascontiguousarray(P_b[:, alive].T, dtype=np.float32))
-        Z_orig = np.asarray(to_host(orig_op.matmat(V), xp), dtype=np.float64)
-        del orig_op, V
-        fit_b = feature_ica(Z_orig, P_b, seed=draw_seed, modality_slices=None, **ica_kw)
-        _free_xp_pool(xp)
+        # Project the full original cohort through each draw's frozen residual null
+        Z_orig = np.zeros((adata.n_obs, n_comps), dtype=np.float64)
+        for m in names:
+            ms = mod_specs[m]
+            orig_op_m, alive_m = _build_heldout_operator(
+                ms["counts"], ms["depth"], frozen_map[m], device=device
+            )
+            if orig_op_m is None:
+                if not is_joint:
+                    raise RuntimeError("cell bootstrap draw had zero active features")
+                continue
+            P_m = P_b[:, slices[m]]
+            V_m = xp.asarray(np.ascontiguousarray(P_m[:, alive_m].T, dtype=np.float32))
+            Z_orig += block_weights[m] * np.asarray(
+                to_host(orig_op_m.matmat(V_m), xp), dtype=np.float64
+            )
+            del orig_op_m, V_m
+        mod_sl = slices if (is_joint and obj_weights is not None) else None
+        fit_b = feature_ica(Z_orig, P_b, seed=draw_seed, modality_slices=mod_sl, **ica_kw)
+        _free_gpu(device)
         return fit_b["activities"]
 
     return refit_fn
-
-
-def _validate_custom_groups(groups, r: int) -> list[list[int]]:
-    validated: list[list[int]] = []
-    seen: set[tuple[int, ...]] = set()
-    for g in groups:
-        members: list[int] = []
-        for m in g:
-            if not isinstance(m, (int, np.integer)) or isinstance(m, (bool, np.bool_)):
-                raise TypeError(f"group indices must be integers, got {m!r}")
-            members.append(int(m))
-        if len(members) == 0:
-            raise ValueError("each custom group must contain at least one component index")
-        if len(set(members)) != len(members):
-            raise ValueError(f"custom group {members!r} contains duplicate component indices")
-        if min(members) < 0 or max(members) >= r:
-            raise IndexError(f"custom group {members!r} out of range for r={r}")
-        key = tuple(sorted(members))
-        if key not in seen:
-            seen.add(key)
-            validated.append(members)
-    return validated
 
 
 def gica_stability(
@@ -580,24 +506,18 @@ def gica_stability(
     params = spec["params"]
     scores, components = _span(adata, params["use_key"], params["n_comps"])
     n_comps = int(components.shape[0])
-    validated_groups = _validate_custom_groups(groups, n_comps) if groups is not None else None
+    validated_groups = _stability._validate_groups(groups, n_comps, dedup=True) if groups is not None else None
 
     mod_slices, obj_weights = _resolve_modality_slices(
         adata, params["use_key"], params.get("modality_weights")
     )
-    common = dict(
-        use_gpu=use_gpu,
-        max_sweeps=int(params["max_sweeps"]),
-        threshold=params["threshold"],
-    )
+    common = dict(use_gpu=use_gpu, max_sweeps=int(params["max_sweeps"]),
+                  threshold=params["threshold"])
     bal_kw = dict(modality_slices=mod_slices, objective_weights=obj_weights)
     activities = np.asarray(adata.obsm[f"X_{key}"], np.float64)
-    out = {
-        "effective_support": _stability.effective_support(activities),
-        "min_support": int(min_support),
-        "stable_r": float(stable_r),
-        "contrast": contrast,
-    }
+    out = {"effective_support": _stability.effective_support(activities),
+           "min_support": int(min_support), "stable_r": float(stable_r),
+           "contrast": contrast}
     stable = out["effective_support"] >= min_support
 
     if schedules:
@@ -640,61 +560,37 @@ def gica_stability(
             )
             try:
                 boot = _stability.cell_bootstrap_stability(
-                    refit_fn,
-                    activities,
-                    n_bootstraps=n_boot,
-                    seed=seed,
-                    return_activities=need_refits,
-                    out=keep_refits,
+                    refit_fn, activities, n_bootstraps=n_boot, seed=seed,
+                    return_activities=need_refits, out=keep_refits,
                 )
             finally:
                 del refit_fn
-                if use_gpu:
-                    _free_xp_pool(_backend("gpu")[0])
+                _free_gpu(device)
 
         refits = boot.pop("refit_activities", None)
         if keep_refits is not None:
             boot["refit_activities_path"] = str(keep_refits)
-        out["bootstrap"] = boot
-        if bootstrap_axis == "features":
-            out["feature_bootstrap"] = boot
-        else:
-            out["cell_bootstrap"] = boot
+        out["bootstrap"] = out[f"{bootstrap_axis[:-1]}_bootstrap"] = boot
 
         if build_map:
             ic_map, cc_groups = _ic_map.build_ic_map(
-                refits,
-                activities,
-                out["effective_support"],
-                boot["matched_abs_r"],
-                n_neighbors=n_neighbors,
-                leiden_resolution=leiden_resolution,
-                bridge_min_edges=bridge_min_edges,
-                fa2_max_iter=fa2_max_iter,
-                fa2_backend=fa2_backend,
-                min_support=min_support,
-                group_gate=group_gate,
-                max_below_fraction=max_below_fraction,
-                bootstrap_axis=bootstrap_axis,
-                score_groups=(validated_groups is None),
-                seed=seed,
-                use_gpu=use_gpu,
+                refits, activities, out["effective_support"], boot["matched_abs_r"],
+                n_neighbors=n_neighbors, leiden_resolution=leiden_resolution,
+                bridge_min_edges=bridge_min_edges, fa2_max_iter=fa2_max_iter,
+                fa2_backend=fa2_backend, min_support=min_support, group_gate=group_gate,
+                max_below_fraction=max_below_fraction, bootstrap_axis=bootstrap_axis,
+                score_groups=(validated_groups is None), seed=seed, use_gpu=use_gpu,
             )
             out["ic_map"] = ic_map
             if validated_groups is None and cc_groups is not None:
                 out["groups"] = cc_groups
 
         if validated_groups is not None:
-            out["groups"] = _score_custom_groups(
-                activities,
-                refits,
-                boot["matched_abs_r"],
-                out["effective_support"] >= min_support,
-                validated_groups,
-                group_gate,
-                max_below_fraction,
-                bootstrap_axis,
-                use_gpu,
+            out["groups"] = _ic_map.score_program_groups(
+                activities, refits, validated_groups, boot["matched_abs_r"],
+                out["effective_support"] >= min_support, mode="given", gate=group_gate,
+                max_below_fraction=max_below_fraction, bootstrap_axis=bootstrap_axis,
+                use_gpu=use_gpu,
             )
 
     if split_mask is not None:
@@ -707,64 +603,3 @@ def gica_stability(
     out["stable"] = stable
     adata.uns[key]["stability"] = out
     return adata if copy else None
-
-
-def _score_custom_groups(
-    activities,
-    refits,
-    matched_abs_r,
-    supported,
-    groups,
-    gate,
-    max_below_fraction,
-    bootstrap_axis,
-    use_gpu,
-):
-    r = activities.shape[1]
-    B = int(refits.shape[0])
-    max_below = float(max_below_fraction) * B + 1e-12
-    axis_below = (np.asarray(matched_abs_r, dtype=np.float64) < gate).sum(axis=0)
-    chosen: list[dict | None] = [None] * r
-    records: list[dict] = []
-    for rec in (
-        _stability.group_recovery(activities, refits, groups, gate=gate, use_gpu=use_gpu)
-        if groups
-        else []
-    ):
-        is_full_span = bootstrap_axis == "features" and len(rec["members"]) >= r
-        rec_full = {**rec, "full_span": is_full_span}
-        records.append(rec_full)
-        new_pass = (not is_full_span) and rec_full["below_gate"] <= max_below
-        for c in rec_full["members"]:
-            cur = chosen[c]
-            if cur is None:
-                chosen[c] = rec_full
-            else:
-                cur_pass = (not cur["full_span"]) and cur["below_gate"] <= max_below
-                if (new_pass and not cur_pass) or (
-                    new_pass == cur_pass and rec_full["worst"] > cur["worst"]
-                ):
-                    chosen[c] = rec_full
-    verdict: list[str] = []
-    for c in range(r):
-        if not supported[c]:
-            verdict.append("low support")
-        elif axis_below[c] <= max_below:
-            verdict.append("axis")
-        elif (
-            chosen[c] is not None
-            and not chosen[c]["full_span"]
-            and chosen[c]["below_gate"] <= max_below
-        ):
-            verdict.append("group")
-        else:
-            verdict.append("unresolved")
-    return _ic_map.pack_groups_result(
-        mode="given",
-        gate=gate,
-        max_below_fraction=max_below_fraction,
-        n_runs=B,
-        records=records,
-        chosen=chosen,
-        verdict=verdict,
-    )

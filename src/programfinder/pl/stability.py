@@ -20,19 +20,7 @@ def _quad_curve(p: np.ndarray, q: np.ndarray, rad: float = 0.14, n: int = 36):
     ctrl = 0.5 * (p + q) + rad * np.array([d[1], -d[0]])
     t = np.linspace(0.0, 1.0, n)[:, None]
     pts = ((1.0 - t) ** 2) * p + 2.0 * (1.0 - t) * t * ctrl + (t ** 2) * q
-    mid = 0.25 * p + 0.5 * ctrl + 0.25 * q
-    return pts, mid
-
-
-def _resolve_label(labels: dict | None, k: int) -> str | None:
-    if labels is None:
-        return None
-    if k in labels:
-        return str(labels[k])
-    ck = f"c{k}"
-    if ck in labels:
-        return str(labels[ck])
-    return None
+    return pts, 0.25 * p + 0.5 * ctrl + 0.25 * q
 
 
 def stability_map(
@@ -122,34 +110,23 @@ def stability_map(
         fig = ax.figure
 
     # 1. Draw bridge arcs behind points
-    if show_bridges and len(imap["bridges_a"]) > 0:
+    if show_bridges:
         ba = np.asarray(imap["bridges_a"], dtype=np.int64)
         bb = np.asarray(imap["bridges_b"], dtype=np.int64)
         bn = np.asarray(imap["bridges_n_edges"], dtype=np.int64)
         keep = bn >= min_b
         if np.any(keep):
-            max_n = max(int(bn[keep].max()), 1)
+            max_n = int(bn[keep].max())
             for a, b, cnt in zip(ba[keep], bb[keep], bn[keep]):
                 pts, mid = _quad_curve(centroids[a], centroids[b])
-                lw = 1.0 + 3.0 * (float(cnt) / max_n)
                 ax.plot(
-                    pts[:, 0],
-                    pts[:, 1],
-                    color="#64748b",
-                    alpha=0.55,
-                    lw=lw,
-                    zorder=1,
+                    pts[:, 0], pts[:, 1], color="#64748b", alpha=0.55,
+                    lw=1.0 + 3.0 * (float(cnt) / max_n), zorder=1,
                 )
                 ax.text(
-                    mid[0],
-                    mid[1],
-                    str(int(cnt)),
-                    fontsize=7.5,
-                    color="#334155",
-                    ha="center",
-                    va="center",
+                    mid[0], mid[1], str(int(cnt)), fontsize=7.5, color="#334155",
+                    ha="center", va="center", zorder=2,
                     bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8),
-                    zorder=2,
                 )
 
     # 2. Scatter refit IC points
@@ -160,73 +137,43 @@ def stability_map(
             mask = pt_verdict == label
             if not np.any(mask):
                 continue
-            n_comp_in_class = int(np.sum(verdicts == label))
             ax.scatter(
-                coords[mask, 0],
-                coords[mask, 1],
-                s=point_size,
-                color=_VERDICT_COLORS[label],
-                alpha=0.82,
-                edgecolors="white",
-                linewidths=0.3,
-                label=f"{label} ({n_comp_in_class})",
-                zorder=3,
+                coords[mask, 0], coords[mask, 1], s=point_size, color=_VERDICT_COLORS[label],
+                alpha=0.82, edgecolors="white", linewidths=0.3,
+                label=f"{label} ({int(np.sum(verdicts == label))})", zorder=3,
             )
         ax.legend(frameon=False, fontsize=8.5, loc="best")
-    elif color_by == "cluster":
-        cmap = plt.get_cmap("tab20" if n_clusters <= 20 else "gist_ncar")
-        colors = [cmap(i / max(n_clusters - 1, 1)) for i in range(n_clusters)]
-        pt_colors = [colors[c] for c in cluster]
-        ax.scatter(
-            coords[:, 0],
-            coords[:, 1],
-            s=point_size,
-            c=pt_colors,
-            alpha=0.78,
-            edgecolors="none",
-            zorder=3,
-        )
     else:
-        n_comps = int(imap["n_comps"])
-        cmap = plt.get_cmap("tab20" if n_comps <= 20 else "gist_ncar")
-        pt_colors = [cmap(s / max(n_comps - 1, 1)) for s in slot]
+        ids, n_cat = (cluster, n_clusters) if color_by == "cluster" else (slot, int(imap["n_comps"]))
+        cmap = plt.get_cmap("tab20" if n_cat <= 20 else "gist_ncar")
         ax.scatter(
-            coords[:, 0],
-            coords[:, 1],
-            s=point_size,
-            c=pt_colors,
-            alpha=0.78,
-            edgecolors="none",
-            zorder=3,
+            coords[:, 0], coords[:, 1], s=point_size, c=cmap(ids / max(n_cat - 1, 1)),
+            alpha=0.78, edgecolors="none", zorder=3,
         )
 
     # 3. Annotate cluster centroids (offset slightly above so point clouds stay visible)
     if show_labels:
-        cluster_members: dict[int, list[int]] = {c: [] for c in range(n_clusters)}
-        for k, c in enumerate(home_cluster):
-            cluster_members[int(c)].append(int(k))
-        for c, members in cluster_members.items():
+        for c in range(n_clusters):
+            members = np.flatnonzero(home_cluster == c).tolist()
             if not members:
                 continue
-            first_lbl = _resolve_label(labels, members[0]) if len(members) == 1 else None
-            if first_lbl is not None:
-                txt = f"c{members[0]}: {first_lbl}"
+            k0 = members[0]
+            lbl = (
+                labels.get(k0, labels.get(f"c{k0}"))
+                if (labels is not None and len(members) == 1)
+                else None
+            )
+            if lbl is not None:
+                txt = f"c{k0}: {lbl}"
             elif len(members) <= 3:
                 txt = "+".join(f"c{m}" for m in members)
             else:
                 txt = "+".join(f"c{m}" for m in members[:3]) + f"+({len(members) - 3})"
             ax.annotate(
-                txt,
-                xy=(centroids[c, 0], centroids[c, 1]),
-                xytext=(0, 7),
-                textcoords="offset points",
-                fontsize=7.6,
-                fontweight="semibold",
-                color="#0f172a",
-                ha="center",
-                va="bottom",
+                txt, xy=(centroids[c, 0], centroids[c, 1]), xytext=(0, 7),
+                textcoords="offset points", fontsize=7.6, fontweight="semibold",
+                color="#0f172a", ha="center", va="bottom", zorder=4,
                 bbox=dict(boxstyle="round,pad=0.16", fc="white", ec="#cbd5e1", lw=0.6, alpha=0.82),
-                zorder=4,
             )
 
     boot = stab.get("bootstrap") or stab.get("feature_bootstrap") or stab.get("cell_bootstrap") or {}
