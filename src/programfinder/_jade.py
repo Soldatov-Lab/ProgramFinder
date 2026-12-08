@@ -14,18 +14,18 @@ exactly. Only the contrast differs: a fourth-order cumulant joint
 diagonalisation instead of the tanh log-density.
 
 GPU notes. Both stages run on the device when cupy is importable. The cumulant
-stage is a batch of m(m+1)/2 GEMMs of shape (m x T)(T x m) and is bandwidth
-bound; the Jacobi stage is latency bound -- each rotation touches only
-4 * nbcm * m doubles -- so it is driven with the round-robin pair ordering,
-which retires floor(m/2) DISJOINT pairs per launch instead of one. Rotations on
-disjoint index pairs commute, and a pair's angle reads only the four entries
-(p,p), (p,q), (q,p), (q,q), which the other pairs of the round never touch, so
-a batched round is numerically identical to applying those same rotations one
-at a time -- it is the classical cyclic Jacobi under a different, equally valid
-pair ordering, not an approximation of it.
-
-Peak device memory is one (T x m) whitened copy plus the (nbcm, m, m) cumulant
-stack: 88 MB + 26 MB at m=50, T=221330.
+stage accumulates all m(m+1)/2 distinct fourth-moment slices via chunked
+symmetric pairwise GEMMs ``P @ P.T`` (bounded to ~256 MB of working memory per
+chunk), and tiles the second-moment subtraction and off-diagonal scaling over
+slice blocks. The Jacobi stage is latency bound -- each rotation touches only
+4 * nbcm * m doubles -- so it uses lazy-compiled in-place CUDA kernels driven
+by the round-robin pair ordering, retiring floor(m/2) DISJOINT pairs per launch
+with one device sync per sweep. Rotations on disjoint index pairs commute, and
+a pair's angle reads only the four entries (p,p), (p,q), (q,p), (q,q), which
+the other pairs of the round never touch, so a batched round is numerically
+identical to applying those same rotations one at a time -- it is the classical
+cyclic Jacobi under a different, equally valid pair ordering, not an
+approximation of it.
 """
 from __future__ import annotations
 
@@ -124,8 +124,7 @@ void jacobi_angles(
     }
     if (threadIdx.x == 0) {
         double tn = s_ton[0], tf = s_toff[0];
-        double hyp = hypot(tn, tf);
-        double theta = 0.5 * atan2(tf, tn + hyp);
+        double theta = 0.25 * atan2(tf, tn);
         double mag = fabs(theta);
         max_out[pair_idx] = mag;
         if (mag > threshold) {
@@ -206,7 +205,7 @@ def _get_cuda_jacobi_kernels(xp):
     return _CUDA_JACOBI_KERNELS
 
 
-def cumulant_matrices(z, xp):
+def cumulant_matrices(z, xp, *, max_chunk_bytes=256_000_000):
     """The m(m+1)/2 distinct fourth-order cumulant slices, stacked.
 
     Off-diagonal slices carry the sqrt(2) weight that makes the stacked
@@ -219,10 +218,10 @@ def cumulant_matrices(z, xp):
     n_pairs = int(pi_np.size)
     pi, pj = xp.asarray(pi_np), xp.asarray(pj_np)
 
-    # Accumulate symmetric pairwise fourth moments G[(i,j),(a,b)] = mean_t (z_i z_j z_a z_b)
-    # in chunks bounded to ~256 MB so large m stay well inside VRAM.
+    # Accumulate symmetric pairwise fourth moments G[(i,j),(a,b)] = mean_t (z_i z_j z_a z_b).
+    # Factor 3 accounts for concurrent zc[pi], zc[pj], and product P in device memory.
     itemsize = int(np.dtype(z.dtype).itemsize)
-    chunk = max(1024, min(int(n_obs), int(256_000_000 // max(n_pairs * itemsize, 1))))
+    chunk = max(1, min(int(n_obs), int(max_chunk_bytes // max(3 * n_pairs * itemsize, 1))))
     G = xp.zeros((n_pairs, n_pairs), dtype=z.dtype)
     for start in range(0, int(n_obs), chunk):
         zc = z[:, start : min(start + chunk, int(n_obs))]
@@ -238,19 +237,29 @@ def cumulant_matrices(z, xp):
 
     # Empirical second moments rather than the identity: z is whitened only to
     # working precision, and the cumulant definition wants the moments in hand.
+    # Tile subtraction and off-diagonal scaling to cap temporary VRAM at ~max_chunk_bytes.
     r = (z @ z.T) / n_obs
-    ri, rj = r[:, pi].T, r[:, pj].T
-    stack -= r[pi, pj][:, None, None] * r[None, :, :]
-    stack -= ri[:, :, None] * rj[:, None, :]
-    stack -= rj[:, :, None] * ri[:, None, :]
-    off = pi != pj
-    if bool(off.any()):
-        stack[off] *= float(np.sqrt(2.0))
+    off_scale = xp.where(pi != pj, np.sqrt(2.0), 1.0).astype(z.dtype) if m > 1 else None
+    pair_chunk = max(1, min(n_pairs, int(max_chunk_bytes // max(m * m * itemsize, 1))))
+    for start in range(0, n_pairs, pair_chunk):
+        stop = min(start + pair_chunk, n_pairs)
+        pi_s, pj_s = pi[start:stop], pj[start:stop]
+        ri, rj = r[:, pi_s].T, r[:, pj_s].T
+        blk = stack[start:stop]
+        blk -= r[pi_s, pj_s][:, None, None] * r[None, :, :]
+        blk -= ri[:, :, None] * rj[:, None, :]
+        blk -= rj[:, :, None] * ri[:, None, :]
+        if off_scale is not None:
+            blk *= off_scale[start:stop, None, None]
     return stack
 
 
 def _joint_diagonalise_gpu(stack, m, threshold, max_sweeps, xp, schedule_seed=None):
     """In-place CUDA cyclic Jacobi (zero temporary stack copies, 1 sync per sweep)."""
+    if stack.ndim != 3 or stack.shape[1:] != (m, m):
+        raise ValueError(
+            f"cumulant stack must have shape (nbcm, {m}, {m}), got {tuple(stack.shape)}"
+        )
     k_angles, k_rows, k_cols = _get_cuda_jacobi_kernels(xp)
     stack_c = xp.ascontiguousarray(stack, dtype=xp.float64)
     nbcm = int(stack_c.shape[0])
@@ -260,7 +269,12 @@ def _joint_diagonalise_gpu(stack, m, threshold, max_sweeps, xp, schedule_seed=No
         for left, right in round_robin_pairs(m, schedule_seed)
         if left.size > 0
     ]
-    if not schedule:
+    if not schedule or nbcm == 0:
+        if max_sweeps <= 0:
+            return rotation, dict(
+                sweeps=0, rotations=0, converged=False, threshold=float(threshold),
+                max_angle_final=None, max_angle_trace=[],
+            )
         return rotation, dict(
             sweeps=1, rotations=0, converged=True, threshold=float(threshold),
             max_angle_final=0.0, max_angle_trace=[0.0],
@@ -270,6 +284,8 @@ def _joint_diagonalise_gpu(stack, m, threshold, max_sweeps, xp, schedule_seed=No
     sn = xp.empty(max_pairs, dtype=xp.float64)
     mags = xp.empty(max_pairs, dtype=xp.float64)
     cnt_buf = xp.zeros(1, dtype=xp.int32)
+    nbcm_i32, m_i32, one_i32 = np.int32(nbcm), np.int32(m), np.int32(1)
+    thr_f64 = np.float64(threshold)
     trace, sweeps, rotations = [], 0, 0
     active = True
     while active and sweeps < max_sweeps:
@@ -278,15 +294,19 @@ def _joint_diagonalise_gpu(stack, m, threshold, max_sweeps, xp, schedule_seed=No
         sweep_max = xp.zeros((), dtype=xp.float64)
         for left, right in schedule:
             npairs = int(left.size)
+            npairs_i32 = np.int32(npairs)
             k_angles(
                 (npairs,), (256,),
-                (stack_c, left, right, nbcm, m, npairs, float(threshold), cs, sn, mags, cnt_buf),
+                (stack_c, left, right, nbcm_i32, m_i32, npairs_i32, thr_f64, cs, sn, mags, cnt_buf),
             )
             sweep_max = xp.maximum(sweep_max, mags[:npairs].max())
             grid = (nbcm * npairs * m + 255) // 256
-            k_rows((grid,), (256,), (stack_c, left, right, cs, sn, nbcm, m, npairs))
-            k_cols((grid,), (256,), (stack_c, left, right, cs, sn, nbcm, m, npairs))
-            k_cols(((npairs * m + 255) // 256,), (256,), (rotation, left, right, cs, sn, 1, m, npairs))
+            k_rows((grid,), (256,), (stack_c, left, right, cs, sn, nbcm_i32, m_i32, npairs_i32))
+            k_cols((grid,), (256,), (stack_c, left, right, cs, sn, nbcm_i32, m_i32, npairs_i32))
+            k_cols(
+                ((npairs * m + 255) // 256,), (256,),
+                (rotation, left, right, cs, sn, one_i32, m_i32, npairs_i32),
+            )
         cnt = int(cnt_buf[0])
         rotations += cnt
         trace.append(float(sweep_max))
@@ -321,8 +341,7 @@ def joint_diagonalise(stack, m, threshold, max_sweeps, xp, schedule_seed=None):
             g1 = stack[:, left, right] + stack[:, right, left]
             ton = (g0 * g0 - g1 * g1).sum(0)
             toff = (2.0 * g0 * g1).sum(0)
-            hypot = xp.sqrt(ton * ton + toff * toff)
-            theta = 0.5 * xp.arctan2(toff, ton + hypot)
+            theta = 0.25 * xp.arctan2(toff, ton)
             magnitude = xp.abs(theta)
             turning = magnitude > threshold
             count = int(turning.sum())

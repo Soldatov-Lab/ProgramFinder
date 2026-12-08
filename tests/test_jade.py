@@ -91,6 +91,7 @@ def test_cumulant_matrices_matches_fourth_order_definition():
     m, n_obs = 5, 2500
     z = rng.laplace(size=(m, n_obs))
     stack = _jade.cumulant_matrices(z, np)
+    stack_chunked = _jade.cumulant_matrices(z, np, max_chunk_bytes=4096)
     r = (z @ z.T) / n_obs
     pi, pj = np.tril_indices(m)
     ref = np.empty_like(stack)
@@ -102,22 +103,72 @@ def test_cumulant_matrices_matches_fourth_order_definition():
             c *= np.sqrt(2.0)
         ref[k] = c
     np.testing.assert_allclose(stack, ref, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(stack_chunked, ref, atol=1e-12, rtol=1e-12)
+
+
+def test_jacobi_diagonalises_45_degree_symmetry_singularity():
+    """tn < 0, tf == 0 (pure off-diagonal 2x2) must rotate by pi/4, not falsely converge."""
+    stack = np.array([[[0.0, 1.0], [1.0, 0.0]]], dtype=np.float64)
+    rot, diag = _jade.joint_diagonalise(stack.copy(), 2, 1e-10, 20, np)
+    assert diag["converged"] and diag["rotations"] >= 1
+    rotated = rot.T @ stack[0] @ rot
+    assert abs(rotated[0, 1]) < 1e-12
+    if gpu_available():
+        import cupy as cp
+
+        rot_g, diag_g = _jade.joint_diagonalise(cp.asarray(stack), 2, 1e-10, 20, cp)
+        assert diag_g["converged"] and diag_g["rotations"] >= 1
+        rotated_g = cp.asnumpy(rot_g).T @ stack[0] @ cp.asnumpy(rot_g)
+        assert abs(rotated_g[0, 1]) < 1e-12
 
 
 @requires_gpu
-def test_gpu_cumulants_and_jacobi_match_cpu_exact_and_edge_cases():
+@pytest.mark.parametrize("m", [1, 7, 24])
+def test_gpu_cumulants_and_jacobi_match_cpu(m):
     import cupy as cp
 
-    for m in (1, 7):
-        X, _ = _planted(seed=3 + m, m=m, T=4000)
-        W, centred = _jade.whiten(X)
-        z_cpu = W @ centred
-        s_cpu = _jade.cumulant_matrices(z_cpu, np)
-        s_gpu = _jade.cumulant_matrices(cp.asarray(z_cpu), cp)
-        np.testing.assert_allclose(cp.asnumpy(s_gpu), s_cpu, atol=1e-12, rtol=1e-12)
+    # m=24 yields nbcm=300 > 256, exercising the strided reduction loop in jacobi_angles
+    X, _ = _planted(seed=3 + m, m=m, T=4000)
+    W, centred = _jade.whiten(X)
+    z_cpu = W @ centred
+    s_cpu = _jade.cumulant_matrices(z_cpu, np)
+    s_gpu = _jade.cumulant_matrices(cp.asarray(z_cpu), cp, max_chunk_bytes=65536)
+    np.testing.assert_allclose(cp.asnumpy(s_gpu), s_cpu, atol=1e-12, rtol=1e-12)
 
-        thr = 1.0 / np.sqrt(z_cpu.shape[1]) / 100.0
-        rot_cpu, diag_cpu = _jade.joint_diagonalise(s_cpu.copy(), m, thr, 200, np)
-        rot_gpu, diag_gpu = _jade.joint_diagonalise(s_gpu.copy(), m, thr, 200, cp)
-        assert diag_cpu["converged"] and diag_gpu["converged"]
-        np.testing.assert_allclose(cp.asnumpy(rot_gpu), rot_cpu, atol=1e-10, rtol=1e-10)
+    thr = 1.0 / np.sqrt(z_cpu.shape[1]) / 100.0
+    rot_cpu, diag_cpu = _jade.joint_diagonalise(s_cpu.copy(), m, thr, 200, np, schedule_seed=3)
+    rot_gpu, diag_gpu = _jade.joint_diagonalise(s_gpu.copy(), m, thr, 200, cp, schedule_seed=3)
+    assert diag_cpu["converged"] and diag_gpu["converged"]
+    np.testing.assert_allclose(cp.asnumpy(rot_gpu), rot_cpu, atol=1e-10, rtol=1e-10)
+
+
+@requires_gpu
+def test_gpu_jacobi_edge_cases_and_noncontiguous_copyback():
+    import cupy as cp
+
+    # Shape validation before CUDA launch
+    with pytest.raises(ValueError, match="cumulant stack must have shape"):
+        _jade.joint_diagonalise(cp.zeros((3, 4, 4), dtype=cp.float64), 5, 1e-6, 10, cp)
+
+    # Empty stack (nbcm == 0) and max_sweeps == 0 match CPU diagnostics
+    for max_sweeps in (0, 10):
+        r_cpu, d_cpu = _jade.joint_diagonalise(np.zeros((0, 4, 4)), 4, 1e-6, max_sweeps, np)
+        r_gpu, d_gpu = _jade.joint_diagonalise(cp.zeros((0, 4, 4)), 4, 1e-6, max_sweeps, cp)
+        np.testing.assert_allclose(cp.asnumpy(r_gpu), r_cpu)
+        assert d_gpu["sweeps"] == d_cpu["sweeps"]
+        assert d_gpu["converged"] == d_cpu["converged"]
+        assert d_gpu["max_angle_final"] == d_cpu["max_angle_final"]
+
+    # Non-contiguous stack is mutated in place with R.T @ S @ R
+    X, _ = _planted(seed=11, m=6, T=3000)
+    W, centred = _jade.whiten(X)
+    s_orig = _jade.cumulant_matrices(W @ centred, np)
+    buf = cp.zeros((s_orig.shape[0] * 2, 6, 6), dtype=cp.float64)
+    buf[::2] = cp.asarray(s_orig)
+    view = buf[::2]
+    assert not view.flags.c_contiguous
+    rot_g, diag_g = _jade.joint_diagonalise(view, 6, 1e-6, 200, cp)
+    assert diag_g["converged"]
+    R = cp.asnumpy(rot_g)
+    expected = np.einsum("ij,kjl,lm->kim", R.T, s_orig, R)
+    np.testing.assert_allclose(cp.asnumpy(view), expected, atol=1e-10, rtol=1e-10)

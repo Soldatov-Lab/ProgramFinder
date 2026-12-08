@@ -478,32 +478,73 @@ def test_feature_split_glm_gpu_matches_cpu(planted_nb):
     np.testing.assert_allclose(tc["glm_frac"], tg["glm_frac"], atol=1e-5)
 
 
-def test_csr_column_slicing_and_fold_counts_match_csc():
-    rng = np.random.default_rng(42)
-    raw = sparse.random(120, 80, density=0.12, format="lil", random_state=rng, dtype=np.float32)
-    raw[5, :] = 0
-    Y_csr = raw.tocsr()
-    Y_csr.data = np.floor(Y_csr.data * 5.0).astype(np.float32)  # includes explicit zeros
-    Y_csc = Y_csr.tocsc()
-    Y_csc.sum_duplicates()
-    Y_csc.eliminate_zeros()
+def test_sparse_prepare_and_binomial_sanitization():
+    # Fractional (0, 1], negative, explicit-zero, and duplicate entries
+    rows = np.array([0, 0, 1, 2, 3, 4], dtype=np.int32)
+    cols = np.array([0, 0, 0, 1, 2, 3], dtype=np.int32)
+    vals = np.array([0.25, 0.25, 1.0, -1.0, 0.0, 2.5], dtype=np.float32)
+    Y_csc_raw = sparse.csc_matrix((vals, (rows, cols)), shape=(6, 4))
+    raw_data_before = Y_csc_raw.data.copy()
 
-    chunk_ids = np.array([0, 7, 15, 42, 79], dtype=np.int64)
-    sub_from_csr = _feature_split._slice_columns_csc(Y_csr, chunk_ids)
-    sub_from_csc = _feature_split._slice_columns_csc(Y_csc, chunk_ids)
-    assert sparse.isspmatrix_csc(sub_from_csr)
-    np.testing.assert_array_equal(sub_from_csr.toarray(), sub_from_csc.toarray())
-    assert _feature_split._slice_columns_csc(Y_csr, np.array([], dtype=np.int64)).shape == (120, 0)
+    # sparray support & non-mutation of caller CSC
+    Y_csr_arr = sparse.csr_array(Y_csc_raw)
+    assert sparse.isspmatrix_csr(tl_screen._as_csr_f32(Y_csr_arr))
+    Y_bin, det_bin = tl_screen._prepare_csc_counts(Y_csc_raw, is_binomial=True)
+    np.testing.assert_array_equal(Y_csc_raw.data, raw_data_before)  # caller untouched
+    assert Y_bin.has_canonical_format
+    assert np.all(Y_bin.data == 1.0)
+    # col 0: rows 0 (0.5->1) & 1 (1->1) => 2; col 1: -1 dropped => 0; col 2: 0 dropped => 0; col 3 => 1
+    np.testing.assert_array_equal(det_bin, np.array([2, 0, 0, 1]))
 
-    np.testing.assert_array_equal(tl_screen._col_nnz(Y_csr), tl_screen._col_nnz(Y_csc))
+    Y_nb, det_nb = tl_screen._prepare_csc_counts(Y_csc_raw, is_binomial=False)
+    np.testing.assert_array_equal(det_nb, np.array([2, 1, 0, 1]))
+    np.testing.assert_allclose(Y_nb[0, 0], 0.5)
 
-    te_idx = np.arange(0, 120, 2)
-    Y_keep_csr, det_csr = tl_screen._slice_fold_counts(
-        Y_csr, te_idx, keep_csr=True, is_binomial=True
+
+def test_feature_split_glm_depth_fallback_and_layer_reuse_parity(planted_nb, monkeypatch):
+    pytest.importorskip("cuglm")
+    # 1. Exercise the depth fallback branch (Y_csr.sum(axis=1)) when obs lacks recorded depth
+    ad_fb = planted_nb.copy()
+    ad_fb.obs = ad_fb.obs.drop(columns=["true_depth"])
+    ad_fb.uns["pf_residual"] = dict(ad_fb.uns["pf_residual"], depth_key=None)
+    orig_res_op = tl_screen.residual_operator
+
+    def _res_op_then_drop(adata, *args, **kwargs):
+        op = orig_res_op(adata, *args, **kwargs)
+        adata.obs = adata.obs.drop(columns=["pf_residual_depth"], errors="ignore")
+        return op
+
+    monkeypatch.setattr(tl_screen, "residual_operator", _res_op_then_drop)
+    pf.tl.feature_split_glm(
+        ad_fb, sample_key="sample", scope="top_union", min_feature_nuclei=20,
+        m_union=20, m_glm=10, cv_folds=2, seed=0, device="cpu", key_added="fs_nodepth",
     )
-    Y_to_csc, det_csc = tl_screen._slice_fold_counts(
-        Y_csr, te_idx, keep_csr=False, is_binomial=True
+    tbl = pf.get.feature_split_glm_table(ad_fb, result_key="fs_nodepth")
+    assert len(tbl) == 4 and np.isfinite(tbl["r_ab"]).all()
+
+    # 2. Verify layer=None residual_operator reuse matches explicit layer refit in rank_screen
+    monkeypatch.undo()
+    ad_eq = planted_nb.copy()
+    ad_eq.layers["counts_copy"] = ad_eq.X.copy()
+    # Drop stored pf_pca so rank_screen exercises the op_full branch (residual_operator vs refit)
+    ad_eq.uns.pop("pf_pca", None)
+    pf.tl.rank_screen(
+        ad_eq, ranks=[3], method="glm", sample_key="sample",
+        scope="top_union", min_feature_nuclei=20, m_union=20,
+        cv_folds=2, seed=0, device="cpu", key_added="rs_reuse",
     )
-    assert sparse.isspmatrix_csr(Y_keep_csr) and sparse.isspmatrix_csc(Y_to_csc)
-    np.testing.assert_array_equal(det_csr, det_csc)
-    assert float(Y_to_csc.data.max()) == 1.0 and float(Y_to_csc.data.min()) == 1.0
+    pf.tl.rank_screen(
+        ad_eq, ranks=[3], method="glm", sample_key="sample",
+        scope="top_union", min_feature_nuclei=20, m_union=20,
+        cv_folds=2, seed=0, layer="counts_copy", device="cpu", key_added="rs_layer",
+    )
+    np.testing.assert_allclose(
+        ad_eq.uns["rs_reuse"]["summary"]["median_glm_r_ab"],
+        ad_eq.uns["rs_layer"]["summary"]["median_glm_r_ab"],
+        rtol=1e-3,
+        atol=1e-3,
+    )
+    np.testing.assert_array_equal(
+        ad_eq.uns["rs_reuse"]["summary"]["n_glm_pass"],
+        ad_eq.uns["rs_layer"]["summary"]["n_glm_pass"],
+    )

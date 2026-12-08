@@ -416,12 +416,7 @@ def _run_feature_split_rank_screen(
     )
 
     use_layer = res_spec["layer"] if layer is None else layer
-    raw_u = _counts(adata, use_layer)
-    Y_csr = (
-        raw_u
-        if (sparse.isspmatrix_csr(raw_u) and raw_u.dtype == np.float32)
-        else sparse.csr_matrix(raw_u, dtype=np.float32)
-    )
+    Y_csr = _as_csr_f32(_counts(adata, use_layer))
 
     min_nuc = (
         (min(100, max(1, n_obs // 20)) if fam == "nb" else 0)
@@ -513,9 +508,7 @@ def _run_feature_split_rank_screen(
         del op_te
         tl_joint._free_gpu(dev)
 
-        Y_te, det_te = _slice_fold_counts(
-            Y_csr, te_idx, keep_csr=(scope == "top_union"), is_binomial=(fam == "binomial")
-        )
+        Y_te, det_te = _prepare_csc_counts(Y_csr[te_idx], is_binomial=(fam == "binomial"))
         min_nuc_f = (
             0 if min_nuc == 0 else max(1, round(min_nuc * (te_idx.size / float(n_obs))))
         )
@@ -1164,12 +1157,7 @@ def joint_rank_screen(
         used_split_modes[m] = used_sm_m
 
         use_layer_m = res_spec_m["layer"] if layer_map[m] is None else layer_map[m]
-        raw_m = _counts(ad_m, use_layer_m)
-        Y_csr_map[m] = (
-            raw_m
-            if (sparse.isspmatrix_csr(raw_m) and raw_m.dtype == np.float32)
-            else sparse.csr_matrix(raw_m, dtype=np.float32)
-        )
+        Y_csr_map[m] = _as_csr_f32(_counts(ad_m, use_layer_m))
 
         if depth_key_map[m] is not None:
             glm_depth_map[m] = np.asarray(
@@ -1318,8 +1306,8 @@ def joint_rank_screen(
             Q_a_map[m] = wm * qa_m
             Q_b_map[m] = wm * qb_m
 
-            Y_te_m, det_te_m = _slice_fold_counts(
-                Y_csr_map[m], te_idx, keep_csr=(scope == "top_union"), is_binomial=(fam_map[m] == "binomial")
+            Y_te_m, det_te_m = _prepare_csc_counts(
+                Y_csr_map[m][te_idx], is_binomial=(fam_map[m] == "binomial")
             )
             mn_m = min_nuc_map[m]
             min_nuc_f = 0 if mn_m == 0 else max(1, round(mn_m * (te_idx.size / float(n_obs))))
@@ -1661,31 +1649,18 @@ def _resolve_split_mask(
     return mask, "random"
 
 
-def _col_nnz(Y) -> np.ndarray:
-    """Per-column non-zero cell counts without forcing a full CSR->CSC transpose."""
-    if sparse.isspmatrix_csc(Y):
-        return np.diff(Y.indptr)
-    if not Y.has_canonical_format:
-        Y.sum_duplicates()
-    nz = Y.indices[Y.data != 0] if Y.nnz else np.empty(0, dtype=np.int32)
-    return np.bincount(nz, minlength=Y.shape[1])
+def _as_csr_f32(raw) -> sparse.csr_matrix:
+    """Return float32 CSR for fast row slicing without copying caller float32 CSR buffers."""
+    if sparse.issparse(raw) and raw.format == "csr" and raw.dtype == np.float32:
+        return raw if sparse.isspmatrix_csr(raw) else sparse.csr_matrix(raw)
+    return sparse.csr_matrix(raw, dtype=np.float32)
 
 
-def _slice_fold_counts(Y_csr: sparse.csr_matrix, te_idx: np.ndarray, *, keep_csr: bool, is_binomial: bool):
-    """Slice held-out fold rows from CSR; keep CSR when subsetting columns (top_union)."""
-    Y_te = Y_csr[te_idx]
-    if keep_csr:
-        if not Y_te.has_canonical_format:
-            Y_te.sum_duplicates()
-        return Y_te, _col_nnz(Y_te)
-    Y_te = Y_te.tocsc()
-    Y_te.sum_duplicates()
-    if is_binomial and Y_te.nnz:
-        d_min, d_max = float(Y_te.data.min()), float(Y_te.data.max())
-        if d_min <= 0.0 or d_max != 1.0:
-            Y_te.data = (Y_te.data > 0).astype(np.float32)
-    Y_te.eliminate_zeros()
-    return Y_te, np.diff(Y_te.indptr)
+def _prepare_csc_counts(Y, *, is_binomial: bool) -> tuple[sparse.csc_matrix, np.ndarray]:
+    """Convert counts to canonical zero-free float32 CSC (+ binarize for binomial)."""
+    Y_csc = sparse.csc_matrix(Y, dtype=np.float32, copy=sparse.issparse(Y) and Y.format == "csc")
+    _feature_split._sanitize_csc_inplace(Y_csc, is_binomial=is_binomial)
+    return Y_csc, np.diff(Y_csc.indptr)
 
 
 def _select_top_union(loadings: np.ndarray, tested_idx: np.ndarray, m_union: int) -> np.ndarray:
@@ -2032,7 +2007,8 @@ def _run_feature_split_glm_cv(
     stored_act,
     mod_loadings,
     mask_a,
-    Y_csc,
+    Y_csr,
+    is_binomial,
     depth,
     samples,
     fit_fn,
@@ -2081,9 +2057,7 @@ def _run_feature_split_glm_cv(
     if null and null_max_features is not None and int(null_max_features) < 1:
         raise ValueError(f"null_max_features must be >= 1, got {null_max_features!r}")
 
-    tested_union = np.zeros(Y_csc.shape[1], dtype=bool)
-    Y_csr = Y_csc if sparse.isspmatrix_csr(Y_csc) else Y_csc.tocsr()
-    is_binom = fit_fn.keywords.get("family") == "binomial"
+    tested_union = np.zeros(Y_csr.shape[1], dtype=bool)
     fold_glms, fold_null_glms = [], []
     fold_r_ab, fold_r_ab_mod, fold_train_r = [], [], []
     fold_n_sig, fold_glm_frac = [], []
@@ -2100,9 +2074,7 @@ def _run_feature_split_glm_cv(
             pca_samples=pca_samples, seed=seed, dev=dev,
         )
 
-        Y_te, det_te = _slice_fold_counts(
-            Y_csr, te_idx, keep_csr=(scope == "top_union"), is_binomial=is_binom
-        )
+        Y_te, det_te = _prepare_csc_counts(Y_csr[te_idx], is_binomial=is_binomial)
         min_nuc_f = (
             0 if min_nuc == 0 else max(1, round(min_nuc * (te_idx.size / float(n_obs))))
         )
@@ -2409,12 +2381,9 @@ def feature_split_glm(
     del op, raw_op, blocks
     tl_joint._free_gpu(dev)
 
-    # Resolve GLM inputs (copy=True avoids mutating caller CSC float32 buffers in-place)
+    # Keep CSR for CV folds (convert once per fold) or convert once to CSC when cv_folds == 0
     use_layer = layer if layer is not None else res_spec.get("layer")
-    Y_csc = sparse.csc_matrix(_counts(target_adata, use_layer), dtype=np.float32, copy=True)
-    Y_csc.sum_duplicates()
-    Y_csc.eliminate_zeros()
-    detected = np.diff(Y_csc.indptr)
+    Y_csr = _as_csr_f32(_counts(target_adata, use_layer))
 
     lnk = ("cloglog" if fam == "binomial" else None) if link is None else link
     is_auto_disp = isinstance(dispersion, str) and dispersion == "auto"
@@ -2426,13 +2395,6 @@ def feature_split_glm(
         disp = dispersion
 
     min_nuc = (100 if fam == "nb" else 0) if min_feature_nuclei is None else int(min_feature_nuclei)
-    tested_mask = detected >= min_nuc
-    tested_idx = np.flatnonzero(tested_mask)
-    if cv_folds == 0 and tested_idx.size == 0:
-        max_det = int(detected.max()) if detected.size else 0
-        raise ValueError(
-            f"no features pass min_feature_nuclei={min_nuc} (max detected={max_det})"
-        )
 
     spec_depth_key = res_spec.get("depth_key")
     if depth_key is not None:
@@ -2477,10 +2439,10 @@ def feature_split_glm(
             adata=adata, adatas=adatas, modality=modality, gica_spec=gica_spec,
             use_pca_key=use_pca_key, residual_key=residual_key, target_adata=target_adata,
             target_rk=target_rk, stored_act=stored_act, mod_loadings=mod_loadings,
-            mask_a=mask_a, Y_csc=Y_csc, depth=depth, samples=samples, fit_fn=fit_fn,
-            min_nuc=min_nuc, scope=scope, m_union=m_union, m_glm=m_glm,
-            alpha=float(alpha), min_abs_coef=float(min_abs_coef), cv_folds=cv_folds,
-            null=null, null_max_features=null_max_features, seed=seed, dev=dev,
+            mask_a=mask_a, Y_csr=Y_csr, is_binomial=(fam == "binomial"), depth=depth,
+            samples=samples, fit_fn=fit_fn, min_nuc=min_nuc, scope=scope, m_union=m_union,
+            m_glm=m_glm, alpha=float(alpha), min_abs_coef=float(min_abs_coef),
+            cv_folds=cv_folds, null=null, null_max_features=null_max_features, seed=seed, dev=dev,
         )
         real_glm = cv_out["glm"]
         tested_out = cv_out["tested_mask"]
@@ -2488,6 +2450,14 @@ def feature_split_glm(
         n_sig, n_sig_fc, min_p = cv_out["n_sig"], cv_out["n_sig_fc"], cv_out["min_p"]
         tail_stats = cv_out["tail_stats"]
     else:
+        Y_csc, detected = _prepare_csc_counts(Y_csr, is_binomial=(fam == "binomial"))
+        tested_mask = detected >= min_nuc
+        tested_idx = np.flatnonzero(tested_mask)
+        if tested_idx.size == 0:
+            max_det = int(detected.max()) if detected.size else 0
+            raise ValueError(
+                f"no features pass min_feature_nuclei={min_nuc} (max detected={max_det})"
+            )
         feat_indices = (
             _select_top_union(mod_loadings, tested_idx, m_union) if scope == "top_union" else None
         )
