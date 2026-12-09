@@ -476,3 +476,83 @@ def test_feature_split_glm_gpu_matches_cpu(planted_nb):
     np.testing.assert_allclose(tc["r_ab"], tg["r_ab"], rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(tc["n_sig"], tg["n_sig"])
     np.testing.assert_allclose(tc["glm_frac"], tg["glm_frac"], atol=1e-5)
+
+
+def test_sparse_prepare_and_binomial_sanitization():
+    # Build genuinely un-coalesced CSC (has_canonical_format == False) with duplicates, zeros, negatives
+    data = np.array([0.25, 0.25, 1.0, -1.0, 0.0, 2.5], dtype=np.float32)
+    indices = np.array([0, 0, 1, 2, 3, 4], dtype=np.int32)
+    indptr = np.array([0, 3, 4, 5, 6], dtype=np.int32)
+    Y_csc_raw = sparse.csc_matrix((data, indices, indptr), shape=(6, 4))
+    assert not Y_csc_raw.has_canonical_format
+    raw_data_before = Y_csc_raw.data.copy()
+
+    # sparray support & non-mutation of caller CSC
+    Y_csr_arr = sparse.csr_array(Y_csc_raw)
+    assert sparse.isspmatrix_csr(tl_screen._as_csr_f32(Y_csr_arr))
+    Y_bin, det_bin = tl_screen._prepare_csc_counts(Y_csc_raw, is_binomial=True)
+    np.testing.assert_array_equal(Y_csc_raw.data, raw_data_before)  # caller untouched
+    assert Y_bin.has_canonical_format and np.all(Y_bin.data == 1.0)
+    # col 0: rows 0 (0.5->1) & 1 (1->1) => 2; col 1: -1 dropped => 0; col 2: 0 dropped => 0; col 3 => 1
+    np.testing.assert_array_equal(det_bin, np.array([2, 0, 0, 1]))
+
+    # Isolated fractional (0, 1] matrix (min=0.25, max=1.0) must still be binarized to all 1.0
+    Y_frac = sparse.csr_matrix(
+        (np.array([0.25, 1.0], dtype=np.float32), ([0, 1], [0, 0])), shape=(4, 2)
+    )
+    Y_frac_bin, det_frac = tl_screen._prepare_csc_counts(Y_frac, is_binomial=True)
+    assert np.all(Y_frac_bin.data == 1.0)
+    np.testing.assert_array_equal(det_frac, np.array([2, 0]))
+
+    Y_nb, det_nb = tl_screen._prepare_csc_counts(Y_csc_raw, is_binomial=False)
+    np.testing.assert_array_equal(det_nb, np.array([2, 1, 0, 1]))
+    np.testing.assert_allclose(Y_nb[0, 0], 0.5)
+
+
+def test_feature_split_glm_depth_fallback_and_layer_reuse_parity(planted_nb, monkeypatch):
+    pytest.importorskip("cuglm")
+    # 1. Exercise the depth fallback branch (Y_csr.sum(axis=1)) when obs lacks recorded depth
+    ad_fb = planted_nb.copy()
+    ad_fb.obs = ad_fb.obs.drop(columns=["true_depth"])
+    ad_fb.uns["pf_residual"] = dict(ad_fb.uns["pf_residual"], depth_key=None)
+    orig_res_op = tl_screen.residual_operator
+
+    def _res_op_then_drop(adata, *args, **kwargs):
+        op = orig_res_op(adata, *args, **kwargs)
+        adata.obs = adata.obs.drop(columns=["pf_residual_depth"], errors="ignore")
+        return op
+
+    monkeypatch.setattr(tl_screen, "residual_operator", _res_op_then_drop)
+    pf.tl.feature_split_glm(
+        ad_fb, sample_key="sample", scope="top_union", min_feature_nuclei=20,
+        m_union=20, m_glm=10, cv_folds=2, seed=0, device="cpu", key_added="fs_nodepth",
+    )
+    tbl = pf.get.feature_split_glm_table(ad_fb, result_key="fs_nodepth")
+    assert len(tbl) == 4 and np.isfinite(tbl["r_ab"]).all()
+
+    # 2. Verify layer=None residual_operator reuse matches explicit layer refit in rank_screen
+    monkeypatch.undo()
+    ad_eq = planted_nb.copy()
+    ad_eq.layers["counts_copy"] = ad_eq.X.copy()
+    # Drop stored pf_pca so rank_screen exercises the op_full branch (residual_operator vs refit)
+    ad_eq.uns.pop("pf_pca", None)
+    pf.tl.rank_screen(
+        ad_eq, ranks=[3], method="glm", sample_key="sample",
+        scope="top_union", min_feature_nuclei=20, m_union=20,
+        cv_folds=2, seed=0, device="cpu", key_added="rs_reuse",
+    )
+    pf.tl.rank_screen(
+        ad_eq, ranks=[3], method="glm", sample_key="sample",
+        scope="top_union", min_feature_nuclei=20, m_union=20,
+        cv_folds=2, seed=0, layer="counts_copy", device="cpu", key_added="rs_layer",
+    )
+    np.testing.assert_allclose(
+        ad_eq.uns["rs_reuse"]["summary"]["median_glm_r_ab"],
+        ad_eq.uns["rs_layer"]["summary"]["median_glm_r_ab"],
+        rtol=1e-3,
+        atol=1e-3,
+    )
+    np.testing.assert_array_equal(
+        ad_eq.uns["rs_reuse"]["summary"]["n_glm_pass"],
+        ad_eq.uns["rs_layer"]["summary"]["n_glm_pass"],
+    )

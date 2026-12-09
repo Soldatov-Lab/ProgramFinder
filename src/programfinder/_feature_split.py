@@ -261,6 +261,17 @@ def project_feature_halves(
     return proj[:, :max_r], proj[:, max_r:]
 
 
+def _sanitize_csc_inplace(Y_csc: sparse.csc_matrix, *, is_binomial: bool) -> None:
+    """Canonicalize, eliminate explicit zeros, and binarize binomial counts in place."""
+    if not Y_csc.has_canonical_format:
+        Y_csc.sum_duplicates()
+    if is_binomial and Y_csc.nnz:
+        d_min, d_max = float(Y_csc.data.min()), float(Y_csc.data.max())
+        if d_min != 1.0 or d_max != 1.0:
+            Y_csc.data = (Y_csc.data > 0).astype(np.float32)
+    Y_csc.eliminate_zeros()
+
+
 def _dispersion_for_chunk(dispersion, chunk_ids: np.ndarray, n_feat: int):
     if dispersion is None or isinstance(dispersion, str):
         return dispersion
@@ -339,18 +350,7 @@ def fit_feature_split_glm(
     n_base = base.shape[1]
     cols = slice(n_base, n_base + K)
 
-    # Keep Y_csc on host so only active feature chunks are uploaded to GPU
-    Y_csc = sparse.csc_matrix(Y, dtype=np.float32)
-    if family == "binomial":
-        Y_csc = Y_csc.copy()
-        Y_csc.data = (Y_csc.data > 0).astype(np.float32)
-        Y_csc.eliminate_zeros()
-
-    cp = cusp = None
-    if dev == "gpu":
-        import cupy as cp
-        import cupyx.scipy.sparse as cusp
-
+    # Keep Y_csc on host without copying an already-float32 CSC; sanitize only active chunks
     use_subset = feature_indices is not None
     if use_subset:
         target_feats = np.asarray(sorted({int(f) for f in feature_indices}), dtype=np.int64)
@@ -358,6 +358,17 @@ def fit_feature_split_glm(
     else:
         target_feats = np.flatnonzero(tested).astype(np.int64)
         n_genome = int(target_feats.size)
+
+    Y_csc = (
+        Y
+        if (sparse.isspmatrix_csc(Y) and Y.dtype == np.float32)
+        else sparse.csc_matrix(Y, dtype=np.float32)
+    )
+
+    cp = cusp = None
+    if dev == "gpu":
+        import cupy as cp
+        import cupyx.scipy.sparse as cusp
 
     fam_kw: dict = {"family": family, "device": dev, "max_iter": int(max_iter), "tol": float(tol)}
     if family == "binomial":
@@ -413,6 +424,7 @@ def fit_feature_split_glm(
             stop = min(start + step, feats_h.size)
             chunk_ids = feats_h[start:stop]
             Y_chunk_host = Y_csc[:, chunk_ids]
+            _sanitize_csc_inplace(Y_chunk_host, is_binomial=(family == "binomial"))
             Y_chunk = cusp.csc_matrix(Y_chunk_host) if dev == "gpu" else Y_chunk_host
             kw = dict(fam_kw)
             if family == "nb":
