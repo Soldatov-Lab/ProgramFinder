@@ -91,7 +91,8 @@ def test_cumulant_matrices_matches_fourth_order_definition():
     m, n_obs = 5, 2500
     z = rng.laplace(size=(m, n_obs))
     stack = _jade.cumulant_matrices(z, np)
-    stack_chunked = _jade.cumulant_matrices(z, np, max_chunk_bytes=4096)
+    # 1024 B forces multi-chunk P @ P.T AND multi-tile subtraction (pair_chunk=5 < 15) on CPU
+    stack_chunked = _jade.cumulant_matrices(z, np, max_chunk_bytes=1024)
     r = (z @ z.T) / n_obs
     pi, pj = np.tril_indices(m)
     ref = np.empty_like(stack)
@@ -113,6 +114,9 @@ def test_jacobi_diagonalises_45_degree_symmetry_singularity():
     assert diag["converged"] and diag["rotations"] >= 1
     rotated = rot.T @ stack[0] @ rot
     assert abs(rotated[0, 1]) < 1e-12
+    # Shape validation on CPU (and GPU inside test_gpu_jacobi_edge_cases_and_noncontiguous_copyback)
+    with pytest.raises(ValueError, match="cumulant stack must have shape"):
+        _jade.joint_diagonalise(np.zeros((3, 4, 4), dtype=np.float64), 5, 1e-6, 10, np)
     if gpu_available():
         import cupy as cp
 

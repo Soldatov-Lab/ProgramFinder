@@ -2451,6 +2451,7 @@ def feature_split_glm(
         tail_stats = cv_out["tail_stats"]
     else:
         Y_csc, detected = _prepare_csc_counts(Y_csr, is_binomial=(fam == "binomial"))
+        del Y_csr
         tested_mask = detected >= min_nuc
         tested_idx = np.flatnonzero(tested_mask)
         if tested_idx.size == 0:

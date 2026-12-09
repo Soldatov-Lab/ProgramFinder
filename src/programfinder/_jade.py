@@ -15,9 +15,9 @@ diagonalisation instead of the tanh log-density.
 
 GPU notes. Both stages run on the device when cupy is importable. The cumulant
 stage accumulates all m(m+1)/2 distinct fourth-moment slices via chunked
-symmetric pairwise GEMMs ``P @ P.T`` (bounded to ~256 MB of working memory per
-chunk), and tiles the second-moment subtraction and off-diagonal scaling over
-slice blocks. The Jacobi stage is latency bound -- each rotation touches only
+symmetric pairwise GEMMs ``P @ P.T`` (observation-chunk working buffers and
+tiled second-moment subtraction are bounded to ~256 MB, separate from the
+``(n_pairs, n_pairs)`` Gram accumulator ``G``). The Jacobi stage is latency bound -- each rotation touches only
 4 * nbcm * m doubles -- so it uses lazy-compiled in-place CUDA kernels driven
 by the round-robin pair ordering, retiring floor(m/2) DISJOINT pairs per launch
 with one device sync per sweep. Rotations on disjoint index pairs commute, and
@@ -256,10 +256,6 @@ def cumulant_matrices(z, xp, *, max_chunk_bytes=256_000_000):
 
 def _joint_diagonalise_gpu(stack, m, threshold, max_sweeps, xp, schedule_seed=None):
     """In-place CUDA cyclic Jacobi (zero temporary stack copies, 1 sync per sweep)."""
-    if stack.ndim != 3 or stack.shape[1:] != (m, m):
-        raise ValueError(
-            f"cumulant stack must have shape (nbcm, {m}, {m}), got {tuple(stack.shape)}"
-        )
     k_angles, k_rows, k_cols = _get_cuda_jacobi_kernels(xp)
     stack_c = xp.ascontiguousarray(stack, dtype=xp.float64)
     nbcm = int(stack_c.shape[0])
@@ -322,6 +318,10 @@ def _joint_diagonalise_gpu(stack, m, threshold, max_sweeps, xp, schedule_seed=No
 
 def joint_diagonalise(stack, m, threshold, max_sweeps, xp, schedule_seed=None):
     """Batched cyclic Jacobi. Returns (rotation, diagnostics)."""
+    if stack.ndim != 3 or stack.shape[1:] != (m, m):
+        raise ValueError(
+            f"cumulant stack must have shape (nbcm, {m}, {m}), got {tuple(stack.shape)}"
+        )
     if xp is not np and np.dtype(stack.dtype) == np.float64:
         return _joint_diagonalise_gpu(stack, m, threshold, max_sweeps, xp, schedule_seed)
     rotation = xp.eye(m, dtype=stack.dtype)
