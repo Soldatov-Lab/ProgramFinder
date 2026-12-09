@@ -15,12 +15,13 @@ Three tools, all functions of the loadings alone:
     chromosome are strongly correlated, so ``n_peaks`` is not a number of
     independent observations.
 ``copy_number_routes``
-    four loading patterns of dosage, each a statistic with a gate: one
-    chromosome dominating a pole's top features, a focal run of neighbouring
-    features, opposite-sign arms of one chromosome, and arms of two different
-    chromosomes moving together. A component is copy-number-like if any route
-    fires. The default gates were set in observed gaps on one ATAC dataset
-    and are not portable without a look at the strip plot.
+    two loading patterns of dosage, each a statistic with a gate: one
+    chromosome dominating a pole's top features (``chrom_share``, capturing
+    whole-chromosome, single-arm, and opposite-arm events) and the strongest
+    arm on a second chromosome (``second_chrom_arm_z``, capturing
+    multi-chromosome clonal dosage). A component is copy-number-like if either
+    route fires. The default gates were set in observed gaps on tumour ATAC
+    bases and should be checked on the strip plot.
 ``genome_profiles``
     winsorised, block-mean genomic binning of the loadings with a batch-means
     standard error, and two piecewise-constant fits by one ADMM solver on the
@@ -46,7 +47,7 @@ from . import _genome as G
 from ._backend import array_module, to_host
 
 __all__ = ["LAG_BINS", "genomic_autocorr", "chromosome_effects", "COPY_NUMBER_GATES",
-           "top_feature_chrom_share", "contiguous_run", "arm_routes", "copy_number_routes",
+           "top_feature_chrom_share", "arm_routes", "copy_number_routes",
            "Binned", "winsorise",
            "bin_loadings", "chain_edges", "solve_chain_tv", "lambda_max",
            "segments_for_component", "one_se_rule", "activity_whitening", "block_split",
@@ -75,22 +76,27 @@ JUMP_TOL = 0.02
 LAM_FRACTIONS = tuple(np.geomspace(1.0, 1.0 / 400.0, 14))
 SPLIT_SEED = 20260912
 
-#: copy-number route gates, set in the observed gaps between dosage and
-#: regulatory components of a rank-75 tumour ATAC basis (~220k peaks, 2026-09-28):
-#: top-200 chromosome share, |mean z| over 100 neighbouring peaks, the weaker of two
-#: opposite-sign arms, the strongest arm on a second chromosome
-COPY_NUMBER_GATES = {"chrom_share": 0.75, "run_z": 4.2, "opposite_arms_z": 0.7,
-                     "second_chrom_arm_z": 0.95}
+#: copy-number route gates: top-200 one-chromosome share (single-chromosome / arm /
+#: opposite-arm dosage) and strongest arm on a second chromosome (multi-chromosome clones)
+COPY_NUMBER_GATES = {"chrom_share": 0.50, "second_chrom_arm_z": 0.95}
 
 
 # ============================================================ autocorrelation
 
+#: cap on K * chunk elements per pass (~768 MB across 3 float64 buffers; << INT32_MAX)
+_PAIR_CHUNK_ELEMENTS = 32_000_000
+
+
 def _pair_products(Z, left, right, chunk, xp):
+    chunk_n = int(chunk)
+    if chunk_n < 1:
+        raise ValueError(f"chunk must be >= 1, got {chunk!r}")
+    step = min(chunk_n, max(1, _PAIR_CHUNK_ELEMENTS // max(int(Z.shape[0]), 1)))
     Zd = xp.asarray(Z, dtype=xp.float64)
     total = xp.zeros(Z.shape[0], dtype=xp.float64)
-    for start in range(0, left.size, chunk):
-        i = xp.asarray(left[start:start + chunk])
-        j = xp.asarray(right[start:start + chunk])
+    for start in range(0, left.size, step):
+        i = xp.asarray(left[start:start + step])
+        j = xp.asarray(right[start:start + step])
         total += (Zd[:, i] * Zd[:, j]).sum(1)
         del i, j
     return np.asarray(to_host(total, xp), np.float64)
@@ -190,53 +196,13 @@ def top_feature_chrom_share(loadings, chrom, *, n_top=200, exclude=("chrY",)):
     return {"share": share, "chrom": where.astype(str), "pole": pole, "n_top": n_top}
 
 
-def contiguous_run(loadings, chrom, mid, *, window=100, exclude=("chrY",)):
-    """Largest |mean standardised loading| over ``window`` neighbouring features of one chromosome.
-
-    A focal amplicon covers too few features to fill a pole's top list but
-    moves a run of neighbours together. The window counts FEATURES, so its span
-    in bp follows feature density; the span of the best run is reported
-    (``start``/``end`` = midpoints of its first and last feature) with its
-    ``sign``. Loadings are z-scored over all features first.
-    """
-    Z = _standardise(loadings)
-    chrom = np.asarray(chrom).astype(str)
-    mid = np.asarray(mid, np.int64)
-    K = Z.shape[0]
-    best = np.zeros(K)
-    where = np.full(K, "", dtype=object)
-    start, end, sign = np.zeros(K, np.int64), np.zeros(K, np.int64), np.zeros(K, int)
-    for c in G.genomic_order(chrom):
-        if c in exclude:
-            continue
-        idx = np.flatnonzero(chrom == c)
-        if idx.size < window:
-            continue
-        idx = idx[np.argsort(mid[idx], kind="stable")]
-        cs = np.cumsum(np.c_[np.zeros(K), Z[:, idx]], 1)
-        means = (cs[:, window:] - cs[:, :-window]) / window       # K x (n - window + 1)
-        j = np.abs(means).argmax(1)
-        v = means[np.arange(K), j]
-        better = np.abs(v) > best
-        best = np.where(better, np.abs(v), best)
-        where[better] = c
-        start[better] = mid[idx[j[better]]]
-        end[better] = mid[idx[j[better] + window - 1]]
-        sign[better] = np.sign(v[better]).astype(int)
-    return {"run_z": best, "chrom": where.astype(str), "start": start, "end": end,
-            "sign": sign, "window": int(window)}
-
-
 def arm_routes(effect, regions, *, exclude=("chrY",)):
-    """The two arm-level routes from a components x arms effect matrix.
+    """Top arm and strongest arm on a second chromosome from a components x arms matrix.
 
-    ``opposite_arms_z``: over chromosomes with both arms, the weaker |effect|
-    of the p and q arms when their signs differ (0 otherwise) -- a gain of one
-    arm and a loss of the other. ``second_chrom_arm_z``: the largest |effect|
-    on any arm of a chromosome OTHER than the one carrying the strongest arm --
-    one clone carrying changes on two chromosomes. Taking the second arm from
-    another chromosome keeps a whole-chromosome event (both arms of one
-    chromosome) from counting twice.
+    ``second_chrom_arm_z`` is the largest ``|effect|`` on any arm of a chromosome
+    OTHER than the one carrying the strongest arm -- one clone carrying changes on
+    two or more chromosomes. Taking the second arm from another chromosome keeps a
+    whole-chromosome event (both arms of one chromosome) from counting twice.
     """
     E = np.asarray(effect, np.float64)
     regions = np.asarray(regions).astype(str)
@@ -244,32 +210,22 @@ def arm_routes(effect, regions, *, exclude=("chrY",)):
     E, regions = E[:, keep], regions[keep]
     K = E.shape[0]
     region_chrom = np.array([r[:-1] for r in regions])
-    opp, opp_chrom = np.zeros(K), np.full(K, "", dtype=object)
-    for c in np.unique(region_chrom):
-        cols = np.flatnonzero(region_chrom == c)
-        if cols.size != 2:
-            continue
-        p, q = E[:, cols[0]], E[:, cols[1]]
-        v = np.where(np.sign(p) * np.sign(q) < 0, np.minimum(np.abs(p), np.abs(q)), 0.0)
-        opp_chrom[v > opp] = c
-        opp = np.maximum(opp, v)
     A = np.abs(E)
     top = A.argmax(1)
     other = np.where(region_chrom[None, :] == region_chrom[top][:, None], 0.0, A)
     second = other.argmax(1)
     rows = np.arange(K)
-    return {"opposite_arms_z": opp, "opposite_arms_chrom": opp_chrom.astype(str),
-            "top_arm": regions[top], "top_arm_z": E[rows, top],
+    return {"top_arm": regions[top], "top_arm_z": E[rows, top],
             "second_chrom_arm": regions[second], "second_chrom_arm_z": other[rows, second]}
 
 
-def copy_number_routes(loadings, chrom, mid, *, n_top=200, run_peaks=100, exclude=("chrY",),
+def copy_number_routes(loadings, chrom, mid, *, n_top=200, exclude=("chrY",),
                        min_arm_peaks=50, gates=None):
-    """The four copy-number routes of each component, their gates and the combined call.
+    """The two copy-number routes of each component, their gates and the combined call.
 
     Every statistic is in units of the component's own loading spread and is
     a read-out, not a test: the gates are thresholds placed in observed gaps
-    (``COPY_NUMBER_GATES``), to be re-placed per dataset from the strip plot
+    (``COPY_NUMBER_GATES``), to be checked per dataset from the strip plot
     (``pl.copy_number_routes``). Arm effects are the standardised (centred) mean
     loading per arm, ``chromosome_effects(level="arm")`` on z-scored loadings.
     """
@@ -280,23 +236,18 @@ def copy_number_routes(loadings, chrom, mid, *, n_top=200, run_peaks=100, exclud
     chrom = np.asarray(chrom).astype(str)
     mid = np.asarray(mid, np.int64)
     share = top_feature_chrom_share(loadings, chrom, n_top=n_top, exclude=exclude)
-    run = contiguous_run(loadings, chrom, mid, window=run_peaks, exclude=exclude)
     arms = chromosome_effects(_standardise(loadings), chrom, mid, level="arm",
                               min_peaks=min_arm_peaks)
     arm = arm_routes(arms["effect"], arms["regions"], exclude=exclude)
     routes = {"chrom_share": share["share"] >= gates["chrom_share"],
-              "run_z": run["run_z"] >= gates["run_z"],
-              "opposite_arms_z": arm["opposite_arms_z"] >= gates["opposite_arms_z"],
               "second_chrom_arm_z": arm["second_chrom_arm_z"] >= gates["second_chrom_arm_z"]}
     return {"chrom_share": share["share"], "chrom_share_chrom": share["chrom"],
             "chrom_share_pole": share["pole"],
-            "run_z": run["run_z"], "run_chrom": run["chrom"], "run_start": run["start"],
-            "run_end": run["end"], "run_sign": run["sign"],
             **arm,
             "routes": routes, "copy_number": np.any(np.vstack(list(routes.values())), 0),
             "gates": {k: float(v) for k, v in gates.items()},
-            "params": {"n_top": share["n_top"], "run_peaks": int(run_peaks),
-                       "exclude": list(exclude), "min_arm_peaks": int(min_arm_peaks)}}
+            "params": {"n_top": share["n_top"], "exclude": list(exclude),
+                       "min_arm_peaks": int(min_arm_peaks)}}
 
 
 # ================================================================== binning
@@ -726,6 +677,18 @@ def select_fraction(loadings, activities, chrom, mid, q, *, fractions=LAM_FRACTI
 
 # =================================================================== driver
 
+def _dropped_arrays(dropped):
+    """Columnar HDF5-serializable representation of dropped genomic bins."""
+    return {
+        "chrom": np.array([r["chrom"] for r in dropped], dtype=str),
+        "bin": np.array([r["bin"] for r in dropped], dtype=np.int64),
+        "start_bp": np.array([r["start_bp"] for r in dropped], dtype=np.int64),
+        "end_bp": np.array([r["end_bp"] for r in dropped], dtype=np.int64),
+        "n_blocks": np.array([r["n_blocks"] for r in dropped], dtype=np.int64),
+        "n_peaks": np.array([r["n_peaks"] for r in dropped], dtype=np.int64),
+    }
+
+
 def genome_profiles(loadings, activities, chrom, mid, *, bin_bp=BIN_BP, block_bp=BLOCK_BP,
                     winsor_sd=WINSOR_SD, lengths=None, chroms=None, joint=True,
                     fraction=None, fractions=LAM_FRACTIONS, seed=SPLIT_SEED,
@@ -770,7 +733,7 @@ def genome_profiles(loadings, activities, chrom, mid, *, bin_bp=BIN_BP, block_bp
     out = full.as_dict()
     out.update(fit_per_ic=fits["per_ic"], fit_joint=fits.get("joint"),
                edges_left=left, edges_right=right, edges_gap=gap,
-               n_dropped=len(full.dropped), dropped=full.dropped, fits=info,
+               n_dropped=len(full.dropped), dropped=_dropped_arrays(full.dropped), fits=info,
                selection=selection, whitening_condition=float(np.linalg.cond(C)),
                params=dict(bin_bp=int(bin_bp), block_bp=int(block_bp), winsor_sd=float(winsor_sd),
                            max_gap_bp=int(max_gap_bp), jump_tol=JUMP_TOL, split_seed=int(seed)))

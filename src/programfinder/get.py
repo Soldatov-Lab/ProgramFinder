@@ -125,17 +125,16 @@ def stability_groups(adata, key="pf_gica"):
 
 
 def copy_number_table(adata, key="pf_gica"):
-    """One row per component: the four copy-number statistics, where each peaks, routes and call."""
+    """One row per component: copy-number route statistics, where each peaks, routes and call."""
     import pandas as pd
 
     spec = adata.uns[key]
     if "copy_number" not in spec:
         raise KeyError(f"no copy-number routes under {key!r}; run tl.copy_number_routes first")
     cn = spec["copy_number"]
-    columns = ["chrom_share", "chrom_share_chrom", "chrom_share_pole", "run_z", "run_chrom",
-               "run_start", "run_end", "run_sign", "opposite_arms_z", "opposite_arms_chrom",
+    columns = ["chrom_share", "chrom_share_chrom", "chrom_share_pole",
                "top_arm", "top_arm_z", "second_chrom_arm", "second_chrom_arm_z"]
-    table = pd.DataFrame({c: np.asarray(cn[c]) for c in columns})
+    table = pd.DataFrame({c: np.asarray(cn[c]) for c in columns if c in cn})
     table.index = [f"c{k}" for k in range(len(table))]
     routes = cn["routes"]
     table["cn_routes"] = ["+".join(r for r in routes if routes[r][k]) for k in range(len(table))]
@@ -528,9 +527,9 @@ def pole_table(
     """One row per IC summarizing :func:`programfinder.tl.classify_poles`.
 
     View-time ``architecture`` labels (``two_tail_axis``, ``one_tail_repressed``,
-    ``one_tail``, ``unassessable_sample``, ``unconfirmed``, or ``symmetric`` in
-    cell-only mode) are computed from stored continuous statistics so thresholds
-    can be tuned without refitting.
+    ``one_tail``, ``unassessable_sample``, ``unconfirmed``, ``no_glm_support``, or
+    ``symmetric`` in cell-only mode) are computed from stored continuous statistics so
+    thresholds can be tuned without refitting.
     """
     import pandas as pd
 

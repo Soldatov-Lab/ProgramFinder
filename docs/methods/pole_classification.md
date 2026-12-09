@@ -416,7 +416,8 @@ Because `tl.classify_poles` stores continuous statistics,
 | **GLM mode** | Both poles supported & asymmetric (`tail_symmetry < 0.70`) | `one_tail_repressed` | oriented tail (`+` or `-`) |
 | **GLM mode** | Exactly one pole supported | `one_tail` | supported pole (`+` or `-`) |
 | **GLM mode** | Neither pole supported & `between_sample_share >= 0.80` | `unassessable_sample` | oriented tail (`+` or `-`) |
-| **GLM mode** | Neither pole supported & `between_sample_share < 0.80` (or `NaN`) | `unconfirmed` | oriented tail (`+` or `-`) |
+| **GLM mode** | Neither pole supported & total `n_sig_pos + n_sig_neg < min_n_sig` in every modality | `no_glm_support` | oriented tail (`+` or `-`) |
+| **GLM mode** | Passes total `n_sig >= min_n_sig` in ≥1 modality, but neither pole clears `beta_within` / `conf_top` / per-pole `n_sig` | `unconfirmed` | oriented tail (`+` or `-`) |
 | **Cell-only** | `tail_symmetry >= 0.70` & $\min(r_+, r_-) \ge r_{\text{cut}}$ (`2.50` at $q=0.01$) | `two_tail_axis` | `+/-` |
 | **Cell-only** | `orientation != 0` & oriented tail reach $\ge r_{\text{cut}}$ | `one_tail` | oriented tail (`+` or `-`) |
 | **Cell-only** | Otherwise (neither tail clears $r_{\text{cut}}$, or `orientation == 0` fails two-tail) | `symmetric` | `+/-` |

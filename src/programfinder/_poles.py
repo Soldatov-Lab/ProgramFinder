@@ -315,22 +315,33 @@ def classify_architecture(
         if min_tail_reach is not None:
             two_tails &= np.minimum(tp, tn) >= float(min_tail_reach)
         pos_sup, neg_sup = np.zeros(K, dtype=bool), np.zeros(K, dtype=bool)
+        has_glm = np.zeros(K, dtype=bool)
         for sup in mod_sup.values():
-            for dst, pfx in ((pos_sup, "pos"), (neg_sup, "neg")):
+            n_pos = np.asarray(sup["n_sig_pos"], dtype=np.int64)
+            n_neg = np.asarray(sup["n_sig_neg"], dtype=np.int64)
+            has_glm |= (n_pos + n_neg) >= int(min_n_sig)
+            for dst, pfx, n_pole in ((pos_sup, "pos", n_pos), (neg_sup, "neg", n_neg)):
                 bw = np.asarray(sup[f"beta_within_{pfx}"], dtype=np.float64)
                 dst |= (
                     np.isfinite(bw)
                     & (bw >= float(min_beta_within))
                     & (np.asarray(sup[f"conf_top_{pfx}"]) >= float(min_conf))
-                    & (np.asarray(sup[f"n_sig_{pfx}"]) >= int(min_n_sig))
+                    & (n_pole >= int(min_n_sig))
                 )
         bsh = np.asarray(poles_spec["between_sample_share"], dtype=np.float64)
         both, neither = pos_sup & neg_sup, ~pos_sup & ~neg_sup
         is_sample = neither & np.isfinite(bsh) & (bsh >= float(sample_level_share))
+        is_no_glm = neither & (~has_glm) & (~is_sample)
         is_two, is_rep = both & two_tails, both & ~two_tails
         arch = np.select(
-            [is_sample, neither, is_two, is_rep],
-            ["unassessable_sample", "unconfirmed", "two_tail_axis", "one_tail_repressed"],
+            [is_sample, is_no_glm, neither, is_two, is_rep],
+            [
+                "unassessable_sample",
+                "no_glm_support",
+                "unconfirmed",
+                "two_tail_axis",
+                "one_tail_repressed",
+            ],
             "one_tail",
         )
         by_tail = np.where(orient < 0, "-", np.where(orient > 0, "+", np.where(tp >= tn, "+", "-")))

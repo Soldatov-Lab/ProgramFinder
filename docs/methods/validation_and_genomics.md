@@ -245,11 +245,11 @@ summaries, not formal statistical tests of DNA copy number):
   effect per chromosome (`level="chrom"`) or chromosome arm (`level="arm"`), in
   units of each component's own loading spread
   ({func}`~programfinder.pl.chromosome_effects`).
-- {func}`~programfinder.tl.copy_number_routes`: four gated dosage patterns
-  (whole-chromosome top-loading share, focal contiguous run `run_z`,
-  opposite-sign arms on one chromosome, and multi-chromosome clone second arm;
-  excluding `chrY` by default), tabulated via
-  {func}`~programfinder.get.copy_number_table` and plotted via
+- {func}`~programfinder.tl.copy_number_routes`: two gated dosage patterns
+  (one-chromosome top-loading share `chrom_share >= 0.50` covering
+  whole-chromosome, single-arm, and opposite-arm events, and multi-chromosome
+  clone second arm `second_chrom_arm_z >= 0.95`; excluding `chrY` by default),
+  tabulated via {func}`~programfinder.get.copy_number_table` and plotted via
   {func}`~programfinder.pl.copy_number_routes`.
 - {func}`~programfinder.tl.genome_profiles`: winsorised block-mean binning with
   batch-means SE, followed by per-component weighted TV and joint group-TV
@@ -266,4 +266,4 @@ components, see {doc}`pole_classification` for how
 {func}`~programfinder.tl.classify_poles` determines non-destructive canonical
 sign orientation, FWL-rescaled per-pole feature support, and view-time
 architecture calls (`two_tail_axis`, `one_tail_repressed`, `one_tail`,
-`unassessable_sample`, `unconfirmed`).
+`unassessable_sample`, `unconfirmed`, `no_glm_support`).

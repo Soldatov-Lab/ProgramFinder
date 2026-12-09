@@ -2,7 +2,7 @@
 
     pf.pl.genomic_autocorr(adata)            # six-lag profiles, flat ones highlighted
     pf.pl.chromosome_effects(adata)          # components x chromosomes (or arms) heatmap
-    pf.pl.copy_number_routes(adata)          # four route statistics against their gates
+    pf.pl.copy_number_routes(adata)          # copy-number route statistics against their gates
     pf.pl.genome_profiles(adata, pdf="genome_profiles.pdf")   # one page per 5 components
 
 Every function reads only what the matching ``tl`` function stored in
@@ -124,8 +124,6 @@ def chromosome_effects(adata, key="pf_gica", *, level="chrom", components=None, 
 
 
 _ROUTE_TITLES = {"chrom_share": "one chromosome\n(top-feature share)",
-                 "run_z": "focal run\n(|mean z|, neighbours)",
-                 "opposite_arms_z": "opposite arms\n(weaker |arm z|)",
                  "second_chrom_arm_z": "second chromosome\n(|arm z|)"}
 
 
@@ -144,11 +142,12 @@ def copy_number_routes(adata, key="pf_gica", *, label="unique", max_labels=8, sa
     call = np.asarray(res["copy_number"], bool)
     n = call.size
     jitter = (np.random.default_rng(0).random(n) - 0.5) * 0.5
-    fig, axes = plt.subplots(1, len(routes), figsize=(2.3 * len(routes), 3.6))
+    fig, axes = plt.subplots(1, len(routes), figsize=(max(5.0, 2.5 * len(routes)), 3.6))
     for ax, (route, fired) in zip(np.atleast_1d(axes), routes.items()):
         values = np.asarray(res[route], float)
         other = call & ~fired
-        unique = fired & ~np.any([v for r, v in routes.items() if r != route], axis=0)
+        others = [v for r, v in routes.items() if r != route]
+        unique = fired & ~np.any(others, axis=0) if others else fired
         for mask, color, z in ((~call, MUTED, 1), (other, "#e8a99f", 2), (fired, RED, 3)):
             ax.scatter(jitter[mask], values[mask], s=14, color=color, lw=0, zorder=z)
         ax.axhline(res["gates"][route], color=INK2, lw=0.8, ls="--", zorder=0)

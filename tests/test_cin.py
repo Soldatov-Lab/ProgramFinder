@@ -109,40 +109,37 @@ def hg38_genome(chroms=("chr1", "chr2", "chr3", "chr4", "chr5", "chrY"), spacing
 
 
 def cn_tracks(chrom, mid, seed=2):
-    """One track per route, a null, a spike decoy and a chrY-only shift."""
+    """Whole-chrom, opposite-arm, multi-chrom, null, spike decoy and chrY-only tracks."""
     rng = np.random.default_rng(seed)
-    L = rng.normal(size=(7, chrom.size))
+    L = rng.normal(size=(6, chrom.size))
     cen = {c: v * 1e6 for c, v in _genome.HG38_CENTROMERE_MB.items()}
     L[0, chrom == "chr2"] += 1.5                                         # whole chromosome
-    focal = np.flatnonzero((chrom == "chr3") & (mid > 140e6))[:30]
-    L[1, focal] += 6.0                                                   # 1.5 Mb amplicon
-    L[2, (chrom == "chr1") & (mid < cen["chr1"])] -= 1.0                 # 1p loss ...
-    L[2, (chrom == "chr1") & (mid > cen["chr1"])] += 1.0                 # ... 1q gain
-    L[3, (chrom == "chr4") & (mid > cen["chr4"])] += 1.5                 # 4q and 5p, one clone
-    L[3, (chrom == "chr5") & (mid < cen["chr5"])] += 1.5
-    L[5, rng.choice(chrom.size, 40, replace=False)] += 25.0              # decoy: a few huge peaks
-    L[6, chrom == "chrY"] += 3.0                                         # donor sex
+    L[1, (chrom == "chr1") & (mid < cen["chr1"])] -= 1.0                 # 1p loss ...
+    L[1, (chrom == "chr1") & (mid > cen["chr1"])] += 1.0                 # ... 1q gain (chrom_share)
+    L[2, (chrom == "chr3") & (mid > cen["chr3"])] += 2.5                 # 3q + 4q + 5q, one clone
+    L[2, (chrom == "chr4") & (mid > cen["chr4"])] += 2.5                 # (spread across 3 chroms)
+    L[2, (chrom == "chr5") & (mid > cen["chr5"])] += 2.5
+    L[4, rng.choice(chrom.size, 40, replace=False)] += 25.0              # decoy: a few huge peaks
+    L[5, chrom == "chrY"] += 3.0                                         # donor sex
     return L
 
 
 def test_each_copy_number_route_fires_on_its_own_pattern():
     chrom, mid = hg38_genome()
-    cn = _cin.copy_number_routes(cn_tracks(chrom, mid), chrom, mid, run_peaks=20)
+    cn = _cin.copy_number_routes(cn_tracks(chrom, mid), chrom, mid)
     routes = cn["routes"]
+    assert set(routes) == {"chrom_share", "second_chrom_arm_z"}
     assert routes["chrom_share"][0] and cn["chrom_share_chrom"][0] == "chr2"
     assert cn["chrom_share_pole"][0] == 1
-    assert routes["run_z"][1] and not routes["chrom_share"][1]
-    assert cn["run_chrom"][1] == "chr3" and cn["run_start"][1] > 140e6 and cn["run_sign"][1] == 1
-    assert routes["opposite_arms_z"][2] and cn["opposite_arms_chrom"][2] == "chr1"
-    assert routes["second_chrom_arm_z"][3]
-    assert {cn["top_arm"][3], cn["second_chrom_arm"][3]} == {"chr4q", "chr5p"}
-    assert not routes["chrom_share"][3]
-    assert list(cn["copy_number"]) == [True, True, True, True, False, False, False]
+    assert routes["chrom_share"][1] and cn["chrom_share_chrom"][1] == "chr1"
+    assert routes["second_chrom_arm_z"][2] and not routes["chrom_share"][2]
+    assert {cn["top_arm"][2], cn["second_chrom_arm"][2]} <= {"chr3q", "chr4q", "chr5q"}
+    assert list(cn["copy_number"]) == [True, True, True, False, False, False]
 
 
 def test_whole_chromosome_does_not_count_as_two_arms():
     chrom, mid = hg38_genome()
-    cn = _cin.copy_number_routes(cn_tracks(chrom, mid), chrom, mid, run_peaks=20)
+    cn = _cin.copy_number_routes(cn_tracks(chrom, mid), chrom, mid)
     assert cn["top_arm"][0].startswith("chr2")
     assert not cn["second_chrom_arm"][0].startswith("chr2")
     assert cn["second_chrom_arm_z"][0] < 0.5 * abs(cn["top_arm_z"][0])
@@ -152,23 +149,23 @@ def test_whole_chromosome_does_not_count_as_two_arms():
 def test_excluded_chromosome_is_out_of_every_route_and_gates_validate():
     chrom, mid = hg38_genome()
     L = cn_tracks(chrom, mid)
-    assert not _cin.copy_number_routes(L, chrom, mid, run_peaks=20)["copy_number"][6]
-    kept = _cin.copy_number_routes(L, chrom, mid, run_peaks=20, exclude=())
-    assert kept["routes"]["chrom_share"][6] and kept["chrom_share_chrom"][6] == "chrY"
-    strict = _cin.copy_number_routes(L, chrom, mid, run_peaks=20, gates={"run_z": 1e6})
-    assert not strict["routes"]["run_z"].any() and strict["gates"]["chrom_share"] == 0.75
+    assert not _cin.copy_number_routes(L, chrom, mid)["copy_number"][5]
+    kept = _cin.copy_number_routes(L, chrom, mid, exclude=())
+    assert kept["routes"]["chrom_share"][5] and kept["chrom_share_chrom"][5] == "chrY"
+    strict = _cin.copy_number_routes(L, chrom, mid, gates={"second_chrom_arm_z": 1e6})
+    assert not strict["routes"]["second_chrom_arm_z"].any() and strict["gates"]["chrom_share"] == 0.50
     with pytest.raises(ValueError, match="unknown gates"):
-        _cin.copy_number_routes(L, chrom, mid, gates={"run": 3.0})
+        _cin.copy_number_routes(L, chrom, mid, gates={"run_z": 4.2})
 
 
 def test_routes_ignore_sign_and_scale_of_the_loadings():
     chrom, mid = hg38_genome()
     L = cn_tracks(chrom, mid)
-    a = _cin.copy_number_routes(L, chrom, mid, run_peaks=20)
-    b = _cin.copy_number_routes(-3.0 * L + 7.0, chrom, mid, run_peaks=20)
-    for name in ("chrom_share", "run_z", "opposite_arms_z", "second_chrom_arm_z"):
+    a = _cin.copy_number_routes(L, chrom, mid)
+    b = _cin.copy_number_routes(-3.0 * L + 7.0, chrom, mid)
+    for name in ("chrom_share", "second_chrom_arm_z"):
         np.testing.assert_allclose(a[name], b[name], rtol=1e-9, atol=1e-12)
-    one_pole = [0, 1, 3]                     # the other tracks tie between poles
+    one_pole = [0, 2]                        # track 1 has symmetric opposite arms
     assert list(b["chrom_share_pole"][one_pole]) == list(-a["chrom_share_pole"][one_pole])
 
 
@@ -183,11 +180,12 @@ def test_copy_number_routes_on_anndata(tmp_path):
     with pytest.raises(KeyError, match="copy_number_routes"):
         pf.get.copy_number_table(adata)
     pf.pp.feature_coordinates(adata)
-    pf.tl.copy_number_routes(adata, run_peaks=20)
+    pf.tl.copy_number_routes(adata)
     table = pf.get.copy_number_table(adata)
-    assert list(table.index[table["copy_number"]]) == ["c0", "c1", "c2", "c3"]
-    assert table.loc["c1", "cn_routes"] == "run_z"
-    assert table.loc["c4", "cn_routes"] == ""
+    assert list(table.index[table["copy_number"]]) == ["c0", "c1", "c2"]
+    assert table.loc["c0", "cn_routes"] == "chrom_share"
+    assert table.loc["c2", "cn_routes"] == "second_chrom_arm_z"
+    assert table.loc["c3", "cn_routes"] == ""
     pytest.importorskip("matplotlib")
     import matplotlib
     matplotlib.use("Agg")
@@ -356,3 +354,67 @@ def test_tl_and_pl_end_to_end(tmp_path):
     assert (tmp_path / "profiles.pdf").stat().st_size > 1000
     import matplotlib.pyplot as plt
     plt.close("all")
+
+
+def test_pair_products_caps_element_budget_and_validates_chunk(monkeypatch):
+    rng = np.random.default_rng(11)
+    Z = rng.standard_normal((5, 64))
+    left = rng.integers(0, 64, size=120, dtype=np.int64)
+    right = rng.integers(0, 64, size=120, dtype=np.int64)
+    ref = (Z[:, left] * Z[:, right]).sum(axis=1)
+
+    # Cap total K * step elements tightly so large default chunk splits into many passes
+    monkeypatch.setattr(_cin, "_PAIR_CHUNK_ELEMENTS", 25)
+    got = _cin._pair_products(Z, left, right, chunk=40_000_000, xp=np)
+    np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
+    with pytest.raises(ValueError, match="chunk"):
+        _cin._pair_products(Z, left, right, chunk=0, xp=np)
+
+    cp = pytest.importorskip("cupy")
+    got_gpu = _cin._pair_products(Z, left, right, chunk=40_000_000, xp=cp)
+    np.testing.assert_allclose(got_gpu, ref, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("with_gap", [True, False])
+def test_genome_profiles_h5ad_roundtrip_with_dropped_bins(tmp_path, with_gap):
+    rng = np.random.default_rng(12)
+    if with_gap:
+        m1 = np.concatenate([
+            np.arange(10_000, 10_000_000, 15_000),
+            np.arange(15_000_000, 25_000_000, 15_000),
+        ]).astype(np.int64)
+    else:
+        m1 = np.arange(10_000, 25_000_000, 15_000).astype(np.int64)
+    m2 = np.arange(10_000, 20_000_000, 15_000).astype(np.int64)
+    chrom = np.array(["chr1"] * len(m1) + ["chr2"] * len(m2))
+    mid = np.concatenate([m1, m2])
+    L = rng.normal(size=(4, chrom.size))
+    A = rng.normal(size=(100, 4))
+
+    adata = ad.AnnData(X=np.zeros((100, chrom.size), np.float32))
+    adata.var_names = [f"{c}:{m - 250}-{m + 250}" for c, m in zip(chrom, mid)]
+    adata.obsm["X_pf_gica"] = A.astype(np.float32)
+    adata.varm["pf_gica_loadings"] = L.T.astype(np.float32)
+    adata.uns["pf_gica"] = {"contrast": "jade"}
+    pf.pp.feature_coordinates(adata)
+    pf.tl.genome_profiles(
+        adata,
+        lengths={"chr1": 25, "chr2": 20},
+        chroms=["chr1", "chr2"],
+        joint=with_gap,
+        fraction=0.3,
+        max_iter=200,
+    )
+    gp = adata.uns["pf_gica"]["genome_profiles"]
+    assert (gp["n_dropped"] > 0) == with_gap
+    assert isinstance(gp["dropped"], dict)
+    assert len(gp["dropped"]["chrom"]) == gp["n_dropped"]
+
+    h5 = tmp_path / f"gp_gap_{int(with_gap)}.h5ad"
+    adata.write_h5ad(h5)
+    back = ad.read_h5ad(h5)
+    gp_back = back.uns["pf_gica"]["genome_profiles"]
+    assert gp_back["n_dropped"] == gp["n_dropped"]
+    for col in ("chrom", "bin", "start_bp", "end_bp", "n_blocks", "n_peaks"):
+        np.testing.assert_array_equal(gp_back["dropped"][col], gp["dropped"][col])
+    np.testing.assert_allclose(gp_back["fit_per_ic"], gp["fit_per_ic"])

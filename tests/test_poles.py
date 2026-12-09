@@ -18,7 +18,7 @@ from programfinder import _feature_split, _poles, _stability
 def _make_synthetic_adata(*, with_glm=True, with_samples=True, multimodal=False):
     """Lightweight AnnData with planted architectures (multimodal mirrors ``tl.joint_pca``)."""
     rng = np.random.default_rng(0)
-    n_obs, n_rna, n_atac, K = 600, 120, (100 if multimodal else 0), 6
+    n_obs, n_rna, n_atac, K = 600, 120, (100 if multimodal else 0), 7
     n_vars = n_rna + n_atac
     samples = np.repeat(["S0", "S1", "S2", "S3"], n_obs // 4)
     A = rng.standard_normal((n_obs, K))
@@ -81,6 +81,8 @@ def _make_synthetic_adata(*, with_glm=True, with_samples=True, multimodal=False)
         if not atac_only_c3:
             coef[20:40, 3], pval[20:40, 3], qval[20:40, 3] = -0.25, 1e-9, 1e-7
         coef[0:20, 4], pval[0:20, 4], qval[0:20, 4] = 0.12, 1e-5, 1e-3  # FWL shrinks < 0.055
+        # c5: 0 sig features -> no_glm_support; c6: 15 sig features but weak beta -> unconfirmed
+        coef[0:15, 6], pval[0:15, 6], qval[0:15, 6] = 0.03, 1e-5, 1e-3
         return {
             "feature_names": np.asarray(f_names, dtype=str),
             "features": np.arange(n_f, dtype=np.int64),
@@ -143,14 +145,16 @@ def test_tail_reach_bootstrap_and_exact_support_math():
     assert np.isclose(sup["beta_within_pos"][0], 0.20)
     assert np.isclose(sup["conf_top_pos"][0], 9.0 / 11.0) and sup["n_sig_pos"][0] == 1
 
-    # Sign-equivariance on unconfirmed with orientation == 0
+    # Sign-equivariance on no_glm_support with orientation == 0, and sample priority over no_glm
     spec_eq = {
         "tail_pos": np.array([2.1]), "tail_neg": np.array([2.8]), "tail_symmetry": np.array([0.75]),
         "orientation": np.array([0]), "between_sample_share": np.array([np.nan]),
         "modality_support": {"features": sup}, "params": {"tail_q": 0.01},
     }
     cls_eq = _poles.classify_architecture(spec_eq, min_n_sig=10)
-    assert cls_eq["architecture"][0] == "unconfirmed" and cls_eq["primary_pole"][0] == "-"
+    assert cls_eq["architecture"][0] == "no_glm_support" and cls_eq["primary_pole"][0] == "-"
+    cls_s = _poles.classify_architecture({**spec_eq, "between_sample_share": np.array([0.90])}, min_n_sig=10)
+    assert cls_s["architecture"][0] == "unassessable_sample"
 
 
 def test_sample_tail_dominance_unbalanced_and_two_sided():
@@ -194,7 +198,7 @@ def test_classify_poles_unimodal_program_features_and_view_safety():
     tbl = pf.get.pole_table(adata)
     assert tbl["architecture"].tolist() == [
         "two_tail_axis", "one_tail_repressed", "one_tail",
-        "one_tail", "unassessable_sample", "unconfirmed",
+        "one_tail", "unassessable_sample", "no_glm_support", "unconfirmed",
     ]
     assert tbl["primary_pole"].tolist()[:4] == ["+/-", "+", "+", "-"]
     assert tbl.loc["c4", "top_sample"] == "S3" and tbl.loc["c4", "between_sample_share"] > 0.80
@@ -223,7 +227,7 @@ def test_classify_poles_unimodal_program_features_and_view_safety():
     # bshare == 1.0 + NaN coef -> positive coefs kept; NaN coef has pole "" & NaN signed_loading_sd
     ad_edge = adata.copy()
     glm = ad_edge.uns["pf_gica"]["feature_split_glm"]
-    glm["between_sample_share"] = np.ones(6)
+    glm["between_sample_share"] = np.ones(7)
     glm["coef"][0, 2] = np.nan
     assert len(pf.get.program_features(ad_edge, "c2", pole="+", only_sig=False)) >= 19
     df_b = pf.get.program_features(ad_edge, "c2", pole="both", only_sig=False)
@@ -243,7 +247,7 @@ def test_classify_poles_unimodal_program_features_and_view_safety():
         pf.tl.classify_poles(ad_na, sample_key="sample", n_boot=0)
 
     # Copy-number join & feature-reordering guard
-    cn_flags = [False, True, False, False, False, False]
+    cn_flags = [False, True, False, False, False, False, False]
     adata.uns["pf_gica"]["copy_number"] = {"copy_number": np.array(cn_flags)}
     assert pf.get.pole_table(adata)["copy_number"].tolist() == cn_flags
     with pytest.raises(ValueError, match="feature_names"):
