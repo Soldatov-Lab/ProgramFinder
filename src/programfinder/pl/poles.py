@@ -19,8 +19,10 @@ ARCH_COLORS = {
     "one_tail": "#d97706",
     "unassessable_sample": "#dc2626",
     "unconfirmed": "#94a3b8",
+    "no_glm_support": "#cbd5e1",
     "symmetric": "#64748b",
 }
+_MUTED_ARCHS = ("unconfirmed", "no_glm_support")
 NEG_POLE_COLOR = "#7c3aed"
 
 
@@ -39,7 +41,7 @@ def _scatter_by_arch(ax, x, y, arch, *, with_counts: bool = False):
         m = arch == cls
         if not np.any(m):
             continue
-        is_unc = cls == "unconfirmed"
+        is_unc = cls in _MUTED_ARCHS
         ax.scatter(
             x[m], y[m], s=28 if is_unc else 42, color=color, alpha=0.62 if is_unc else 0.88,
             edgecolors="white", linewidths=0.5, zorder=2 if is_unc else 3,
@@ -79,7 +81,7 @@ def _select_representative_components(ptbl, max_rows: int = 6) -> list[int]:
         if not idx.size:
             continue
         key = -tail_sym[idx] if cls == "two_tail_axis" else (
-            tail_hi[idx] if cls == "unconfirmed" else -tail_hi[idx]
+            tail_hi[idx] if cls in _MUTED_ARCHS else -tail_hi[idx]
         )
         lists.append([int(i) for i in idx[np.argsort(key)]])
     return [i for row in zip_longest(*lists) for i in row if i is not None][:max_rows]
@@ -99,7 +101,7 @@ def _annotate_panel2(ax, b_prim, b_opp, arch, annotate_top, labels):
         pick = next((k for k in order if arch[k] == cls_pref and k not in shown), None)
         if pick is not None:
             shown.append(pick)
-    shown.extend(k for k in order if arch[k] != "unconfirmed" and k not in shown)
+    shown.extend(k for k in order if arch[k] not in _MUTED_ARCHS and k not in shown)
     x_hi = ax.get_xlim()[1]
     for k in shown[:n_ann]:
         px, py = float(b_prim[k]), float(b_opp[k])

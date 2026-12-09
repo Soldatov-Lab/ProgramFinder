@@ -66,8 +66,9 @@ def classify_poles(
     Works both right after :func:`programfinder.tl.gica` (cell-only mode) and after
     :func:`programfinder.tl.feature_split_glm` (auto-discovering unimodal or multimodal
     GLM subkeys). Tabulate view-time architecture calls (``two_tail_axis``,
-    ``one_tail_repressed``, ``one_tail``, ``unassessable_sample``, ``unconfirmed``, or
-    ``symmetric`` in cell-only mode) with :func:`programfinder.get.pole_table`.
+    ``one_tail_repressed``, ``one_tail``, ``unassessable_sample``, ``unconfirmed``,
+    ``no_glm_support``, or ``symmetric`` in cell-only mode) with
+    :func:`programfinder.get.pole_table`.
 
     Parameters
     ----------

@@ -85,12 +85,20 @@ COPY_NUMBER_GATES = {"chrom_share": 0.75, "run_z": 4.2, "opposite_arms_z": 0.7,
 
 # ============================================================ autocorrelation
 
+#: cap on K * chunk elements per pass (~768 MB across 3 float64 buffers; << INT32_MAX)
+_PAIR_CHUNK_ELEMENTS = 32_000_000
+
+
 def _pair_products(Z, left, right, chunk, xp):
+    chunk_n = int(chunk)
+    if chunk_n < 1:
+        raise ValueError(f"chunk must be >= 1, got {chunk!r}")
+    step = min(chunk_n, max(1, _PAIR_CHUNK_ELEMENTS // max(int(Z.shape[0]), 1)))
     Zd = xp.asarray(Z, dtype=xp.float64)
     total = xp.zeros(Z.shape[0], dtype=xp.float64)
-    for start in range(0, left.size, chunk):
-        i = xp.asarray(left[start:start + chunk])
-        j = xp.asarray(right[start:start + chunk])
+    for start in range(0, left.size, step):
+        i = xp.asarray(left[start:start + step])
+        j = xp.asarray(right[start:start + step])
         total += (Zd[:, i] * Zd[:, j]).sum(1)
         del i, j
     return np.asarray(to_host(total, xp), np.float64)
@@ -726,6 +734,18 @@ def select_fraction(loadings, activities, chrom, mid, q, *, fractions=LAM_FRACTI
 
 # =================================================================== driver
 
+def _dropped_arrays(dropped):
+    """Columnar HDF5-serializable representation of dropped genomic bins."""
+    return {
+        "chrom": np.array([r["chrom"] for r in dropped], dtype=str),
+        "bin": np.array([r["bin"] for r in dropped], dtype=np.int64),
+        "start_bp": np.array([r["start_bp"] for r in dropped], dtype=np.int64),
+        "end_bp": np.array([r["end_bp"] for r in dropped], dtype=np.int64),
+        "n_blocks": np.array([r["n_blocks"] for r in dropped], dtype=np.int64),
+        "n_peaks": np.array([r["n_peaks"] for r in dropped], dtype=np.int64),
+    }
+
+
 def genome_profiles(loadings, activities, chrom, mid, *, bin_bp=BIN_BP, block_bp=BLOCK_BP,
                     winsor_sd=WINSOR_SD, lengths=None, chroms=None, joint=True,
                     fraction=None, fractions=LAM_FRACTIONS, seed=SPLIT_SEED,
@@ -770,7 +790,7 @@ def genome_profiles(loadings, activities, chrom, mid, *, bin_bp=BIN_BP, block_bp
     out = full.as_dict()
     out.update(fit_per_ic=fits["per_ic"], fit_joint=fits.get("joint"),
                edges_left=left, edges_right=right, edges_gap=gap,
-               n_dropped=len(full.dropped), dropped=full.dropped, fits=info,
+               n_dropped=len(full.dropped), dropped=_dropped_arrays(full.dropped), fits=info,
                selection=selection, whitening_condition=float(np.linalg.cond(C)),
                params=dict(bin_bp=int(bin_bp), block_bp=int(block_bp), winsor_sd=float(winsor_sd),
                            max_gap_bp=int(max_gap_bp), jump_tol=JUMP_TOL, split_seed=int(seed)))

@@ -528,9 +528,9 @@ def pole_table(
     """One row per IC summarizing :func:`programfinder.tl.classify_poles`.
 
     View-time ``architecture`` labels (``two_tail_axis``, ``one_tail_repressed``,
-    ``one_tail``, ``unassessable_sample``, ``unconfirmed``, or ``symmetric`` in
-    cell-only mode) are computed from stored continuous statistics so thresholds
-    can be tuned without refitting.
+    ``one_tail``, ``unassessable_sample``, ``unconfirmed``, ``no_glm_support``, or
+    ``symmetric`` in cell-only mode) are computed from stored continuous statistics so
+    thresholds can be tuned without refitting.
     """
     import pandas as pd
 

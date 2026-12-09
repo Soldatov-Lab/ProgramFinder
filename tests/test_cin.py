@@ -356,3 +356,67 @@ def test_tl_and_pl_end_to_end(tmp_path):
     assert (tmp_path / "profiles.pdf").stat().st_size > 1000
     import matplotlib.pyplot as plt
     plt.close("all")
+
+
+def test_pair_products_caps_element_budget_and_validates_chunk(monkeypatch):
+    rng = np.random.default_rng(11)
+    Z = rng.standard_normal((5, 64))
+    left = rng.integers(0, 64, size=120, dtype=np.int64)
+    right = rng.integers(0, 64, size=120, dtype=np.int64)
+    ref = (Z[:, left] * Z[:, right]).sum(axis=1)
+
+    # Cap total K * step elements tightly so large default chunk splits into many passes
+    monkeypatch.setattr(_cin, "_PAIR_CHUNK_ELEMENTS", 25)
+    got = _cin._pair_products(Z, left, right, chunk=40_000_000, xp=np)
+    np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
+    with pytest.raises(ValueError, match="chunk"):
+        _cin._pair_products(Z, left, right, chunk=0, xp=np)
+
+    cp = pytest.importorskip("cupy")
+    got_gpu = _cin._pair_products(Z, left, right, chunk=40_000_000, xp=cp)
+    np.testing.assert_allclose(got_gpu, ref, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("with_gap", [True, False])
+def test_genome_profiles_h5ad_roundtrip_with_dropped_bins(tmp_path, with_gap):
+    rng = np.random.default_rng(12)
+    if with_gap:
+        m1 = np.concatenate([
+            np.arange(10_000, 10_000_000, 15_000),
+            np.arange(15_000_000, 25_000_000, 15_000),
+        ]).astype(np.int64)
+    else:
+        m1 = np.arange(10_000, 25_000_000, 15_000).astype(np.int64)
+    m2 = np.arange(10_000, 20_000_000, 15_000).astype(np.int64)
+    chrom = np.array(["chr1"] * len(m1) + ["chr2"] * len(m2))
+    mid = np.concatenate([m1, m2])
+    L = rng.normal(size=(4, chrom.size))
+    A = rng.normal(size=(100, 4))
+
+    adata = ad.AnnData(X=np.zeros((100, chrom.size), np.float32))
+    adata.var_names = [f"{c}:{m - 250}-{m + 250}" for c, m in zip(chrom, mid)]
+    adata.obsm["X_pf_gica"] = A.astype(np.float32)
+    adata.varm["pf_gica_loadings"] = L.T.astype(np.float32)
+    adata.uns["pf_gica"] = {"contrast": "jade"}
+    pf.pp.feature_coordinates(adata)
+    pf.tl.genome_profiles(
+        adata,
+        lengths={"chr1": 25, "chr2": 20},
+        chroms=["chr1", "chr2"],
+        joint=with_gap,
+        fraction=0.3,
+        max_iter=200,
+    )
+    gp = adata.uns["pf_gica"]["genome_profiles"]
+    assert (gp["n_dropped"] > 0) == with_gap
+    assert isinstance(gp["dropped"], dict)
+    assert len(gp["dropped"]["chrom"]) == gp["n_dropped"]
+
+    h5 = tmp_path / f"gp_gap_{int(with_gap)}.h5ad"
+    adata.write_h5ad(h5)
+    back = ad.read_h5ad(h5)
+    gp_back = back.uns["pf_gica"]["genome_profiles"]
+    assert gp_back["n_dropped"] == gp["n_dropped"]
+    for col in ("chrom", "bin", "start_bp", "end_bp", "n_blocks", "n_peaks"):
+        np.testing.assert_array_equal(gp_back["dropped"][col], gp["dropped"][col])
+    np.testing.assert_allclose(gp_back["fit_per_ic"], gp["fit_per_ic"])

@@ -266,4 +266,4 @@ components, see {doc}`pole_classification` for how
 {func}`~programfinder.tl.classify_poles` determines non-destructive canonical
 sign orientation, FWL-rescaled per-pole feature support, and view-time
 architecture calls (`two_tail_axis`, `one_tail_repressed`, `one_tail`,
-`unassessable_sample`, `unconfirmed`).
+`unassessable_sample`, `unconfirmed`, `no_glm_support`).
