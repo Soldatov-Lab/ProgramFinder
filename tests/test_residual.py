@@ -643,3 +643,75 @@ def test_deviance_gpu_matches_cpu(model, depth_bins, dispersion):
             rtol=1e-4, atol=1e-4,
         )
     np.testing.assert_allclose(host.column_sumsq(), dev.column_sumsq().get(), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("model", ["nb", "bernoulli"])
+@pytest.mark.parametrize("residual", ["pearson", "deviance"])
+@pytest.mark.parametrize("clipped", [False, True])
+def test_chunked_binned_construction_matches_single_chunk(model, residual, clipped, monkeypatch):
+    counts = _clipped_builder(model)(None)._observations
+    cls = NBResidualOperator if model == "nb" else BernoulliResidualOperator
+    plain = cls(counts, depth_bins=8, device="cpu", residual=residual)
+    clip = float(plain._max_residual_null() * 1.1) if clipped else None
+    ref = cls(counts, depth_bins=8, device="cpu", residual=residual, clip=clip)
+    monkeypatch.setattr(cls, "nnz_chunk", 17)
+    chunked = cls(counts, depth_bins=8, device="cpu", residual=residual, clip=clip)
+    assert chunked.n_clipped == ref.n_clipped
+    np.testing.assert_array_equal(chunked._weighted_counts_host.data, ref._weighted_counts_host.data)
+    np.testing.assert_array_equal(
+        chunked._root_weighted_counts_host.data, ref._root_weighted_counts_host.data
+    )
+
+
+@pytest.mark.parametrize("model", ["nb", "bernoulli"])
+def test_lazy_root_weighted_and_shared_csr_indices(model):
+    raw = _spiky_nb_counts().tocsr().astype(np.float32)
+    raw.sort_indices()
+    raw.sum_duplicates()
+    raw.eliminate_zeros()
+    if model == "bernoulli":
+        raw.data[:] = 1.0
+    cls = NBResidualOperator if model == "nb" else BernoulliResidualOperator
+    op = cls(raw, depth_bins=8, device="cpu")
+    # Canonical CSR input is reused without copying indices/indptr
+    assert op._observations is raw
+    assert np.shares_memory(op._weighted_counts_host.indices, raw.indices)
+    assert np.shares_memory(op._weighted_counts_host.indptr, raw.indptr)
+    # Root-weighted cache stays lazy until accessed
+    assert op._root_weighted_counts_host_cache is None
+    rw = op._root_weighted_counts_host
+    assert op._root_weighted_counts_host_cache is rw
+    assert np.shares_memory(rw.indices, op._weighted_counts_host.indices)
+    assert np.shares_memory(rw.indptr, op._weighted_counts_host.indptr)
+
+
+def test_operators_do_not_mutate_caller_owned_buffers():
+    # Non-canonical CSR with duplicates, explicit zeros, and fractional values
+    data = np.array([0.5, 0.5, 0.0, 2.0, 1.0], dtype=np.float32)
+    indices = np.array([1, 1, 0, 2, 0], dtype=np.int32)
+    indptr = np.array([0, 3, 5], dtype=np.int32)
+    csr = sparse.csr_matrix((data, indices, indptr), shape=(2, 3))
+    orig_data, orig_idx, orig_ptr = data.copy(), indices.copy(), indptr.copy()
+    NBResidualOperator(csr, size_factors=np.array([1.0, 1.0]), depth_bins=2, device="cpu")
+    BernoulliResidualOperator(csr, depths=np.array([2.0, 2.0]), depth_bins=2, device="cpu")
+    np.testing.assert_array_equal(csr.data, orig_data)
+    np.testing.assert_array_equal(csr.indices, orig_idx)
+    np.testing.assert_array_equal(csr.indptr, orig_ptr)
+
+
+@requires_gpu
+@pytest.mark.parametrize("residual,clipped", [("pearson", False), ("pearson", True), ("deviance", False)])
+def test_bernoulli_gpu_binned_null_matches_cpu(residual, clipped):
+    plain = _clipped_builder("bernoulli")(None)
+    clip = float(plain._max_residual_null() * 1.1) if clipped else None
+    counts = plain._observations
+    host = BernoulliResidualOperator(counts, depth_bins=8, device="cpu", residual=residual, clip=clip)
+    dev = BernoulliResidualOperator(counts, depth_bins=8, device="gpu", residual=residual, clip=clip)
+    np.testing.assert_allclose(dev.bin_p, host.bin_p, rtol=1e-12, atol=1e-12)
+    assert dev.n_clipped == host.n_clipped
+    np.testing.assert_allclose(
+        dev._weighted_counts_host.data, host._weighted_counts_host.data, rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        dev._root_weighted_counts_host.data, host._root_weighted_counts_host.data, rtol=1e-5, atol=1e-5
+    )
