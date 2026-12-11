@@ -6,6 +6,7 @@ from scipy import sparse
 
 from programfinder import BernoulliResidualOperator, NBResidualOperator
 from programfinder._backend import gpu_available
+from programfinder._residual import _null_parameters
 
 requires_gpu = pytest.mark.skipif(not gpu_available(), reason="no CUDA device")
 
@@ -643,3 +644,187 @@ def test_deviance_gpu_matches_cpu(model, depth_bins, dispersion):
             rtol=1e-4, atol=1e-4,
         )
     np.testing.assert_allclose(host.column_sumsq(), dev.column_sumsq().get(), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("model", ["nb", "bernoulli"])
+@pytest.mark.parametrize("residual", ["pearson", "deviance"])
+@pytest.mark.parametrize("clipped", [False, True])
+def test_chunked_binned_construction_matches_single_chunk(model, residual, clipped, monkeypatch):
+    build = _clipped_builder(model, residual=residual)
+    plain = build(None)
+    clip = _clip_between(plain, plain.dense_binned()[0]) if clipped else None
+    ref = build(clip) if clipped else plain
+    if clipped:
+        assert ref.n_clipped > 0
+    # Materialize lazy root-weighted cache BEFORE monkeypatching nnz_chunk.
+    ref_rw = ref._root_weighted_counts_host.data.copy()
+    cls = NBResidualOperator if model == "nb" else BernoulliResidualOperator
+    monkeypatch.setattr(cls, "nnz_chunk", 17)
+    chunked = build(clip)
+    assert chunked.n_clipped == ref.n_clipped
+    np.testing.assert_array_equal(
+        chunked._weighted_counts_host.data, ref._weighted_counts_host.data
+    )
+    np.testing.assert_array_equal(chunked._root_weighted_counts_host.data, ref_rw)
+
+
+@pytest.mark.parametrize("model", ["nb", "bernoulli"])
+def test_lazy_root_weighted_shared_indices_and_exact_csc_cache(model):
+    raw = _spiky_nb_counts().tocsr().astype(np.float32)
+    raw.sort_indices()
+    raw.sum_duplicates()
+    raw.eliminate_zeros()
+    if model == "bernoulli":
+        raw.data[:] = 1.0
+    cls = NBResidualOperator if model == "nb" else BernoulliResidualOperator
+    op = cls(raw, depth_bins=8, device="cpu")
+    # Canonical CSR input is reused without copying indices/indptr
+    assert op._observations is raw
+    assert op._weighted_counts_host.has_canonical_format
+    assert np.shares_memory(op._weighted_counts_host.indices, raw.indices)
+    assert np.shares_memory(op._weighted_counts_host.indptr, raw.indptr)
+    # Root-weighted cache stays lazy until accessed
+    assert op._root_weighted_counts_host_cache is None
+    rw = op._root_weighted_counts_host
+    assert op._root_weighted_counts_host_cache is rw
+    assert rw.has_canonical_format
+    assert np.shares_memory(rw.indices, op._weighted_counts_host.indices)
+    assert np.shares_memory(rw.indptr, op._weighted_counts_host.indptr)
+    # Exact mode lazily caches the CSC view across repeated products
+    exact = cls(raw, depth_bins=None, device="cpu")
+    assert exact._observations_csc is None
+    right = np.ones((raw.shape[1], 2), dtype=np.float32)
+    exact.matmat(right)
+    cached_csc = exact._observations_csc
+    assert sparse.isspmatrix_csc(cached_csc)
+    exact.matmat(right)
+    assert exact._observations_csc is cached_csc
+
+
+def test_canonical_csr_edge_cases_and_buffer_immutability():
+    # 1. Non-canonical CSR with duplicates, explicit zeros, and fractional values
+    data = np.array([0.5, 0.5, 0.0, 2.0, 1.0], dtype=np.float32)
+    indices = np.array([1, 1, 0, 2, 0], dtype=np.int32)
+    indptr = np.array([0, 3, 5], dtype=np.int32)
+    csr = sparse.csr_matrix((data, indices, indptr), shape=(2, 3))
+    orig_data, orig_idx, orig_ptr = data.copy(), indices.copy(), indptr.copy()
+    NBResidualOperator(csr, size_factors=np.array([1.0, 1.0]), depth_bins=2, device="cpu")
+    bern = BernoulliResidualOperator(csr, depth_bins=2, device="cpu")
+    np.testing.assert_array_equal(csr.data, orig_data)
+    np.testing.assert_array_equal(csr.indices, orig_idx)
+    np.testing.assert_array_equal(csr.indptr, orig_ptr)
+    # Default depths=None uses pre-binarization row sums
+    np.testing.assert_allclose(bern.depths, np.array([1.0, 3.0]))
+    assert bern.binarized is True
+
+    # 2. Canonical float32 CSR with explicit zeros (NB) and non-binary entries (Bernoulli)
+    canon_zero = sparse.csr_matrix(
+        (np.array([0.0, 2.0, 1.0], dtype=np.float32),
+         np.array([0, 2, 0], dtype=np.int32),
+         np.array([0, 2, 3], dtype=np.int32)),
+        shape=(2, 3),
+    )
+    canon_zero.has_canonical_format = True
+    cz_data = canon_zero.data.copy()
+    nb_cz = NBResidualOperator(
+        canon_zero, size_factors=np.array([1.0, 1.0]), depth_bins=2, device="cpu"
+    )
+    assert nb_cz._observations is not canon_zero
+    assert nb_cz._observations.nnz == 2
+    np.testing.assert_array_equal(canon_zero.data, cz_data)
+
+    # 3. Unpruned canonical CSR (len(data) > indptr[-1])
+    unpruned = sparse.csr_matrix(
+        (np.array([1.0, 1.0, 9.0], dtype=np.float32),
+         np.array([0, 1, 2], dtype=np.int32),
+         np.array([0, 1, 2], dtype=np.int32)),
+        shape=(2, 3),
+    )
+    unpruned.has_canonical_format = True
+    nb_up = NBResidualOperator(
+        unpruned, size_factors=np.array([1.0, 1.0]), depth_bins=2, device="cpu"
+    )
+    b_up = BernoulliResidualOperator(
+        unpruned, depths=np.array([1.0, 1.0]), depth_bins=2, device="cpu"
+    )
+    assert nb_up._weighted_counts_host.data.size == nb_up._weighted_counts_host.nnz == 2
+    assert b_up._weighted_counts_host.data.size == b_up._weighted_counts_host.nnz == 2
+
+    # 4. Empty canonical CSR (nnz == 0)
+    empty = sparse.csr_matrix((4, 3), dtype=np.float32)
+    empty.has_canonical_format = True
+    nb_e = NBResidualOperator(empty, size_factors=np.ones(4), depth_bins=2, device="cpu")
+    b_e = BernoulliResidualOperator(empty, depths=np.ones(4), depth_bins=2, device="cpu")
+    assert nb_e._observations is empty and b_e._observations is empty
+    right = np.ones((3, 2), dtype=np.float32)
+    np.testing.assert_array_equal(b_e.matmat(right), np.zeros((4, 2), dtype=np.float32))
+    assert np.all(np.isfinite(nb_e.matmat(right)))
+
+
+def test_null_parameters_chunked_and_duplicate_csr():
+    counts = _spiky_nb_counts().tocsr().astype(np.float32)
+    sf = np.asarray(counts.sum(axis=1)).ravel().astype(np.float64)
+    sf = sf / sf.mean()
+    base_full, phi_full = _null_parameters(counts, sf)
+    base_chunk, phi_chunk = _null_parameters(counts, sf, nnz_chunk=17)
+    np.testing.assert_allclose(base_chunk, base_full, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(phi_chunk, phi_full, rtol=1e-12, atol=1e-12)
+
+    # Duplicate-index CSR must sum duplicates before squaring: (a + b)^2 != a^2 + b^2
+    dup = sparse.csr_matrix(
+        (np.array([2.0, 3.0, 1.0], dtype=np.float32),
+         np.array([0, 0, 1], dtype=np.int32),
+         np.array([0, 2, 3], dtype=np.int32)),
+        shape=(2, 2),
+    )
+    ref = dup.copy()
+    ref.sum_duplicates()
+    b_dup, p_dup = _null_parameters(dup, np.array([1.0, 1.0]))
+    b_ref, p_ref = _null_parameters(ref, np.array([1.0, 1.0]))
+    np.testing.assert_allclose(b_dup, b_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(p_dup, p_ref, rtol=1e-12, atol=1e-12)
+
+
+@requires_gpu
+def test_bernoulli_gpu_bin_p_exact_one_near_saturation():
+    # 34 cells in one bin with p_ij == 1.0: summing then dividing keeps bin_p == 1.0
+    # exact on GPU instead of 34 * (1/34) = 1 - 1.11e-16 blowing up zero residuals.
+    counts = sparse.csr_matrix(([1.0], ([0], [0])), shape=(34, 1), dtype=np.float32)
+    depths = np.full(34, 64.0)
+    rate = np.array([0.5])
+    op = BernoulliResidualOperator(
+        counts, depths=depths, detection_rate=rate, depth_bins=1, device="gpu"
+    )
+    assert op.bin_p[0, 0] == 1.0
+    assert op._max_residual_null() == 0.0
+    np.testing.assert_array_equal(op.dense_binned()[0], np.zeros((34, 1), dtype=np.float32))
+    clipped = BernoulliResidualOperator(
+        counts, depths=depths, detection_rate=rate, depth_bins=1, clip=5.0, device="gpu"
+    )
+    assert clipped.n_clipped == 0
+
+
+@requires_gpu
+@pytest.mark.parametrize("model", ["nb", "bernoulli"])
+@pytest.mark.parametrize("residual", ["pearson", "deviance"])
+@pytest.mark.parametrize("clipped", [False, True])
+def test_gpu_binned_null_matches_cpu(model, residual, clipped, monkeypatch):
+    build = _clipped_builder(model, residual=residual)
+    plain = build(None)
+    clip = _clip_between(plain, plain.dense_binned()[0]) if clipped else None
+    cls = NBResidualOperator if model == "nb" else BernoulliResidualOperator
+    monkeypatch.setattr(cls, "nnz_chunk", 17)
+    host = build(clip, device="cpu")
+    dev = build(clip, device="gpu")
+    if clipped:
+        assert host.n_clipped > 0
+    assert dev.n_clipped == host.n_clipped
+    if model == "bernoulli":
+        np.testing.assert_allclose(dev.bin_p, host.bin_p, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        dev._weighted_counts_host.data, host._weighted_counts_host.data, rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        dev._root_weighted_counts_host.data, host._root_weighted_counts_host.data,
+        rtol=1e-5, atol=1e-5,
+    )

@@ -21,7 +21,7 @@ import warnings
 import numpy as np
 from scipy import sparse
 
-from ._backend import _backend
+from ._backend import _backend, to_host
 
 __all__ = ["NBResidualOperator", "BernoulliResidualOperator", "RESIDUALS"]
 
@@ -51,16 +51,82 @@ def _blocks(X, block_size):
         yield start, stop, Xc[:, start:stop].toarray()
 
 
+def _as_canonical_csr_f32(counts, *, binarize=False):
+    """Return a canonical float32 CSR matrix without mutating caller buffers.
+
+    When ``counts`` is already a canonical float32 CSR matrix with no explicit
+    zeros (and all ones when ``binarize=True``), it is returned without
+    copying. Otherwise a fresh sanitized copy is built.
+    """
+    if (
+        sparse.isspmatrix_csr(counts)
+        and counts.dtype == np.float32
+        and counts.has_canonical_format
+        and counts.data.size == counts.nnz
+        and counts.indices.size == counts.nnz
+    ):
+        if counts.nnz == 0:
+            return counts, False, None
+        if binarize:
+            d_min = float(counts.data.min())
+            d_max = float(counts.data.max())
+            if d_min == 1.0 and d_max == 1.0:
+                return counts, False, None
+        elif bool((counts.data != 0).all()):
+            return counts, False, None
+
+    mat = sparse.csr_matrix(counts, dtype=np.float32, copy=True)
+    mat.sum_duplicates()
+    mat.eliminate_zeros()
+    if not binarize:
+        return mat, False, None
+    raw_row_sums = np.asarray(mat.sum(axis=1)).ravel()
+    binarized = bool(mat.nnz and (mat.data > 1).any())
+    mat.data = (mat.data > 0).astype(np.float32)
+    mat.eliminate_zeros()
+    return mat, binarized, raw_row_sums
+
+
+def _csr_row_chunks(csr, nnz_chunk=1 << 24):
+    """Yield row-aligned ``(first_row, last_row, first_nnz, last_nnz)`` spans."""
+    if csr.nnz == 0:
+        return
+    indptr = csr.indptr
+    edges = np.unique(np.r_[
+        np.searchsorted(indptr, np.arange(0, csr.nnz, nnz_chunk), side="right") - 1,
+        csr.shape[0],
+    ])
+    for first_row, last_row in zip(edges[:-1], edges[1:]):
+        first, last = int(indptr[first_row]), int(indptr[last_row])
+        if last > first:
+            yield int(first_row), int(last_row), first, last
+
+
 def _null_parameters(X, size_factors, *, seed=None, validation_fraction=0.0,
-                     block_size=512):
+                     block_size=512, nnz_chunk=1 << 24):
     """Sparse method-of-moments null without a cells-by-features allocation."""
     s = np.asarray(size_factors, dtype=np.float64)
     if seed is None or validation_fraction == 0:
-        sums = np.asarray(X.sum(axis=0)).ravel()
-        denominator_s = np.full(X.shape[1], s.sum())
-        x2 = np.asarray(X.power(2).sum(axis=0)).ravel()
-        sx = np.asarray(X.T @ s).ravel()
-        sum_s2 = np.full(X.shape[1], np.square(s).sum())
+        csr = X if sparse.isspmatrix_csr(X) else X.tocsr()
+        if not csr.has_canonical_format:
+            csr = csr.copy() if csr is X else csr
+            csr.sum_duplicates()
+        n_features = csr.shape[1]
+        sums = np.zeros(n_features, dtype=np.float64)
+        x2 = np.zeros(n_features, dtype=np.float64)
+        sx = np.zeros(n_features, dtype=np.float64)
+        for first_row, last_row, first, last in _csr_row_chunks(csr, nnz_chunk):
+            cols = csr.indices[first:last]
+            vals = csr.data[first:last].astype(np.float64)
+            row_s = np.repeat(
+                s[first_row:last_row],
+                np.diff(csr.indptr[first_row:last_row + 1]),
+            )
+            sums += np.bincount(cols, weights=vals, minlength=n_features)
+            x2 += np.bincount(cols, weights=vals * vals, minlength=n_features)
+            sx += np.bincount(cols, weights=vals * row_s, minlength=n_features)
+        denominator_s = np.full(n_features, s.sum())
+        sum_s2 = np.full(n_features, np.square(s).sum())
     else:
         sums = np.empty(X.shape[1]); denominator_s = np.empty(X.shape[1])
         x2 = np.empty(X.shape[1]); sx = np.empty(X.shape[1])
@@ -249,7 +315,7 @@ def _validate_bin_assignment(assignment, n_cells):
 class _ImplicitResidualOperator:
     """Matrix-free algebra shared by the feature-wise residual operators.
 
-    A subclass supplies a sparse observation matrix and eight hooks; every
+    A subclass supplies a sparse observation matrix and seven hooks; every
     product below is written once in terms of them:
 
     ``_residual_block``
@@ -266,8 +332,8 @@ class _ImplicitResidualOperator:
         ``sqrt(w)``;
     ``_root_weighted_null_block``
         the dense part of ``sqrt(w) * Z`` over depth bins;
-    ``_host_residual_null_block`` / ``_host_residual_null_at``
-        the same on the host, for the clip only.
+    ``_host_residual_null_block``
+        the dense null evaluated on the host, for the clip validation only.
 
     The three null-side hooks are kept separate on purpose. Which of them
     coincide is a property of the null model, not of this algebra:
@@ -303,29 +369,25 @@ class _ImplicitResidualOperator:
     (not counted).
     """
 
-    #: set by the subclass: sparse CSC observations, cells x features
+    #: set by the subclass: sparse CSR observations, cells x features
     _observations = None
+    _observations_csc = None
+    _weighted_counts = None
+    _root_weighted_counts = None
+    _root_weighted_counts_host_cache = None
     #: bound on ``|Z|``, or ``None``; set by the subclass from its ``clip`` argument
     clip = None
     #: stored nonzeros whose residual the clip changed; ``None`` in the exact
     #: blockwise mode, where entries are clipped per product and not counted
     n_clipped = 0
 
-    def _clip_nonzeros(self, observed, null, bins, columns):
-        """Fold the clip into the nonzeros: ``Z = observed - null`` there.
+    #: chunk size (in stored nonzeros) for binned residual construction
+    nnz_chunk = 1 << 24
 
-        Returns ``observed`` in float64 with the residual clipped (entries the
-        clip leaves alone are returned as they came) and records how many
-        changed. Which entries change is decided on the float32 residual the
-        operator represents (cached float32 value minus the float32 null at
-        ``(bins, columns)``), so ``n_clipped`` counts exactly the entries of
-        ``dense_binned`` beyond the bound, ties included. Fails when a zero
-        observation's residual, ``-null`` over the populated depth bins,
-        exceeds the bound.
-        """
-        observed = np.asarray(observed, dtype=np.float64)
+    def _validate_clip_zero_null(self):
+        """Reject a clip bound that zero-observation residuals already exceed."""
         if self.clip is None:
-            return observed
+            return
         by_feature = self._residual_null_max_by_feature()
         offending = np.flatnonzero(by_feature > self.clip)
         if offending.size:
@@ -336,13 +398,18 @@ class _ImplicitResidualOperator:
                 f"{offending.size} feature(s), worst: {listed}. Only observed entries "
                 "can be clipped in the depth-binned mode; raise clip, drop those "
                 "features, or use the exact blockwise mode (depth_bins=None).")
-        null = np.asarray(null, dtype=np.float64)
-        residual = observed - null
-        represented = (observed.astype(np.float32)
-                       - self._host_residual_null_at(bins, columns)).astype(np.float64)
-        changed = np.abs(represented) > self.clip
-        self.n_clipped = int(np.count_nonzero(changed))
-        return np.where(changed, np.clip(residual, -self.clip, self.clip) + null, observed)
+
+    def _clip_chunk(self, observed, null, null_f32, xp):
+        """Apply ``self.clip`` to one chunk of observed nonzeros on ``xp``."""
+        represented = (observed.astype(xp.float32) - null_f32).astype(xp.float64)
+        changed = xp.abs(represented) > self.clip
+        n_changed = int(xp.count_nonzero(changed))
+        if n_changed == 0:
+            return observed, 0
+        clipped = xp.where(
+            changed, xp.clip(observed - null, -self.clip, self.clip) + null, observed
+        )
+        return clipped, n_changed
 
     def _residual_null_max_by_feature(self):
         """Per feature, the largest ``-Z`` at a zero observation over the bins
@@ -360,11 +427,6 @@ class _ImplicitResidualOperator:
         device cache."""
         raise NotImplementedError
 
-    def _host_residual_null_at(self, bins, columns):
-        """``_residual_null_at`` on the host, float32 as the operator uses it,
-        without touching any device cache."""
-        raise NotImplementedError
-
     def _max_residual_null(self):
         """Largest ``-Z`` at a zero observation over populated bins and features."""
         by_feature = self._residual_null_max_by_feature()
@@ -376,21 +438,61 @@ class _ImplicitResidualOperator:
             return block
         return xp.clip(block, -self.clip, self.clip)
 
-    def _nonzero_coordinates(self):
-        csr = self._observations.tocsr()
-        rows = np.repeat(np.arange(self.shape[0]), np.diff(csr.indptr))
-        return csr, rows, csr.indices
+    def _iter_csr_chunks(self, csr, xp, *, with_rows=False, with_bins=True, nnz_chunk=None):
+        """Yield ``(first, last, rows, bins, cols)`` on ``xp`` for row-aligned CSR chunks."""
+        chunk = self.nnz_chunk if nnz_chunk is None else nnz_chunk
+        row_dtype = np.int32 if self.shape[0] <= np.iinfo(np.int32).max else np.int64
+        bin_idx_dev = (
+            xp.asarray(self.bin_index, dtype=xp.int32) if (with_rows and with_bins) else None
+        )
+        for first_row, last_row, first, last in _csr_row_chunks(csr, chunk):
+            counts = np.diff(csr.indptr[first_row:last_row + 1])
+            if with_rows:
+                rows = xp.asarray(
+                    np.repeat(np.arange(first_row, last_row, dtype=row_dtype), counts)
+                )
+                bins = bin_idx_dev[rows] if with_bins else None
+            else:
+                rows = None
+                bins = (
+                    xp.asarray(np.repeat(self.bin_index[first_row:last_row], counts))
+                    if with_bins else None
+                )
+            cols = xp.asarray(csr.indices[first:last])
+            yield first, last, rows, bins, cols
 
-    def _cache_binned_observations(self, csr, weighted_data, root_weighted_data):
-        """Store the observed nonzeros of ``Z`` and of ``sqrt(w) * Z``."""
-        weighted = csr.copy()
-        weighted.data = np.asarray(weighted_data, dtype=np.float32)
-        self._weighted_counts_host = weighted
-        scaled = csr.copy()
-        scaled.data = np.asarray(root_weighted_data, dtype=np.float32)
-        self._root_weighted_counts_host = scaled
+    def _cache_weighted_observations(self, csr, weighted_data):
+        """Store the observed nonzeros of ``Z`` sharing ``csr``'s index buffers.
+
+        ``_root_weighted_counts_host`` is built lazily on first access so
+        ``pp.residual_null`` and ``tl.pca``/``tl.joint_pca`` never pay for it.
+        """
+        self._weighted_counts_host = sparse.csr_matrix(
+            (np.asarray(weighted_data, dtype=np.float32), csr.indices, csr.indptr),
+            shape=self.shape,
+            copy=False,
+        )
+        self._weighted_counts_host.has_canonical_format = True
+        self._root_weighted_counts_host_cache = None
         self._weighted_counts = None
         self._root_weighted_counts = None
+
+    @property
+    def _root_weighted_counts_host(self):
+        if self._root_weighted_counts_host_cache is None:
+            w = self._weighted_counts_host
+            root_data = self._build_root_weighted_data()
+            cache = sparse.csr_matrix(
+                (root_data, w.indices, w.indptr),
+                shape=self.shape,
+                copy=False,
+            )
+            cache.has_canonical_format = True
+            self._root_weighted_counts_host_cache = cache
+        return self._root_weighted_counts_host_cache
+
+    def _build_root_weighted_data(self):
+        raise NotImplementedError
 
     # -- hooks ---------------------------------------------------------------
 
@@ -453,9 +555,13 @@ class _ImplicitResidualOperator:
         return xp.asnumpy(array) if self.device in ("gpu", "cuda") else np.asarray(array)
 
     def _blocks(self):
+        if self._observations_csc is None:
+            obs = self._observations
+            self._observations_csc = obs if sparse.isspmatrix_csc(obs) else obs.tocsc()
+        obs = self._observations_csc
         for start in range(0, self.shape[1], self.block_size):
             stop = min(start + self.block_size, self.shape[1])
-            yield start, stop, self._observations[:, start:stop].toarray()
+            yield start, stop, obs[:, start:stop].toarray()
 
     def _feature_blocks(self):
         for start in range(0, self.shape[1], self.block_size):
@@ -558,7 +664,7 @@ class _ImplicitResidualOperator:
             out[start:stop] = residual.T @ left
         return out
 
-    def column_sumsq(self, nnz_chunk=1 << 24):
+    def column_sumsq(self, nnz_chunk=None):
         """Return ``sum_i Z_ij**2`` with one feature block of work memory."""
         xp, _ = _backend(self.device)
         if self.depth_bins is not None:
@@ -566,27 +672,27 @@ class _ImplicitResidualOperator:
             # sum_i Z_ij^2 = sum_b n_b null_bj^2 + sum_nnz (v^2 - 2 v null).
             # The dense term needs no observations; the sparse one is a single
             # pass over the cached CSR nonzeros, so no column is ever sliced.
+            chunk = self.nnz_chunk if nnz_chunk is None else nnz_chunk
             out = xp.empty(self.shape[1], dtype=xp.float64)
             bin_counts = xp.asarray(self.bin_counts)[:, None]
             for start, stop in self._null_feature_blocks():
                 null = self._residual_null_block(start, stop, xp)
                 out[start:stop] = (bin_counts * null**2).sum(axis=0)
             weighted = self._device_weighted_counts(xp)
-            indptr = self._weighted_counts_host.indptr
             groups = xp.asarray(self.bin_index)
-            # Row-aligned chunks of about nnz_chunk nonzeros each.
-            edges = np.unique(np.r_[np.searchsorted(
-                indptr, np.arange(0, weighted.nnz, nnz_chunk), side="right") - 1,
-                self.shape[0]])
-            for first_row, last_row in zip(edges[:-1], edges[1:]):
-                first, last = int(indptr[first_row]), int(indptr[last_row])
+            for first_row, last_row, first, last in _csr_row_chunks(
+                self._weighted_counts_host, nnz_chunk=chunk
+            ):
                 if xp is np:
-                    bins = np.repeat(self.bin_index[first_row:last_row],
-                                     np.diff(indptr[first_row:last_row + 1]))
+                    bins = np.repeat(
+                        self.bin_index[first_row:last_row],
+                        np.diff(self._weighted_counts_host.indptr[first_row:last_row + 1]),
+                    )
                 else:
                     # cupy.repeat takes no per-element counts
-                    rows = xp.searchsorted(weighted.indptr, xp.arange(first, last),
-                                           side="right") - 1
+                    rows = xp.searchsorted(
+                        weighted.indptr, xp.arange(first, last), side="right"
+                    ) - 1
                     bins = groups[rows]
                 columns = weighted.indices[first:last]
                 values = weighted.data[first:last]
@@ -621,7 +727,9 @@ class NBResidualOperator(_ImplicitResidualOperator):
     ``O(sqrt(x * log(x / mu)))`` without needing a hard clip.
 
     Counts stay sparse on the host and only one feature block is densified on
-    the selected compute device.
+    the selected compute device. Canonical ``float32`` CSR inputs with no
+    explicit zeros are held by reference and share their index buffers with the
+    binned caches; do not mutate ``counts`` in place while the operator lives.
 
     ``dispersion`` controls the NB overdispersion ``phi`` when ``baseline`` is
     not supplied: ``"mom"`` fits per-feature method-of-moments dispersion (the
@@ -637,9 +745,7 @@ class NBResidualOperator(_ImplicitResidualOperator):
     def __init__(self, counts, size_factors=None, *, block_size=512,
                  depth_bins=256, device="gpu", baseline=None, dispersion=None,
                  bin_assignment=None, clip=None, residual="pearson"):
-        self.counts = sparse.csc_matrix(counts, dtype=np.float32)
-        self.counts.sum_duplicates()
-        self.counts.eliminate_zeros()
+        self.counts, _, _ = _as_canonical_csr_f32(counts, binarize=False)
         self._observations = self.counts
         self.shape = self.counts.shape
         _warn_wide_feature_ratio(self.shape)
@@ -658,7 +764,7 @@ class NBResidualOperator(_ImplicitResidualOperator):
                 dispersion = "mom" if self.residual == "pearson" else DEFAULT_DEVIANCE_DISPERSION
             if isinstance(dispersion, str) and dispersion == "mom":
                 self.baseline, self.dispersion = _null_parameters(
-                    self.counts.tocsr(), self.size_factors
+                    self.counts, self.size_factors
                 )
             elif isinstance(dispersion, numbers.Real) and not isinstance(
                 dispersion, (bool, np.bool_)
@@ -692,7 +798,6 @@ class NBResidualOperator(_ImplicitResidualOperator):
         self.rate = np.exp(self.baseline)
         self.effect_link = "log"
         self.device = device
-        self._weighted_counts = None
         if self.depth_bins is not None:
             self._prepare_binned_null(self.depth_bins, bin_assignment)
         elif bin_assignment is not None:
@@ -727,31 +832,65 @@ class NBResidualOperator(_ImplicitResidualOperator):
             n_actual = self.bin_size_factors.size
         self.bin_counts = np.bincount(self.bin_index, minlength=n_actual).astype(np.float32)
 
-        csr, rows, cols = self._nonzero_coordinates()
-        mean = self.size_factors[rows] * self.rate[cols]
-        phi = self.dispersion[cols]
-        bin_mean = self.bin_size_factors[self.bin_index[rows]] * self.rate[cols]
-        root_weight = np.sqrt(
-            bin_mean / np.maximum(1 + phi * bin_mean, 1e-8)
-        )
-        if self.residual == "pearson":
-            inv_sd = 1 / np.sqrt(np.maximum(mean + phi * mean**2, 1e-8))
-            weighted_data = csr.data * inv_sd
-            null_at_nz = root_weight
-        else:
-            null_at_nz = _nb_deviance_null(bin_mean, phi, np)
-            z_obs = _nb_deviance_residual(csr.data, mean, phi, np)
-            weighted_data = z_obs + null_at_nz
-        weighted_data = self._clip_nonzeros(weighted_data, null_at_nz,
-                                            self.bin_index[rows], cols)
-        self._cache_binned_observations(csr, weighted_data,
-                                        weighted_data * root_weight)
+        self._validate_clip_zero_null()
+        self.n_clipped = 0
+        csr = self._observations
+        weighted_data = np.empty(csr.nnz, dtype=np.float32)
+        xp, _ = _backend(self.device)
+        need_bins = self.residual != "pearson" or self.clip is not None
+        sf_dev = xp.asarray(self.size_factors, dtype=xp.float64)
+        rate_dev = xp.asarray(self.rate, dtype=xp.float64)
+        phi_dev = xp.asarray(self.dispersion, dtype=xp.float64)
+        if need_bins:
+            bin_sf_dev = xp.asarray(self.bin_size_factors, dtype=xp.float64)
+        if self.clip is not None and self.residual == "pearson":
+            bin_sf_f32 = xp.asarray(self.bin_size_factors, dtype=xp.float32)
+            rate_f32 = xp.asarray(self.rate, dtype=xp.float32)
+            phi_f32 = xp.asarray(self.dispersion, dtype=xp.float32)
+        for first, last, rows, bins, cols in self._iter_csr_chunks(
+            csr, xp, with_rows=True, with_bins=need_bins
+        ):
+            vals = xp.asarray(csr.data[first:last]).astype(xp.float64)
+            mean = sf_dev[rows] * rate_dev[cols]
+            phi = phi_dev[cols]
+            if self.residual == "pearson":
+                inv_sd = 1.0 / xp.sqrt(xp.maximum(mean + phi * mean**2, 1e-8))
+                chunk = vals * inv_sd
+                if self.clip is not None:
+                    bin_mean = bin_sf_dev[bins] * rate_dev[cols]
+                    null_at_nz = xp.sqrt(bin_mean / xp.maximum(1.0 + phi * bin_mean, 1e-8))
+                    m32 = bin_sf_f32[bins] * rate_f32[cols]
+                    null_f32 = xp.sqrt(
+                        m32 / xp.maximum(1 + phi_f32[cols] * m32, 1e-8)
+                    ).astype(xp.float32)
+            else:
+                bin_mean = bin_sf_dev[bins] * rate_dev[cols]
+                null_at_nz = _nb_deviance_null(bin_mean, phi, xp)
+                chunk = _nb_deviance_residual(vals, mean, phi, xp) + null_at_nz
+                if self.clip is not None:
+                    null_f32 = null_at_nz.astype(xp.float32)
+            if self.clip is not None:
+                chunk, n_ch = self._clip_chunk(chunk, null_at_nz, null_f32, xp)
+                self.n_clipped += n_ch
+            weighted_data[first:last] = to_host(chunk.astype(xp.float32), xp)
+        self._cache_weighted_observations(csr, weighted_data)
+
+    def _build_root_weighted_data(self):
+        w = self._weighted_counts_host
+        root_data = np.empty(w.nnz, dtype=np.float32)
+        xp, _ = _backend(self.device)
+        rate_dev = xp.asarray(self.rate, dtype=xp.float64)
+        phi_dev = xp.asarray(self.dispersion, dtype=xp.float64)
+        bin_sf_dev = xp.asarray(self.bin_size_factors, dtype=xp.float64)
+        for first, last, _, bins, cols in self._iter_csr_chunks(w, xp):
+            vals = xp.asarray(w.data[first:last]).astype(xp.float64)
+            bin_mean = bin_sf_dev[bins] * rate_dev[cols]
+            rw = xp.sqrt(bin_mean / xp.maximum(1.0 + phi_dev[cols] * bin_mean, 1e-8))
+            root_data[first:last] = to_host((vals * rw).astype(xp.float32), xp)
+        return root_data
 
     def _host_residual_null_block(self, start, stop):
         return self._residual_null_block(start, stop, np)
-
-    def _host_residual_null_at(self, bins, columns):
-        return self._residual_null_at(bins, columns, np)
 
     def _root_weight_block(self, start, stop, xp):
         """Fisher root-weight ``sqrt(w) = sqrt(m / (1 + phi * m))`` over depth bins."""
@@ -868,7 +1007,10 @@ class BernoulliResidualOperator(_ImplicitResidualOperator):
     ----------
     counts : sparse or dense array, cells x features
         Raw counts. Anything strictly positive counts as a detection; zeros and
-        non-positive entries do not.
+        non-positive entries do not. Canonical ``float32`` CSR inputs whose
+        stored nonzeros are all ``1.0`` are held by reference and share their
+        index buffers with the binned caches; do not mutate ``counts`` in place
+        while the operator lives.
     depths : array of shape (n_cells,), optional
         Per-cell sequencing depth of *this modality*, the ``d_i`` above. Supply
         it explicitly: for ATAC this should be the cell's fragment (or total
@@ -894,20 +1036,18 @@ class BernoulliResidualOperator(_ImplicitResidualOperator):
     def __init__(self, counts, depths=None, *, block_size=512, depth_bins=256,
                  device="gpu", detection_rate=None, n_bisection_iterations=40,
                  clip=None, residual="pearson"):
-        raw = sparse.csc_matrix(counts, dtype=np.float32)
-        raw.sum_duplicates()
-        raw.eliminate_zeros()
-        self.shape = raw.shape
+        detections, binarized, raw_row_sums = _as_canonical_csr_f32(counts, binarize=True)
+        self.shape = detections.shape
         _warn_wide_feature_ratio(self.shape)
-        detections = raw.copy()
-        detections.data = (raw.data > 0).astype(np.float32)
-        detections.eliminate_zeros()
         self.detections = detections
         self._observations = detections
-        self.binarized = bool((raw.data > 1).any())
+        self.binarized = binarized
 
         if depths is None:
-            depths = np.asarray(raw.sum(axis=1)).ravel()
+            depths = (
+                raw_row_sums if raw_row_sums is not None
+                else np.asarray(detections.sum(axis=1)).ravel()
+            )
         self.depths = np.asarray(depths, dtype=np.float64).ravel()
         if self.depths.shape != (self.shape[0],):
             raise ValueError("depths must contain one value per cell")
@@ -940,8 +1080,6 @@ class BernoulliResidualOperator(_ImplicitResidualOperator):
         self.n_bisection_iterations = _positive_int(
             n_bisection_iterations, "n_bisection_iterations"
         )
-        self._weighted_counts = None
-        self._root_weighted_counts = None
         self._bin_p_device = None
         if detection_rate is None:
             xp, _ = _backend(device)
@@ -977,10 +1115,11 @@ class BernoulliResidualOperator(_ImplicitResidualOperator):
     def n_bins(self):
         return self.bin_p.shape[0]
 
-    def _detection_probability(self, start, stop, xp=np):
+    def _detection_probability(self, start, stop, xp=np, depths=None):
         """``p_ij = 1 - (1 - q_j)^{d_i}`` for one feature block, in float64."""
         log1m_q = xp.asarray(np.log1p(-self.detection_rate[start:stop]), dtype=xp.float64)
-        depths = xp.asarray(self.depths, dtype=xp.float64)[:, None]
+        if depths is None:
+            depths = xp.asarray(self.depths, dtype=xp.float64)[:, None]
         return -xp.expm1(depths * log1m_q[None, :])
 
     def _prepare_binned_null(self, n_bins):
@@ -1008,10 +1147,11 @@ class BernoulliResidualOperator(_ImplicitResidualOperator):
         # null at a representative depth. p is concave in depth, so the latter
         # would bias the binned expected detection total away from D_j; this way
         # sum_b n_b * pbar_bj is still exactly D_j, which is what q_j was fitted
-        # to. Every cached quantity below is then built from this same pbar, so
-        # the observed and null terms of Z stay consistent with one another.
-        averager = sparse.csr_matrix(
-            (1.0 / counts_per_bin[self.bin_index].astype(np.float64),
+        # to. Sum with 0/1 weights before dividing by bin size so a saturated
+        # bin (p_ij == 1) stays exact 1.0 instead of rounding below 1 via
+        # n_b * (1 / n_b) on GPU.
+        summer = sparse.csr_matrix(
+            (np.ones(self.shape[0], dtype=np.float64),
              (self.bin_index, np.arange(self.shape[0]))),
             shape=(n_actual, self.shape[0]),
         )
@@ -1023,30 +1163,65 @@ class BernoulliResidualOperator(_ImplicitResidualOperator):
         # feature, which is the price of the design-side products being
         # matrix-free at all.
         self.bin_p = np.empty((n_actual, self.shape[1]), dtype=np.float64)
+        xp, _ = _backend(self.device)
+        if xp is np:
+            summer_dev = summer
+        else:
+            from cupyx.scipy import sparse as cupy_sparse
+            summer_dev = cupy_sparse.csr_matrix(summer)
+        counts_dev = xp.asarray(counts_per_bin, dtype=xp.float64)[:, None]
+        depths_dev = xp.asarray(self.depths, dtype=xp.float64)[:, None]
         for start, stop in self._feature_blocks():
-            self.bin_p[:, start:stop] = averager @ self._detection_probability(start, stop)
+            p_blk = self._detection_probability(start, stop, xp=xp, depths=depths_dev)
+            self.bin_p[:, start:stop] = to_host((summer_dev @ p_blk) / counts_dev, xp)
         np.clip(self.bin_p, 0.0, 1.0, out=self.bin_p)
 
-        csr, rows, cols = self._nonzero_coordinates()
-        p = self.bin_p[self.bin_index[rows], cols]
-        variance = p * (1.0 - p)
-        usable = variance > 0
-        # Z = x / sqrt(p(1-p)) - sqrt(p/(1-p)) and sqrt(w) Z = x - p, with x = 1
-        # at every stored nonzero. Degenerate columns contribute nothing, which
-        # is what `cp.where(std > 0, ..., 0)` does in the dense reference.
-        safe_variance = np.where(usable, variance, 1.0)
-        if self.residual == "pearson":
-            observed = np.where(usable, csr.data / np.sqrt(safe_variance), 0.0)
-            if self.clip is None:
-                self._cache_binned_observations(csr, observed, np.where(usable, csr.data, 0.0))
-                return
-            null = self._null_from_p(p, np)
-        else:
-            null = self._null_from_p(p, np)
-            observed = np.where(usable, _bernoulli_deviance_pos(p, np) + null, 0.0)
-        observed = self._clip_nonzeros(observed, null, self.bin_index[rows], cols)
-        root_observed = np.where(usable, observed * np.sqrt(safe_variance), 0.0)
-        self._cache_binned_observations(csr, observed, root_observed)
+        self._validate_clip_zero_null()
+        self.n_clipped = 0
+        csr = self._observations
+        weighted_data = np.empty(csr.nnz, dtype=np.float32)
+        bin_p_dev = self._device_bin_p(xp)
+        for first, last, _, bins, cols in self._iter_csr_chunks(csr, xp):
+            p = bin_p_dev[bins, cols]
+            variance = p * (1.0 - p)
+            usable = variance > 0
+            safe_variance = xp.where(usable, variance, 1.0)
+            if self.residual == "pearson":
+                # Every stored nonzero in detections is 1.0.
+                observed = xp.where(usable, 1.0 / xp.sqrt(safe_variance), 0.0)
+                null = self._null_from_p(p, xp) if self.clip is not None else None
+            else:
+                null = self._null_from_p(p, xp)
+                observed = xp.where(usable, _bernoulli_deviance_pos(p, xp) + null, 0.0)
+            if self.clip is not None:
+                observed, n_ch = self._clip_chunk(
+                    observed, null, null.astype(xp.float32), xp
+                )
+                self.n_clipped += n_ch
+            weighted_data[first:last] = to_host(observed.astype(xp.float32), xp)
+        self._cache_weighted_observations(csr, weighted_data)
+
+    def _build_root_weighted_data(self):
+        w = self._weighted_counts_host
+        root_data = np.empty(w.nnz, dtype=np.float32)
+        xp, _ = _backend(self.device)
+        bin_p_dev = self._device_bin_p(xp)
+        pearson_exact_one = self.residual == "pearson" and not self.n_clipped
+        for first, last, _, bins, cols in self._iter_csr_chunks(w, xp):
+            p = bin_p_dev[bins, cols]
+            variance = p * (1.0 - p)
+            usable = variance > 0
+            if pearson_exact_one:
+                chunk = xp.where(usable, 1.0, 0.0)
+            else:
+                vals_f32 = xp.asarray(w.data[first:last], dtype=xp.float32)
+                sd = xp.sqrt(xp.where(usable, variance, 1.0))
+                chunk = xp.where(usable, vals_f32.astype(xp.float64) * sd, 0.0)
+                if self.residual == "pearson":
+                    expected_f32 = xp.where(usable, 1.0 / sd, 0.0).astype(xp.float32)
+                    chunk = xp.where(usable & (vals_f32 == expected_f32), 1.0, chunk)
+            root_data[first:last] = to_host(chunk.astype(xp.float32), xp)
+        return root_data
 
     def _null_from_p(self, p, xp):
         """``-Z`` at a zero detection from probability ``p``, in float64."""
@@ -1057,11 +1232,6 @@ class BernoulliResidualOperator(_ImplicitResidualOperator):
 
     def _host_residual_null_block(self, start, stop):
         return self._null_from_p(self.bin_p[:, start:stop], np)
-
-    def _host_residual_null_at(self, bins, columns):
-        # Evaluated on the host table: going through `_device_bin_p(np)` would
-        # cache a host array for a GPU operator.
-        return self._null_from_p(self.bin_p[bins, columns], np).astype(np.float32)
 
     def _device_bin_p(self, xp):
         if self._bin_p_device is None:
